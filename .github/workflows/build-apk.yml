@@ -212,6 +212,14 @@ jobs:
               // v3.9.18: the AI voice is gone — the device voice is the only
               // voice. Last utterance outcome in plain words, for Settings.
               private String speakInfo = "";
+              // v3.9.26: score stashed alongside pendingTts so a narration
+              // queued during warm-up keeps its delivery preset; -1 = standard.
+              private int pendingTtsScore = -1;
+              // v3.9.26: the engine the current TextToSpeech was built with
+              // (null = system default) and the voice last applied by name,
+              // so Settings can say exactly who is speaking.
+              private String ttsEnginePkg = null;
+              private String activeVoiceName = "";
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -286,16 +294,28 @@ jobs:
                      maps back via window.__onTtsDone; null means the voice
                      isn't ready yet and the presenter waits and retries. */
                   webView.addJavascriptInterface(new Object() {
-                      @JavascriptInterface
-                      public String speak(String text) {
+                      private String speakInternal(String text, int score) {
                           if (text == null) return null;
                           if (ttsReady && tts != null) {
-                              return doTtsSpeak(text);
-                          } else { pendingTts = text; return null; }
+                              return doTtsSpeak(text, score);
+                          } else { pendingTts = text; pendingTtsScore = score; return null; }
+                      }
+                      @JavascriptInterface
+                      public String speak(String text) {
+                          return speakInternal(text, -1);
+                      }
+                      /* v3.9.26: narration carrying its presenter score, so
+                         emergencies (score >= 900) get the firmer delivery.
+                         A separate name, not an overload of speak(): the
+                         WebView JS bridge resolves overloads unreliably. */
+                      @JavascriptInterface
+                      public String speakWithScore(String text, int score) {
+                          return speakInternal(text, score);
                       }
                       @JavascriptInterface
                       public void stop() {
                           pendingTts = null;
+                          pendingTtsScore = -1;
                           speakInfo = "";
                           try { if (tts != null) tts.stop(); } catch (Exception ignored) {}
                       }
@@ -314,6 +334,118 @@ jobs:
                       public String getLastSpeakInfo() {
                           try { return speakInfo == null ? "" : speakInfo; }
                           catch (Throwable th) { return ""; }
+                      }
+                      /* v3.9.26: the active engine and voice in plain words,
+                         e.g. "Google, en-us-x-iom-local", for Settings. */
+                      @JavascriptInterface
+                      public String getVoiceInfo() {
+                          try {
+                              String label = engineLabel(ttsEnginePkg);
+                              String vn = activeVoiceName;
+                              if ((vn == null || vn.length() == 0) && tts != null) {
+                                  try { android.speech.tts.Voice v = tts.getVoice(); if (v != null) vn = v.getName(); } catch (Exception ignored) {}
+                              }
+                              if (vn != null && vn.length() > 0) return label + ", " + vn;
+                              return label;
+                          } catch (Throwable th) { return ""; }
+                      }
+                      /* v3.9.26: engines the Settings picker can offer, as a
+                         JSON array of {pkg, label}; pkg "" = system default. */
+                      @JavascriptInterface
+                      public String getEngines() {
+                          try {
+                              org.json.JSONArray arr = new org.json.JSONArray();
+                              org.json.JSONObject def = new org.json.JSONObject();
+                              def.put("pkg", ""); def.put("label", "System default");
+                              arr.put(def);
+                              String[] known = { "com.google.android.tts", "com.samsung.SMT" };
+                              for (String pkg : known) {
+                                  if (engineInstalled(pkg)) {
+                                      org.json.JSONObject o = new org.json.JSONObject();
+                                      o.put("pkg", pkg); o.put("label", engineLabel(pkg));
+                                      arr.put(o);
+                                  }
+                              }
+                              return arr.toString();
+                          } catch (Throwable th) { return "[]"; }
+                      }
+                      @JavascriptInterface
+                      public String getCurrentEngine() {
+                          return ttsEnginePkg == null ? "" : ttsEnginePkg;
+                      }
+                      /* v3.9.26: switch engines from Settings. The choice is
+                         saved; the rebuild runs on the UI thread and the
+                         page's not-ready retry rides out the warm-up, with
+                         any stashed narration kept in pendingTts. */
+                      @JavascriptInterface
+                      public boolean setEngine(final String pkg) {
+                          try {
+                              final String want = pkg == null ? "" : pkg;
+                              if (want.length() > 0 && !engineInstalled(want)) return false;
+                              getSharedPreferences("weather_realtime", MODE_PRIVATE).edit().putString("tts_engine", want).commit();
+                              final String wantEngine = want.length() == 0 ? null : want;
+                              boolean same = (wantEngine == null && ttsEnginePkg == null)
+                                  || (wantEngine != null && wantEngine.equals(ttsEnginePkg));
+                              if (same) return true;
+                              runOnUiThread(new Runnable() {
+                                  @Override public void run() {
+                                      try { if (tts != null) { tts.stop(); tts.shutdown(); } } catch (Exception ignored) {}
+                                      tts = null;
+                                      ttsReady = false;
+                                      createTts(wantEngine);
+                                  }
+                              });
+                              return true;
+                          } catch (Throwable th) { return false; }
+                      }
+                      /* v3.9.26: the current engine's US voices as a JSON
+                         array of {name, network, current}, sorted by name. */
+                      @JavascriptInterface
+                      public String listVoices() {
+                          try {
+                              org.json.JSONArray arr = new org.json.JSONArray();
+                              if (tts != null) {
+                                  java.util.Set<android.speech.tts.Voice> voices = tts.getVoices();
+                                  if (voices != null) {
+                                      java.util.List<android.speech.tts.Voice> sorted = new java.util.ArrayList<android.speech.tts.Voice>(voices);
+                                      java.util.Collections.sort(sorted, new java.util.Comparator<android.speech.tts.Voice>() {
+                                          @Override public int compare(android.speech.tts.Voice a, android.speech.tts.Voice b) {
+                                              return String.valueOf(a.getName()).compareTo(String.valueOf(b.getName()));
+                                          }
+                                      });
+                                      for (android.speech.tts.Voice v : sorted) {
+                                          java.util.Locale loc = v.getLocale();
+                                          if (loc == null || !"en".equalsIgnoreCase(loc.getLanguage())) continue;
+                                          if (!"US".equalsIgnoreCase(loc.getCountry())) continue;
+                                          org.json.JSONObject o = new org.json.JSONObject();
+                                          o.put("name", v.getName());
+                                          o.put("network", v.isNetworkConnectionRequired());
+                                          o.put("current", v.getName() != null && v.getName().equals(activeVoiceName));
+                                          arr.put(o);
+                                      }
+                                  }
+                              }
+                              return arr.toString();
+                          } catch (Throwable th) { return "[]"; }
+                      }
+                      /* v3.9.26: apply a voice by exact name and save the
+                         choice, so it sticks across launches. */
+                      @JavascriptInterface
+                      public boolean setVoice(String name) {
+                          try {
+                              if (tts == null || name == null) return false;
+                              java.util.Set<android.speech.tts.Voice> voices = tts.getVoices();
+                              if (voices == null) return false;
+                              for (android.speech.tts.Voice v : voices) {
+                                  if (name.equals(v.getName())) {
+                                      try { tts.setVoice(v); } catch (Exception ignored) {}
+                                      activeVoiceName = name;
+                                      persistVoice(name);
+                                      return true;
+                                  }
+                              }
+                              return false;
+                          } catch (Throwable th) { return false; }
                       }
                   }, "LynxosTts");
                   /* In-app updates: download the new APK with DownloadManager
@@ -390,13 +522,67 @@ jobs:
                   }
               }
               private void initTts() {
-                  String engine = null;
+                  createTts(firstAvailableEngine());
+              }
+              private boolean engineInstalled(String pkg) {
+                  try { getPackageManager().getPackageInfo(pkg, 0); return true; }
+                  catch (Exception e) { return false; }
+              }
+              private String engineLabel(String pkg) {
+                  if (pkg == null || pkg.length() == 0) return "System default";
+                  if ("com.google.android.tts".equals(pkg)) return "Google";
+                  if ("com.samsung.SMT".equals(pkg)) return "Samsung";
+                  int dot = pkg.lastIndexOf('.');
+                  return dot >= 0 && dot < pkg.length() - 1 ? pkg.substring(dot + 1) : pkg;
+              }
+              /* Engine choice (v3.9.26): a saved Settings choice wins — an
+                 empty saved value means the user picked the system default.
+                 Otherwise Google TTS first (its voices sound far more human
+                 than the stock engine on most devices), then Samsung TTS,
+                 then the system default. */
+              private String firstAvailableEngine() {
                   try {
-                      // Prefer Google's TTS engine — its voices sound far more
-                      // human than the stock Samsung engine on most devices.
-                      getPackageManager().getPackageInfo("com.google.android.tts", 0);
-                      engine = "com.google.android.tts";
+                      android.content.SharedPreferences p = getSharedPreferences("weather_realtime", MODE_PRIVATE);
+                      if (p.contains("tts_engine")) {
+                          String saved = p.getString("tts_engine", "");
+                          if (saved != null && saved.length() > 0) {
+                              if (engineInstalled(saved)) return saved;
+                          } else {
+                              return null; // user explicitly chose the system default
+                          }
+                      }
                   } catch (Exception ignored) {}
+                  if (engineInstalled("com.google.android.tts")) return "com.google.android.tts";
+                  if (engineInstalled("com.samsung.SMT")) return "com.samsung.SMT";
+                  return null;
+              }
+              /* Save a voice choice (name + the engine it belongs to) so the
+                 Settings picker's choice — and the scorer's first pick —
+                 stick across launches (v3.9.26). */
+              private void persistVoice(String name) {
+                  try {
+                      getSharedPreferences("weather_realtime", MODE_PRIVATE).edit()
+                          .putString("tts_voice_name", name == null ? "" : name)
+                          .putString("tts_voice_engine", ttsEnginePkg == null ? "" : ttsEnginePkg)
+                          .commit();
+                  } catch (Exception ignored) {}
+              }
+              private String savedVoiceNameForCurrentEngine() {
+                  try {
+                      android.content.SharedPreferences p = getSharedPreferences("weather_realtime", MODE_PRIVATE);
+                      String eng = p.getString("tts_voice_engine", null);
+                      String cur = ttsEnginePkg == null ? "" : ttsEnginePkg;
+                      if (eng != null && eng.equals(cur)) {
+                          String n = p.getString("tts_voice_name", null);
+                          if (n != null && n.length() > 0) return n;
+                      }
+                  } catch (Exception ignored) {}
+                  return null;
+              }
+              private void createTts(String engine) {
+                  ttsEnginePkg = engine;
+                  activeVoiceName = "";
+                  ttsReady = false;
                   tts = new TextToSpeech(this, new TextToSpeech.OnInitListener() {
                       @Override
                       public void onInit(int status) {
@@ -424,7 +610,8 @@ jobs:
                                   } catch (Exception ignored) {}
                                   if (pendingTts != null) {
                                       String text = pendingTts; pendingTts = null;
-                                      try { doTtsSpeak(text); } catch (Exception ignored) {}
+                                      int sc = pendingTtsScore; pendingTtsScore = -1;
+                                      try { doTtsSpeak(text, sc); } catch (Exception ignored) {}
                                   }
                               }
                           }
@@ -433,12 +620,29 @@ jobs:
               }
               /* Pick the highest-quality English voice the engine offers.
                  Neural / natural / premium voices sound far more human than
-                 the default compact voice, so prefer them by name and quality. */
+                 the default compact voice, so prefer them by name and quality.
+                 v3.9.26: a saved voice (from Settings, or the scorer's first
+                 pick) is restored by exact name before scoring, and network
+                 voices are heavily penalized so on-device voices win. */
               private void pickBestTtsVoice() {
                   try {
                       if (tts == null) return;
                       java.util.Set<android.speech.tts.Voice> voices = tts.getVoices();
                       if (voices == null || voices.isEmpty()) return;
+                      String saved = savedVoiceNameForCurrentEngine();
+                      if (saved != null) {
+                          for (android.speech.tts.Voice v : voices) {
+                              if (saved.equals(v.getName())) {
+                                  try { tts.setVoice(v); } catch (Exception ignored) {}
+                                  activeVoiceName = saved;
+                                  return;
+                              }
+                          }
+                          // Saved voice not in this (possibly still-loading)
+                          // list: score a voice for now, but do NOT overwrite
+                          // the saved name — the delayed re-pick restores it
+                          // once the full list arrives.
+                      }
                       android.speech.tts.Voice best = null;
                       int bestScore = -1000000;
                       for (android.speech.tts.Voice v : voices) {
@@ -460,10 +664,16 @@ jobs:
                               if (q >= 400) s += 25;
                               else if (q >= 300) s += 10;
                           } catch (Exception ignored) {}
-                          if (v.isNetworkConnectionRequired()) s -= 5;
+                          // v3.9.26: on-device voices strongly preferred — a
+                          // network voice can stall mid-report on weak Wi-Fi.
+                          if (v.isNetworkConnectionRequired()) s -= 80;
                           if (s > bestScore) { bestScore = s; best = v; }
                       }
-                      if (best != null) { try { tts.setVoice(best); } catch (Exception ignored) {} }
+                      if (best != null) {
+                          try { tts.setVoice(best); } catch (Exception ignored) {}
+                          activeVoiceName = best.getName() == null ? "" : best.getName();
+                          if (saved == null && activeVoiceName.length() > 0) persistVoice(activeVoiceName);
+                      }
                   } catch (Exception ignored) {}
               }
               private void jsCall(final String expr) {
@@ -477,9 +687,22 @@ jobs:
                       });
                   } catch (Exception ignored) {}
               }
-              private String doTtsSpeak(String text) {
+              private String doTtsSpeak(String text) { return doTtsSpeak(text, -1); }
+              /* Delivery presets (v3.9.26): emergencies (score >= 900) speak
+                 slightly faster and lower — firmer — than routine reports,
+                 which keep the standard 0.85 rate / 0.93 pitch. Android's
+                 speak() Bundle carries no rate/pitch keys, so the preset is
+                 set on the engine immediately before the utterance; the
+                 presenter serializes speech (one utterance at a time, the
+                 next only after real silence), so each item in a mixed
+                 queue still gets its own delivery. */
+              private String doTtsSpeak(String text, int score) {
                   String id = "utt" + (++ttsUtteranceSeq);
                   try {
+                      try {
+                          if (score >= 900) { tts.setSpeechRate(0.95f); tts.setPitch(0.90f); }
+                          else { tts.setSpeechRate(0.85f); tts.setPitch(0.93f); }
+                      } catch (Exception ignored) {}
                       tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id);
                       speakInfo = "device voice: " + text.length() + " chars";
                   } catch (Exception ignored) { speakInfo = "device voice failed"; }
