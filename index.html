@@ -835,8 +835,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
       <button type="button" class="toggle" id="tgl-quiet" aria-pressed="true">On</button>
     </div>
     <div class="setting-row">
-      <span>Traffic hazard announcements (weather-related road incidents)</span>
-      <button type="button" class="toggle" id="tgl-traffic" aria-pressed="true">On</button>
+      <span>Traffic hazard announcements (waiting for access)</span>
+      <button type="button" class="toggle" id="tgl-traffic" aria-pressed="false">Off</button>
     </div>
     <div class="setting-row">
       <span>Voice chatter (regular updates)</span>
@@ -855,8 +855,20 @@ svg.leaflet-image-layer.leaflet-interactive path {
       <span style="text-align:right;"><span id="voice-status" style="font-weight:bold;">Setting up…</span><br><span id="voice-detail" style="font-size:12px;color:#999;">—</span></span>
     </div>
     <div class="setting-row">
+      <span>Voice engine</span>
+      <span id="voice-engines" style="text-align:right;">Device voice</span>
+    </div>
+    <div class="setting-row" style="display:block;">
+      <span>Choose a voice (tap one to hear it)</span>
+      <div id="voice-list"></div>
+    </div>
+    <div class="setting-row">
       <span>Background music</span>
       <button type="button" class="toggle" id="tgl-music" aria-pressed="true">On</button>
+    </div>
+    <div class="setting-row">
+      <span>Smooth radar (longer, faster loop)</span>
+      <button type="button" class="toggle" id="tgl-smooth-radar" aria-pressed="true">On</button>
     </div>
     <div class="setting-row">
       <span>TV mode (large text and buttons)</span>
@@ -889,8 +901,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.25";
-const WRT_VERSION_CODE = 83;
+const WRT_VERSION = "3.9.26";
+const WRT_VERSION_CODE = 84;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -953,13 +965,22 @@ function expandStates(text) {
    instead of dropping the utterance. */
 let utteranceSeq = 0;
 const pvIdMap = {}; // native utterance id -> our speaker id
-function ttsSpeak(text) {
+function ttsSpeak(text, score) {
   text = expandStates(text);
   voice.lastSpoken = text;
   const id = "s" + (++utteranceSeq);
   try {
     if (typeof LynxosTts !== "undefined" && LynxosTts.speak) {
-      const pid = LynxosTts.speak(text);
+      let pid = null;
+      // v3.9.26: narration items carry their score natively so emergencies
+      // get the firmer delivery. A distinct method name, not an overload —
+      // the WebView JS bridge resolves overloads unreliably on some TVs.
+      // Callers without a score keep the plain speak() at standard delivery.
+      if (typeof score === "number" && LynxosTts.speakWithScore) {
+        pid = LynxosTts.speakWithScore(text, score);
+      } else {
+        pid = LynxosTts.speak(text);
+      }
       if (pid) { pvIdMap[pid] = id; return id; }
     }
   } catch (e) {}
@@ -1040,7 +1061,7 @@ const presenter = {
       if (myEpoch !== this.epoch) return; // cleared mid-flight: stay silent
       ensureMusic();
       musicDuck(true); // dip the music bed while the voice reports
-      const id = ttsSpeak(item.text);
+      const id = ttsSpeak(item.text, item.score);
       if (!id) {
         // Device voice still warming up: put the item back and wait — never skip.
         try {
@@ -1368,7 +1389,7 @@ function initMap() {
   loadStormCells();
   startIdleDrift();
   setInterval(loadRadar, 5 * 60 * 1000);
-  setInterval(loadStormCells, 2 * 60 * 1000);
+  setInterval(loadStormCells, 60 * 1000); // v3.9.26: storm cells every minute (was 2)
 }
 
 /* Glowing threat polygons for active alerts — the YallBot high-tech overlay. */
@@ -1504,6 +1525,16 @@ function iemReachable() {
   return iemOkPromise;
 }
 
+/* Smooth radar (v3.9.26): a longer, faster loop — 12 frames (a 60-minute
+   loop) stepping every ~550ms instead of 8 frames every 900ms. The old
+   tuning dated from the Fire TV Stick; the Onn 4K Pro and the Galaxy A17
+   handle the bigger loop fine. Settings toggle, default on; turning it
+   off restores exactly the old values. Read fresh at every radar load and
+   animation start, so a toggle applies on the next load with no rebuild. */
+function smoothRadar() { return store.get("smooth_radar", "1") === "1"; }
+function radarFrameCount() { return smoothRadar() ? 12 : 8; }
+function radarTickMs() { return smoothRadar() ? 550 : 900; }
+
 async function loadRadar() {
   if (!map) return;
   // Build the new frame set FIRST, hidden. The old animation keeps playing
@@ -1512,13 +1543,14 @@ async function loadRadar() {
   const newLayers = [];
   if (await iemReachable()) {
     // Iowa Environmental Mesonet: the real NWS NEXRAD Level-III base
-    // reflectivity mosaic — the TV-news look. 8 frames = a 40-minute loop.
-    // Fewer, preloaded frames beat a longer loop that stutters on slow
-    // devices: every frame's tiles are fetched BEFORE the animation
-    // starts, so it never shows a half-loaded frame.
+    // reflectivity mosaic — the TV-news look. Frame count comes from the
+    // Smooth radar setting (12 frames = a 60-minute loop, 8 = 40 minutes).
+    // Every frame's tiles are fetched BEFORE the animation starts, so it
+    // never shows a half-loaded frame.
     const base = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913";
     const steps = [""];
-    for (let m = 5; m <= 35; m += 5) steps.push("-m" + (m < 10 ? "0" : "") + m + "m");
+    const maxMin = (radarFrameCount() - 1) * 5;
+    for (let m = 5; m <= maxMin; m += 5) steps.push("-m" + (m < 10 ? "0" : "") + m + "m");
     for (const s of steps) {
       newLayers.push(L.tileLayer(base + s + "/{z}/{x}/{y}.png?t=" + epochMin, {
         opacity: 0, zIndex: 10, className: "radar-frame",
@@ -1574,9 +1606,10 @@ function radarAnimTick() {
   try { radarLayers[radarFrameIndex].setOpacity(0.85); } catch (e) {}
 }
 /* While the camera glides to a new tour stop, park the radar on the newest
-   frame instead of animating all 8: that cuts tile traffic 8x mid-move, so
-   the new area's tiles finish loading before the narration starts and the
-   radar no longer lags behind the tour on slower TV hardware. */
+   frame instead of animating all of them: that cuts tile traffic by the
+   frame count mid-move, so the new area's tiles finish loading before the
+   narration starts and the radar no longer lags behind the tour on slower
+   TV hardware. */
 let radarMoveResumeTimer = null;
 function holdRadarForMove() {
   try {
@@ -1591,7 +1624,7 @@ function releaseRadarAfterMove() {
 }
 function startRadarAnim() {
   if (radarAnimTimer) clearInterval(radarAnimTimer);
-  radarAnimTimer = setInterval(radarAnimTick, 900);
+  radarAnimTimer = setInterval(radarAnimTick, radarTickMs());
 }
 function stopRadarAnim() {
   if (radarAnimTimer) { clearInterval(radarAnimTimer); radarAnimTimer = null; }
@@ -2286,6 +2319,39 @@ function buildAnnouncement(p, f) {
   return fixSpokenTimes(text);
 }
 
+/* Condensed re-read (v3.9.26): when an alert that was already narrated in
+   full is read AGAIN — the chatter check-ins circling back, or a recap —
+   speak this short form instead of the whole warning text a second time:
+   event, area, expiry, and one key detail. First narrations (tour,
+   new-alert, startup) always use the full buildAnnouncement, unchanged. */
+function buildShortAnnouncement(p, bare) {
+  const event = p.event || "Weather alert";
+  const area = formatArea(p);
+  const exp = expiresSpoken(p);
+  let text = (bare ? "" : "Update: ") + event + (area ? " for " + area : "") + (exp ? ", " + exp : "") + ".";
+  const detail = extractKeyDetail(p.description || "");
+  if (detail) text += " " + detail;
+  return fixSpokenTimes(text);
+}
+
+/* One key detail for the short form: the warning's WHAT sentence if it has
+   one, else its IMPACTS sentence, else the first sentence of the text. */
+function extractKeyDetail(desc) {
+  if (!desc) return null;
+  const clean = (s) => s.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "");
+  const finish = (s) => {
+    const c = clean(s || "");
+    if (!c) return null;
+    const cut = sentenceCut(c, 220);
+    return /[.!?]$/.test(cut) ? cut : cut + ".";
+  };
+  const what = desc.match(/\*\s*WHAT\.{0,3}\s*([^\n*]+)/i);
+  if (what) { const d = finish(what[1]); if (d) return d; }
+  const impacts = desc.match(/\*\s*IMPACTS?\.{0,3}\s*([^\n*]+)/i);
+  if (impacts) { const d = finish(impacts[1]); if (d) return d; }
+  return finish(clean(desc).split(". ")[0]);
+}
+
 /* The NWS IMPACT line ("You are in a life-threatening situation...") — the
    in-depth detail a listener needs for a tornado warning. */
 function extractImpact(desc) {
@@ -2532,9 +2598,12 @@ function recapAlerts() {
     return;
   }
   const top = feats.slice(0, 5);
+  // Alerts already narrated in full get the short form in a recap too
+  // (v3.9.26) — captured before noteNarrated marks them all as read.
+  const recapShort = new Set(top.filter(f => lastNarratedAt.has(f.id)).map(f => f.id));
   for (const f of top) noteNarrated(f);
   let text = "Recap. " + feats.length + " active alerts in the United States. The most severe: ";
-  text += top.map((f, i) => (i + 1) + ". " + buildAnnouncement(f.properties || {}, f)).join(" ");
+  text += top.map((f, i) => (i + 1) + ". " + (recapShort.has(f.id) ? buildShortAnnouncement(f.properties || {}, true) : buildAnnouncement(f.properties || {}, f))).join(" ");
   if (feats.length > 5) text += " Plus " + (feats.length - 5) + " more alerts in the list.";
   const c0 = alertCentroid(feats[0]);
   queueSpeech(text, 999, c0 ? { lat: c0.lat, lon: c0.lon, zoom: 7 } : null);
@@ -2605,8 +2674,12 @@ function chatterUpdate() {
     chatterIndex++;
     const p = pick.properties || {};
     const c = alertCentroid(pick);
+    // Repeat narration gets the short form (v3.9.26): if this alert was
+    // already read in full once, the check-in is a condensed update, not
+    // the whole warning again. Checked BEFORE noteNarrated marks it.
+    const isRepeat = lastNarratedAt.has(pick.id);
     noteNarrated(pick);
-    queueSpeech(buildAnnouncement(p, pick), 60, c ? { lat: c.lat, lon: c.lon, zoom: 7 } : null);
+    queueSpeech(isRepeat ? buildShortAnnouncement(p) : buildAnnouncement(p, pick), 60, c ? { lat: c.lat, lon: c.lon, zoom: 7 } : null);
   }
 }
 function chatterMode() { return store.get("chatter", "chatty"); }
@@ -2762,7 +2835,10 @@ let trafficLayer = null;
 const seenTrafficIds = new Set();
 
 function trafficEnabled() {
-  return store.get("traffic", "1") === "1";
+  // v3.9.26: default OFF — the TomTom key still has no traffic access, so
+  // the feature stays quiet and labeled "waiting for access" in Settings
+  // instead of presenting as live. A saved choice is still respected.
+  return store.get("traffic", "0") === "1";
 }
 
 function trafficBbox(lat, lon, halfDeg) {
@@ -3458,6 +3534,7 @@ document.getElementById("btn-myarea").addEventListener("click", () => {
   } else {
     queueSpeech("Your location is not set. Open Settings to set it.", 999);
     showPanel("settings-panel");
+    renderVoicePicker();
   }
 });
 
@@ -3475,6 +3552,7 @@ document.getElementById("btn-close-alerts").addEventListener("click", () => {
 document.getElementById("btn-settings").addEventListener("click", () => {
   panelFromDrawer = false;
   showPanel("settings-panel");
+  renderVoicePicker();
   document.getElementById("btn-close-settings").focus();
 });
 document.getElementById("btn-close-settings").addEventListener("click", () => {
@@ -3647,6 +3725,26 @@ document.getElementById("tgl-tvmode").addEventListener("click", () => {
 })();
 applyTvMode();
 
+/* Smooth radar toggle (v3.9.26): on = 12 frames at a ~550ms step, off =
+   exactly the old 8 frames at 900ms. Applies immediately by rebuilding the
+   radar loop; the stored value is read on every load and animation start,
+   so it also applies on app restart with no rebuild. */
+function syncSmoothRadarToggle() {
+  const t = document.getElementById("tgl-smooth-radar");
+  if (!t) return;
+  const on = smoothRadar();
+  t.setAttribute("aria-pressed", String(on));
+  t.textContent = on ? "On" : "Off";
+}
+document.getElementById("tgl-smooth-radar").addEventListener("click", () => {
+  const on = !smoothRadar();
+  store.set("smooth_radar", on ? "1" : "0");
+  syncSmoothRadarToggle();
+  queueSpeech(on ? "Smooth radar on." : "Smooth radar off.", 999);
+  loadRadar();
+});
+syncSmoothRadarToggle();
+
 /* Native back-button handshake: the app tells Android whether a menu or
    panel is open (via the store, which the native side can read), and the
    native back handler asks us to close it before ever exiting. */
@@ -3688,14 +3786,14 @@ document.getElementById("tgl-quiet").addEventListener("click", () => {
 });
 
 function syncTrafficToggle() {
-  const on = store.get("traffic", "1") === "1";
+  const on = store.get("traffic", "0") === "1";
   const t = document.getElementById("tgl-traffic");
   if (!t) return;
   t.setAttribute("aria-pressed", String(on));
   t.textContent = on ? "On" : "Off";
 }
 document.getElementById("tgl-traffic").addEventListener("click", () => {
-  const on = store.get("traffic", "1") === "1";
+  const on = store.get("traffic", "0") === "1";
   store.set("traffic", on ? "0" : "1");
   syncTrafficToggle();
   if (on) clearTrafficLayer();
@@ -3724,7 +3822,10 @@ function updateVoiceStatus() {
   } catch (e) {}
   try {
     if (typeof LynxosTts !== "undefined" && LynxosTts.isReady && LynxosTts.isReady()) {
-      el.textContent = "Ready (device voice)";
+      // v3.9.26: name the active engine and voice, not just "device voice".
+      let info = "";
+      try { if (LynxosTts.getVoiceInfo) info = LynxosTts.getVoiceInfo() || ""; } catch (e) { info = ""; }
+      el.textContent = info ? "Ready \u2014 " + info : "Ready (device voice)";
       el.style.color = "#7fd67f";
       return;
     }
@@ -3738,6 +3839,86 @@ updateVoiceStatus();
 document.getElementById("btn-testvoice").addEventListener("click", () => {
   queueSpeech("Voice check.", 999);
 });
+
+/* Voice picker (v3.9.26): Settings lists the current engine's US voices as
+   real buttons. Tapping one applies it natively (saved, so it sticks
+   across launches) and speaks a test phrase in the new voice. Engines can
+   be switched when more than one is installed — Google first, then
+   Samsung, then the system default. With only one engine its name is
+   shown as plain text; the current voice is marked, never a dead button. */
+function renderVoicePicker() {
+  const engWrap = document.getElementById("voice-engines");
+  const listWrap = document.getElementById("voice-list");
+  if (!engWrap || !listWrap) return;
+  engWrap.textContent = "";
+  listWrap.textContent = "";
+  if (typeof LynxosTts === "undefined" || !LynxosTts.listVoices) {
+    engWrap.textContent = "Device voice";
+    return;
+  }
+  let engines = [];
+  try { engines = JSON.parse(LynxosTts.getEngines() || "[]"); } catch (e) { engines = []; }
+  let current = "";
+  try { if (LynxosTts.getCurrentEngine) current = LynxosTts.getCurrentEngine() || ""; } catch (e) {}
+  if (engines.length > 1) {
+    for (const eng of engines) {
+      if (eng.pkg === current) {
+        const s = document.createElement("span");
+        s.style.fontWeight = "bold";
+        s.textContent = eng.label + " (current)";
+        engWrap.appendChild(s);
+      } else {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "toggle";
+        b.style.minWidth = "120px";
+        b.style.marginLeft = "8px";
+        b.textContent = eng.label;
+        b.setAttribute("aria-pressed", "false");
+        b.setAttribute("aria-label", "Switch voice engine to " + eng.label);
+        b.addEventListener("click", () => {
+          try { LynxosTts.setEngine(eng.pkg); } catch (e) {}
+          queueSpeech("Switching voice engine to " + eng.label + ".", 999);
+          // The new engine's voice list loads async — refresh once it lands.
+          setTimeout(renderVoicePicker, 4000);
+          setTimeout(renderVoicePicker, 9000);
+        });
+        engWrap.appendChild(b);
+      }
+    }
+  } else if (engines.length === 1) {
+    engWrap.textContent = engines[0].label;
+  } else {
+    engWrap.textContent = "Device voice";
+  }
+  let voices = [];
+  try { voices = JSON.parse(LynxosTts.listVoices() || "[]"); } catch (e) { voices = []; }
+  if (!voices.length) {
+    const p = document.createElement("div");
+    p.style.cssText = "color:#999;font-size:14px;margin-top:8px;";
+    p.textContent = "Voice list is still loading. Close and reopen Settings in a few seconds.";
+    listWrap.appendChild(p);
+    return;
+  }
+  for (const v of voices) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "toggle";
+    b.style.display = "block";
+    b.style.width = "100%";
+    b.style.marginTop = "8px";
+    b.style.textAlign = "left";
+    b.textContent = v.name + (v.network ? " \u2014 needs network" : " \u2014 on device") + (v.current ? " (current)" : "");
+    b.setAttribute("aria-pressed", String(!!v.current));
+    b.setAttribute("aria-label", "Voice " + v.name + (v.network ? ", needs network" : ", stored on this device") + (v.current ? ", current voice" : ""));
+    b.addEventListener("click", () => {
+      try { LynxosTts.setVoice(v.name); } catch (e) {}
+      queueSpeech("Voice check. This is how I will sound for weather reports.", 999);
+      setTimeout(renderVoicePicker, 800);
+    });
+    listWrap.appendChild(b);
+  }
+}
 
 /* In-app updates: checks the GitHub releases feed for this repo, compares
    the release's version code against the running build, and — on the real
