@@ -684,7 +684,10 @@ svg.leaflet-image-layer.leaflet-interactive path {
   html, body { margin: 0; padding: 0; height: 100%; background: #000; color: #fff;
     font-family: system-ui, -apple-system, sans-serif; overflow: hidden; }
   #weather-realtime-app { position: fixed; inset: 0; }
-  #radar-map { position: absolute; inset: 0; background: #0a1622; z-index: 1; }
+  #radar-map { position: absolute; inset: 0; background: #232b26; z-index: 1; }
+  /* v3.9.28: unloaded tile areas blend into a mid-dark earth tone close
+     to the satellite imagery instead of glaring near-black mid-flight. */
+  .leaflet-container { background: #232b26; }
   .leaflet-container { background: #000; font-family: inherit; }
   /* YallBot-style high-tech glow on the radar tiles */
   .leaflet-tile-pane .radar-frame {
@@ -914,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.27";
-const WRT_VERSION_CODE = 85;
+const WRT_VERSION = "3.9.28";
+const WRT_VERSION_CODE = 86;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1020,8 +1023,11 @@ const presenter = {
   epoch: 0, // bumped by clear(): a stale fly-to arrival stays silent
   settleSeq: 0, // bumped by settleThenNext()/clear(): a stale settle wait stays silent
 
-  /* move: {lat, lon, zoom} or null. score >= 900 interrupts everything. */
-  add(text, move, score) {
+  /* move: {lat, lon, zoom} or null. score >= 900 interrupts everything.
+     alertId (optional): the NWS alert this narration belongs to — the
+     pump drops the item silently if that alert has left the active
+     feed by the time it reaches the front (live edge, v3.9.28). */
+  add(text, move, score, alertId) {
     if (!voice.enabled || !text) return;
     score = score || 50;
     if (score >= 900) {
@@ -1029,19 +1035,19 @@ const presenter = {
       // news — a warning jumping in no longer kills a report mid-sentence.
       const resume = this.currentItem;
       this.clear();
-      this.queue.unshift({ text, move: move || null, score });
+      this.queue.unshift({ text, move: move || null, score, alertId: alertId || null });
       if (resume) this.queue.push(resume);
       this.pump();
       return;
     }
-    this.queue.push({ text, move: move || null, score });
+    this.queue.push({ text, move: move || null, score, alertId: alertId || null });
     this.queue.sort((a, b) => b.score - a.score);
     if (this.queue.length > 8) this.queue.length = 8; // don't go stale
     this.pump();
   },
 
-  urgent(text, move) {
-    this.add(text, move, 950);
+  urgent(text, move, alertId) {
+    this.add(text, move, 950, alertId);
   },
 
   clear() {
@@ -1067,7 +1073,21 @@ const presenter = {
       }
     } catch (e) {}
     this.busy = true;
-    const item = this.queue.shift();
+    let item = this.queue.shift();
+    // Live edge (v3.9.28): a queued report whose alert has already left
+    // the active feed — expired, cancelled, or superseded by an update
+    // issued under a new id — is dropped silently instead of being
+    // narrated stale. Only items carrying an alert id are checked;
+    // summaries, recaps and user-tapped reports always play.
+    while (item && item.alertId && currentFeatures.length &&
+           !currentFeatures.some(f => f.id === item.alertId)) {
+      item = this.queue.shift();
+    }
+    if (!item) {
+      this.busy = false;
+      setTimeout(() => scheduleTourNext(), 300);
+      return;
+    }
     this.currentItem = item;
     const myEpoch = this.epoch;
     const doSpeak = () => {
@@ -1088,6 +1108,10 @@ const presenter = {
         this.next(); return;
       }
       this.currentId = id;
+      // Warm the next queued stop's tiles while this report is read,
+      // so its flight lands on loaded imagery (v3.9.28, item 2c).
+      const nxtStop = this.queue[0];
+      if (nxtStop && nxtStop.move) prefetchTilesFor(nxtStop.move.lat, nxtStop.move.lon, nxtStop.move.zoom || 7);
       // Watchdog only: the native side reports real utterance completion,
       // so this timer should essentially never fire. It exists in case
       // the finished-callback is ever lost — set far beyond any real
@@ -1099,11 +1123,21 @@ const presenter = {
     };
     if (item.move && map) {
       let moved = false;
-      const arrived = () => { if (moved) return; moved = true; doSpeak(); };
+      const arrived = () => {
+        if (moved) return; moved = true;
+        try { map.off("moveend", arrived); } catch (e) {}
+        doSpeak();
+      };
       try {
+        startPresenterFlight(item.move.lat, item.move.lon, item.move.zoom || 7);
         map.once("moveend", arrived);
-        smoothPan(item.move.lat, item.move.lon, item.move.zoom || 7);
-        setTimeout(arrived, 9000); // fallback if moveend never fires (glides run up to 6s)
+        // Cap (v3.9.28): the voice starts when the flight lands, or
+        // after 4 seconds at the very latest — a long flight can no
+        // longer hold the report hostage. The flight itself is capped
+        // at 3.5s inside startPresenterFlight. An interrupted flight
+        // still resolves exactly once: `moved` dedupes, and doSpeak
+        // re-checks the epoch, so a superseded item stays silent.
+        setTimeout(arrived, 4000);
       } catch (e) { arrived(); }
     } else {
       doSpeak();
@@ -1295,8 +1329,8 @@ function stopMusic() {
 
 /* Queue speech. Higher score = sooner. 900+ interrupts what's playing.
    move is optional {lat, lon, zoom} — the radar flies there first. */
-function queueSpeech(text, score, move) {
-  presenter.add(text, move || null, score || 50);
+function queueSpeech(text, score, move, alertId) {
+  presenter.add(text, move || null, score || 50, alertId);
 }
 
 function repeatLast() {
@@ -1382,6 +1416,11 @@ function requestLocation(done) {
 /* ============ Map / radar ============ */
 let map = null;
 let radarLayers = [];
+/* Tile URL templates — the single source the tile layers are built from,
+   and what the next-stop prefetch (item 2c) warms tiles from. */
+const BASE_TILE_TEMPLATE = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
+const LABEL_TILE_TEMPLATE = "https://{s}.basemaps.cartocdn.com/dark_only_labels/{z}/{x}/{y}{r}.png";
+let radarTileTemplate = ""; // set by loadRadar() for the current frame set
 
 function initMap() {
   if (typeof L === "undefined") {
@@ -1397,11 +1436,11 @@ function initMap() {
   document.getElementById("radar-map").setAttribute("tabindex", "-1");
   // Satellite imagery base (the TV-weather look) with city labels on top,
   // so the map looks like real earth instead of a cartoon.
-  L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
+  L.tileLayer(BASE_TILE_TEMPLATE, {
     maxZoom: 12, attribution: "Imagery: Esri World Imagery",
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
-  L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_only_labels/{z}/{x}/{y}{r}.png", {
+  L.tileLayer(LABEL_TILE_TEMPLATE, {
     maxZoom: 12, zIndex: 20,
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
@@ -1569,6 +1608,7 @@ async function loadRadar() {
     // Every frame's tiles are fetched BEFORE the animation starts, so it
     // never shows a half-loaded frame.
     const base = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913";
+    radarTileTemplate = base + "/{z}/{x}/{y}.png?t=" + epochMin; // frame 0, for prefetch
     const steps = [""];
     const maxMin = (radarFrameCount() - 1) * 5;
     for (let m = 5; m <= maxMin; m += 5) steps.push("-m" + (m < 10 ? "0" : "") + m + "m");
@@ -1590,10 +1630,13 @@ async function loadRadar() {
       const past = data.radar && data.radar.past;
       if (!past || !past.length) return;
       const frames = past.slice(-8);
+      let firstUrl = "";
       for (const f of frames) {
         const url = "https://tilecache.rainviewer.com" + f.path + "/256/{z}/{x}/{y}/5/1_1.png"; // 5 = NEXRAD Level III palette
+        if (!firstUrl) firstUrl = url;
         newLayers.push(L.tileLayer(url, { opacity: 0, zIndex: 10, className: "radar-frame", keepBuffer: 5, updateWhenIdle: false }));
       }
+      radarTileTemplate = firstUrl; // for prefetch
     } catch (e) { return; }
   }
   if (!newLayers.length) return;
@@ -1613,6 +1656,7 @@ async function loadRadar() {
   for (const l of radarLayers) { try { map.removeLayer(l); } catch (e) {} }
   stopRadarAnim();
   radarLayers = newLayers;
+  warmedTileUrls.clear(); // tile URLs changed with the new frame set
   radarFrameIndex = 0;
   radarLayers[0].setOpacity(0.85);
   startRadarAnim();
@@ -1655,6 +1699,56 @@ function stopRadarAnim() {
    the map glides state to state, so the animation stays silky on slower
    devices. Uses panTo (a smooth slide) instead of flyTo (a zoom-out-zoom-in
    that forces the phone to reload tiles mid-move). */
+/* Tile prefetch (v3.9.28, item 2c): while the presenter reads the
+   current stop, warm the browser's tile cache for the NEXT stop so a
+   long flight lands on loaded imagery instead of dark patches. Tiles
+   are requested as plain images built from the layers' own URL
+   templates — the real map never moves. Bounded: at most 24 tiles per
+   layer and 3 layers (satellite base, labels, current radar frame)
+   per stop, center tiles first, and each URL is warmed at most once
+   per radar load (the set clears when the radar frames roll over). */
+const warmedTileUrls = new Set();
+function tileUrlFromTemplate(tpl, z, x, y) {
+  const subs = "abcd";
+  return tpl.replace("{s}", subs[Math.abs(x + y) % 4])
+            .replace("{r}", "")
+            .replace("{z}", String(z)).replace("{x}", String(x)).replace("{y}", String(y));
+}
+function prefetchTilesFor(lat, lon, zoom) {
+  if (!map || lat == null || lon == null || typeof L === "undefined") return;
+  try {
+    const z = Math.max(2, Math.min(12, Math.round(zoom || 7)));
+    const size = map.getSize();
+    const c = map.project(L.latLng(lat, lon), z);
+    const cx = Math.floor(c.x / 256), cy = Math.floor(c.y / 256);
+    const hx = Math.max(1, Math.ceil(size.x / 256 / 2));
+    const hy = Math.max(1, Math.ceil(size.y / 256 / 2));
+    const coords = [];
+    for (let x = cx - hx; x <= cx + hx; x++)
+      for (let y = cy - hy; y <= cy + hy; y++)
+        coords.push({ x, y, d: (x - cx) * (x - cx) + (y - cy) * (y - cy) });
+    coords.sort((a, b) => a.d - b.d);
+    const maxTile = Math.pow(2, z);
+    const templates = [BASE_TILE_TEMPLATE, LABEL_TILE_TEMPLATE];
+    if (radarTileTemplate) templates.push(radarTileTemplate);
+    for (const tpl of templates) {
+      let used = 0;
+      for (const t of coords) {
+        if (used >= 24) break;
+        if (t.y < 0 || t.y >= maxTile) continue;
+        const wx = ((t.x % maxTile) + maxTile) % maxTile;
+        const url = tileUrlFromTemplate(tpl, z, wx, t.y);
+        if (warmedTileUrls.has(url)) { used++; continue; }
+        warmedTileUrls.add(url);
+        const img = new Image();
+        img.src = url;
+        used++;
+      }
+    }
+    if (warmedTileUrls.size > 1200) warmedTileUrls.clear();
+  } catch (e) {}
+}
+
 let panResumeTimer = null;
 function smoothPan(lat, lon, zoom) {
   if (!map) return;
@@ -1692,6 +1786,37 @@ function smoothPan(lat, lon, zoom) {
   } catch (e) {
     try { map.setView([lat, lon], zoom || map.getZoom()); } catch (e2) {}
   }
+}
+
+/* Presenter flights (v3.9.28, item 3): ONE atomic flyTo per report —
+   center and zoom travel together and a single moveend means "arrived".
+   The old path was a panTo glide of up to 6s, followed by a separate
+   deferred setZoom (panResumeTimer) that the presenter never waited
+   for, all gated by a fixed 9s fallback: on a busy main thread the
+   glide stretched, the fallback fired first, and the camera landed
+   whenever the starved animation got its frames — often as the
+   report ended. Duration is distance-scaled but capped at 3.5s, so
+   cross-country jumps stay snappy. */
+function startPresenterFlight(lat, lon, zoom) {
+  if (!map) return;
+  pauseDrift(2); // let the alert move finish before the drift resumes
+  // No deferred zoom step from an earlier smoothPan may fire mid-flight
+  // or consume this flight's moveend.
+  if (panResumeTimer) { clearTimeout(panResumeTimer); panResumeTimer = null; }
+  holdRadarForMove(); // park the radar on its newest frame while flying
+  try { map.stop(); } catch (e) {} // end any drift/previous glide cleanly
+  const from = map.getCenter();
+  const dist = distanceMiles(from.lat, from.lng, lat, lon);
+  const dur = Math.min(3.5, Math.max(1.0, 0.8 + dist / 700));
+  map.flyTo([lat, lon], zoom || map.getZoom(), { animate: true, duration: dur });
+  try {
+    map.once("moveend", () => {
+      if (radarMoveResumeTimer) clearTimeout(radarMoveResumeTimer);
+      radarMoveResumeTimer = setTimeout(releaseRadarAfterMove, 1500);
+    });
+  } catch (e) {}
+  // Hard fallback in case moveend never fires: never leave the loop parked.
+  setTimeout(() => { if (!radarAnimTimer) releaseRadarAfterMove(); }, dur * 1000 + 8000);
 }
 
 let lastPan = 0;
@@ -1797,7 +1922,10 @@ function scheduleTourNext() {
     // Threat banner follows the tour — like YallBot's stream title.
     // (The banner is also an aria-live region, so TalkBack announces it.)
     setThreatBanner(tp);
-    presenter.add(intro + buildAnnouncement(tp), c ? { lat: c.lat, lon: c.lon, zoom } : null, 60);
+    presenter.add(intro + buildAnnouncement(tp), c ? { lat: c.lat, lon: c.lon, zoom } : null, 60, f.id);
+    // Warm the likely next stop's tiles while this one is read (item 2c).
+    const nxtF = feats.find(g => g !== f);
+    if (nxtF) { const nc = alertCentroid(nxtF); if (nc) prefetchTilesFor(nc.lat, nc.lon, 7); }
   } catch (e) {}
 }
 
@@ -2703,7 +2831,7 @@ function chatterUpdate() {
     // the whole warning again. Checked BEFORE noteNarrated marks it.
     const isRepeat = lastNarratedAt.has(pick.id);
     noteNarrated(pick);
-    queueSpeech(isRepeat ? buildShortAnnouncement(p) : buildAnnouncement(p, pick), 60, c ? { lat: c.lat, lon: c.lon, zoom: 7 } : null);
+    queueSpeech(isRepeat ? buildShortAnnouncement(p) : buildAnnouncement(p, pick), 60, c ? { lat: c.lat, lon: c.lon, zoom: 7 } : null, pick.id);
   }
 }
 function chatterMode() { return store.get("chatter", "chatty"); }
@@ -3353,7 +3481,13 @@ function onNewStormReport(f) {
 /* First poll: learn what's already out there silently (no 400-announcement
    barrage, no hundred-pan stampede — that could overwhelm the app). After
    that, only genuinely new alerts get announced. Also caps announcements
-   per poll so a big batch can't flood the voice queue. */
+   per poll so a big batch can't flood the voice queue.
+   Live start (v3.9.28): the first poll also baselines the narration
+   state — everything already active counts as already reported, so
+   neither the tour nor the check-ins grind through the backlog. The
+   boot sequence queues at most the three highest-score warnings in
+   effect right now; from then on, reports happen as they arrive.
+   Relaunching the app re-baselines the same way. */
 let firstAlertPollDone = false;
 function processAlerts(features) {
   const liveIds = new Set();
@@ -3365,6 +3499,9 @@ function processAlerts(features) {
       seenAlertIds.add(f.id);
       if (!silentFirst) newOnes.push(f);
     }
+  }
+  if (silentFirst) {
+    for (const f of features) noteNarrated(f); // baseline: already reported
   }
   firstAlertPollDone = true;
   // Forget expired alerts so a re-issued alert counts as new.
@@ -3406,9 +3543,9 @@ function onNewAlert(f) {
   if (isEmergency) {
     // Tornadoes and weather-service-flagged emergencies interrupt everything:
     // map moves first, then it speaks.
-    presenter.urgent(text, move);
+    presenter.urgent(text, move, f.id);
   } else {
-    queueSpeech(text, score, move);
+    queueSpeech(text, score, move, f.id);
   }
 }
 
@@ -3955,11 +4092,11 @@ document.getElementById("btn-relocate").addEventListener("click", () => {
   });
 });
 
-/* Voice status in Settings (v3.9.27): one default voice — Christopher
+/* Voice status in Settings: one default voice — Christopher
    (Microsoft Edge neural voice) with the device voice as the automatic
-   backup. The line names the path that is actually live: "Ready —
-   Christopher" while Edge is up, "Backup voice (no connection)" while
-   the app is latched to the device voice. Updated every few seconds. */
+   backup. The line reads "Ready — Christopher"; if the most recent
+   report had to use the backup voice, getVoiceInfo() says so and the
+   line shows it in amber. Updated every few seconds. */
 function updateVoiceStatus() {
   const el = document.getElementById("voice-status");
   if (!el) return;
@@ -3975,13 +4112,8 @@ function updateVoiceStatus() {
     if (typeof LynxosTts !== "undefined" && LynxosTts.isReady && LynxosTts.isReady()) {
       let info = "";
       try { if (LynxosTts.getVoiceInfo) info = LynxosTts.getVoiceInfo() || ""; } catch (e) { info = ""; }
-      if (/^Backup/.test(info)) {
-        el.textContent = info;
-        el.style.color = "#ffd97f";
-      } else {
-        el.textContent = info ? "Ready \u2014 " + info : "Ready";
-        el.style.color = "#7fd67f";
-      }
+      el.textContent = info ? "Ready \u2014 " + info : "Ready";
+      el.style.color = /backup/i.test(info) ? "#ffd97f" : "#7fd67f";
       return;
     }
   } catch (e) {}
@@ -4123,15 +4255,20 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
       queueSpeech("Quick heads up — " + report + " If it happens again, tell me exactly what you were doing.", 800);
     }
   } catch (e) {}
-  // Straight to the weather on open: alert summary, then the top alerts
-  // themselves, then the national intensity score and the SPC outlook.
-  // No opener and no jokes — the reports start immediately.
+  // Straight to the weather on open: alert summary, then the top
+  // warnings in effect right now, then the national intensity score and
+  // the SPC outlook. No opener and no jokes — the reports start
+  // immediately.
   pollAlerts().then(async () => {
     queueSpeech(startupSummaryText(), 800);
+    // Live start (v3.9.28): at most the three highest-score WARNINGS in
+    // effect right now — what is actually happening as the app opens.
+    // Everything else active was baselined in processAlerts and is
+    // narrated only if it updates or is re-issued.
     const topFeats = [...currentFeatures]
+      .filter(f => /warning/i.test((f.properties || {}).event || ""))
       .sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}))
-      .filter(f => !tourSpokenIds.has(f.id)) // the tour may have grabbed #1 already
-      .slice(0, 5);
+      .slice(0, 3);
     for (const f of topFeats) {
       const p = f.properties || {};
       const c = alertCentroid(f);
