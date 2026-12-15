@@ -135,6 +135,10 @@ jobs:
               }
               dependencies {
                   implementation 'androidx.core:core:1.12.0'
+                  // v3.9.27: OkHttp powers the Edge (Christopher) voice
+                  // WebSocket. It pulls okio + kotlin-stdlib transitively;
+                  // Gradle resolves all three from mavenCentral.
+                  implementation 'com.squareup.okhttp3:okhttp:4.12.0'
               }
           }
           EOF
@@ -144,6 +148,7 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
               <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
               <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
               <uses-feature android:name="android.hardware.camera" android:required="false"/>
@@ -204,6 +209,11 @@ jobs:
               private static final int LOCATION_REQUEST = 1002;
               private GeolocationPermissions.Callback pendingGeoCallback = null;
               private String pendingGeoOrigin = null;
+              // v3.9.27 (item 8): the location ask happens at most once
+              // per app open; a same-session denial is never re-asked.
+              private boolean locationAskedThisSession = false;
+              private boolean locationDeniedThisSession = false;
+              private boolean locationRequestInFlight = false;
               private TextToSpeech tts;
               private boolean ttsReady = false;
               private String pendingTts = null;
@@ -220,9 +230,43 @@ jobs:
               // so Settings can say exactly who is speaking.
               private String ttsEnginePkg = null;
               private String activeVoiceName = "";
+              // v3.9.27: the Edge (Christopher) voice — the one default
+              // voice. State for the utterance currently being synthesized
+              // or played; every field below is guarded by edgeLock.
+              private final Object edgeLock = new Object();
+              private okhttp3.OkHttpClient edgeHttp = null;
+              private okhttp3.WebSocket edgeSocket = null;
+              private final android.os.Handler edgeHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+              private int edgeGeneration = 0;
+              private String edgeUtteranceId = null;
+              private String edgeText = null;
+              private int edgeScore = -1;
+              private java.util.List<String> edgeSentences = null;
+              private java.util.List<java.io.File> edgeFiles = null;
+              private int edgeSynthIndex = 0;
+              private int edgePlayIndex = 0;
+              private java.io.ByteArrayOutputStream edgeTurnAudio = null;
+              private boolean edgeTurnOpen = false;
+              private boolean edgeTurnGotAudio = false;
+              private boolean edgeSynthDone = false;
+              private android.media.MediaPlayer edgePlayer = null;
+              private android.media.MediaPlayer edgeNextPlayer = null;
+              private int edgeNextIndex = -1;
+              private boolean edgeNextReady = false;
+              private Runnable edgeWatchdog = null;
+              private int edgeFailures = 0;
+              private long edgeSkewMs = 0;
+              private boolean edgeSkewRetried = false;
+              // Device-TTS utterance id -> the page-facing id it is standing
+              // in for (set when an Edge utterance falls back mid-flight).
+              private final java.util.Map<String, String> utteranceAliases = new java.util.HashMap<String, String>();
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
+                  // v3.9.27: a 24/7 weather display must never sleep while
+                  // it is on screen. The window flag does this for the
+                  // foreground activity only — no wake lock, no toggle.
+                  try { getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); } catch (Exception ignored) {}
                   // Crash recorder: if anything ever slips past the guards,
                   // save a one-line reason so the app can report it on the
                   // next launch instead of dying mysteriously.
@@ -253,12 +297,27 @@ jobs:
                   webView.setWebChromeClient(new WebChromeClient() {
                       @Override
                       public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
-                          if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                          // v3.9.27 (item 8): grant the origin only in step
+                          // with the system permission — either level
+                          // (Precise or Approximate) counts as granted.
+                          if (locationPermissionGranted()) {
                               callback.invoke(origin, true, false);
+                          } else if (locationDeniedThisSession) {
+                              // Asked and refused this session: no dialog
+                              // loop — the page falls back to IP location.
+                              callback.invoke(origin, false, false);
                           } else {
                               pendingGeoOrigin = origin;
                               pendingGeoCallback = callback;
-                              requestPermissions(new String[]{Manifest.permission.ACCESS_COARSE_LOCATION}, LOCATION_REQUEST);
+                              requestLocationPermissionOnce();
+                              if (pendingGeoCallback != null && !locationRequestInFlight) {
+                                  // This session's one ask already happened
+                                  // (the on-open request) and no dialog is
+                                  // coming: answer at once so the page can
+                                  // fall back without waiting out a timeout.
+                                  try { pendingGeoCallback.invoke(pendingGeoOrigin, false, false); } catch (Exception ignored) {}
+                                  pendingGeoCallback = null; pendingGeoOrigin = null;
+                              }
                           }
                       }
                   });
@@ -296,6 +355,11 @@ jobs:
                   webView.addJavascriptInterface(new Object() {
                       private String speakInternal(String text, int score) {
                           if (text == null) return null;
+                          // v3.9.27: Christopher (Edge) is the one default
+                          // voice; the device voice is the backup path.
+                          if (edgeShouldTry()) {
+                              return edgeBeginUtterance(text, score);
+                          }
                           if (ttsReady && tts != null) {
                               return doTtsSpeak(text, score);
                           } else { pendingTts = text; pendingTtsScore = score; return null; }
@@ -317,15 +381,18 @@ jobs:
                           pendingTts = null;
                           pendingTtsScore = -1;
                           speakInfo = "";
+                          edgeCancelUtterance();
                           try { if (tts != null) tts.stop(); } catch (Exception ignored) {}
                       }
                       @JavascriptInterface
-                      public boolean isReady() { return ttsReady && tts != null; }
-                      /* True while the engine is actually producing audio. Some engines
-                         (Fire TV) fire the finished-callback early, so the presenter
-                         waits for real silence before starting the next report. */
+                      public boolean isReady() { return edgeShouldTry() || (ttsReady && tts != null); }
+                      /* True while either voice is actually producing
+                         audio. Some engines (Fire TV) fire the finished-
+                         callback early, so the presenter waits for real
+                         silence before starting the next report. */
                       @JavascriptInterface
                       public boolean isSpeaking() {
+                          try { if (edgeBusy()) return true; } catch (Exception ignored) {}
                           try { return tts != null && tts.isSpeaking(); }
                           catch (Exception ignored) { return false; }
                       }
@@ -335,117 +402,17 @@ jobs:
                           try { return speakInfo == null ? "" : speakInfo; }
                           catch (Throwable th) { return ""; }
                       }
-                      /* v3.9.26: the active engine and voice in plain words,
-                         e.g. "Google, en-us-x-iom-local", for Settings. */
+                      /* v3.9.27: one default voice, no picker. The line
+                         names the live path: "Christopher" while Edge
+                         is the voice, "Backup voice (no connection)"
+                         while latched to the device voice — the page
+                         renders the latter verbatim in Settings. */
                       @JavascriptInterface
                       public String getVoiceInfo() {
                           try {
-                              String label = engineLabel(ttsEnginePkg);
-                              String vn = activeVoiceName;
-                              if ((vn == null || vn.length() == 0) && tts != null) {
-                                  try { android.speech.tts.Voice v = tts.getVoice(); if (v != null) vn = v.getName(); } catch (Exception ignored) {}
-                              }
-                              if (vn != null && vn.length() > 0) return label + ", " + vn;
-                              return label;
+                              if (!edgeShouldTry()) return "Backup voice (no connection)";
+                              return "Christopher";
                           } catch (Throwable th) { return ""; }
-                      }
-                      /* v3.9.26: engines the Settings picker can offer, as a
-                         JSON array of {pkg, label}; pkg "" = system default. */
-                      @JavascriptInterface
-                      public String getEngines() {
-                          try {
-                              org.json.JSONArray arr = new org.json.JSONArray();
-                              org.json.JSONObject def = new org.json.JSONObject();
-                              def.put("pkg", ""); def.put("label", "System default");
-                              arr.put(def);
-                              String[] known = { "com.google.android.tts", "com.samsung.SMT" };
-                              for (String pkg : known) {
-                                  if (engineInstalled(pkg)) {
-                                      org.json.JSONObject o = new org.json.JSONObject();
-                                      o.put("pkg", pkg); o.put("label", engineLabel(pkg));
-                                      arr.put(o);
-                                  }
-                              }
-                              return arr.toString();
-                          } catch (Throwable th) { return "[]"; }
-                      }
-                      @JavascriptInterface
-                      public String getCurrentEngine() {
-                          return ttsEnginePkg == null ? "" : ttsEnginePkg;
-                      }
-                      /* v3.9.26: switch engines from Settings. The choice is
-                         saved; the rebuild runs on the UI thread and the
-                         page's not-ready retry rides out the warm-up, with
-                         any stashed narration kept in pendingTts. */
-                      @JavascriptInterface
-                      public boolean setEngine(final String pkg) {
-                          try {
-                              final String want = pkg == null ? "" : pkg;
-                              if (want.length() > 0 && !engineInstalled(want)) return false;
-                              getSharedPreferences("weather_realtime", MODE_PRIVATE).edit().putString("tts_engine", want).commit();
-                              final String wantEngine = want.length() == 0 ? null : want;
-                              boolean same = (wantEngine == null && ttsEnginePkg == null)
-                                  || (wantEngine != null && wantEngine.equals(ttsEnginePkg));
-                              if (same) return true;
-                              runOnUiThread(new Runnable() {
-                                  @Override public void run() {
-                                      try { if (tts != null) { tts.stop(); tts.shutdown(); } } catch (Exception ignored) {}
-                                      tts = null;
-                                      ttsReady = false;
-                                      createTts(wantEngine);
-                                  }
-                              });
-                              return true;
-                          } catch (Throwable th) { return false; }
-                      }
-                      /* v3.9.26: the current engine's US voices as a JSON
-                         array of {name, network, current}, sorted by name. */
-                      @JavascriptInterface
-                      public String listVoices() {
-                          try {
-                              org.json.JSONArray arr = new org.json.JSONArray();
-                              if (tts != null) {
-                                  java.util.Set<android.speech.tts.Voice> voices = tts.getVoices();
-                                  if (voices != null) {
-                                      java.util.List<android.speech.tts.Voice> sorted = new java.util.ArrayList<android.speech.tts.Voice>(voices);
-                                      java.util.Collections.sort(sorted, new java.util.Comparator<android.speech.tts.Voice>() {
-                                          @Override public int compare(android.speech.tts.Voice a, android.speech.tts.Voice b) {
-                                              return String.valueOf(a.getName()).compareTo(String.valueOf(b.getName()));
-                                          }
-                                      });
-                                      for (android.speech.tts.Voice v : sorted) {
-                                          java.util.Locale loc = v.getLocale();
-                                          if (loc == null || !"en".equalsIgnoreCase(loc.getLanguage())) continue;
-                                          if (!"US".equalsIgnoreCase(loc.getCountry())) continue;
-                                          org.json.JSONObject o = new org.json.JSONObject();
-                                          o.put("name", v.getName());
-                                          o.put("network", v.isNetworkConnectionRequired());
-                                          o.put("current", v.getName() != null && v.getName().equals(activeVoiceName));
-                                          arr.put(o);
-                                      }
-                                  }
-                              }
-                              return arr.toString();
-                          } catch (Throwable th) { return "[]"; }
-                      }
-                      /* v3.9.26: apply a voice by exact name and save the
-                         choice, so it sticks across launches. */
-                      @JavascriptInterface
-                      public boolean setVoice(String name) {
-                          try {
-                              if (tts == null || name == null) return false;
-                              java.util.Set<android.speech.tts.Voice> voices = tts.getVoices();
-                              if (voices == null) return false;
-                              for (android.speech.tts.Voice v : voices) {
-                                  if (name.equals(v.getName())) {
-                                      try { tts.setVoice(v); } catch (Exception ignored) {}
-                                      activeVoiceName = name;
-                                      persistVoice(name);
-                                      return true;
-                                  }
-                              }
-                              return false;
-                          } catch (Throwable th) { return false; }
                       }
                   }, "LynxosTts");
                   /* In-app updates: download the new APK with DownloadManager
@@ -504,6 +471,10 @@ jobs:
                   else { webView.loadUrl("file:///android_asset/www/index.html"); }
                   setContentView(webView);
                   webView.requestFocus();
+                  // v3.9.27 (item 8): on open, if location permission is
+                  // missing and still requestable, the system dialog
+                  // (with the Precise / Approximate choice) appears now.
+                  maybeAskLocationOnOpen();
               }
               private void installApk(java.io.File apk) {
                   // Hand the downloaded APK to the system package installer.
@@ -709,21 +680,792 @@ jobs:
                   return id;
               }
               private void ttsDoneCallback(final String utteranceId) {
+                  // v3.9.27: a device-voice utterance standing in for a
+                  // failed Edge utterance reports completion under the
+                  // Edge id the page is waiting on (exactly once — the
+                  // alias is consumed here).
+                  String mapped = null;
+                  synchronized (utteranceAliases) { mapped = utteranceAliases.remove(utteranceId); }
+                  final String fireId = mapped != null ? mapped : utteranceId;
                   try {
                       final WebView wv = webView;
                       if (wv == null) return;
                       wv.post(new Runnable() {
                           @Override public void run() {
-                              try { wv.evaluateJavascript("window.__onTtsDone('" + utteranceId + "')", null); } catch (Exception ignored) {}
+                              try { wv.evaluateJavascript("window.__onTtsDone('" + fireId + "')", null); } catch (Exception ignored) {}
                           }
                       });
                   } catch (Exception ignored) {}
               }
+              /* ============ Reports (native side, v3.9.27) ============
+                 The page renders the log; native code appends to the very same
+                 store key ("reports", a JSON array of {t, text}, newest first,
+                 capped at 30) so entries exist even before the page has loaded.
+                 The page also receives a live copy via __onNativeReport. */
+              private void reportToPage(final String sentence) {
+                  try { jsCall("window.__onNativeReport && window.__onNativeReport(" + org.json.JSONObject.quote(sentence) + ")"); } catch (Exception ignored) {}
+              }
+              private void nativeAddReport(String text) {
+                  try {
+                      android.content.SharedPreferences p = getSharedPreferences("weather_realtime", MODE_PRIVATE);
+                      org.json.JSONArray arr;
+                      try { arr = new org.json.JSONArray(p.getString("reports", "[]")); }
+                      catch (Exception e) { arr = new org.json.JSONArray(); }
+                      if (arr.length() > 0) {
+                          try { if (text.equals(arr.getJSONObject(0).optString("text", ""))) return; } catch (Exception ignored) {}
+                      }
+                      org.json.JSONObject o = new org.json.JSONObject();
+                      o.put("t", System.currentTimeMillis());
+                      o.put("text", text);
+                      org.json.JSONArray next = new org.json.JSONArray();
+                      next.put(o);
+                      for (int i = 0; i < arr.length() && next.length() < 30; i++) next.put(arr.get(i));
+                      p.edit().putString("reports", next.toString()).commit();
+                  } catch (Exception ignored) {}
+              }
+              private void reportProblem(String text) {
+                  nativeAddReport(text);
+                  reportToPage(text);
+              }
+
+              /* ============ Location permission (v3.9.27, item 8) ============
+                 The app asks for FINE + COARSE together, so Android's system
+                 dialog offers the Precise / Approximate choice (COARSE alone
+                 never does). The ask happens once per app open when permission
+                 is missing and still requestable; a denial is never re-asked
+                 in a loop within the session — the page falls back to the IP
+                 location, and the dialog returns on the next app open. */
+              private static final String LOCATION_OFF_REPORT = "Location permission is off, so the app is using your approximate internet location. To turn location on: open Settings, then Apps, then Weather In Real Time, then Permissions, then Location, and allow it.";
+              private boolean locationPermissionGranted() {
+                  try {
+                      return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                          || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+                  } catch (Exception e) { return false; }
+              }
+              private boolean locationPermanentlyDenied() {
+                  try {
+                      if (locationPermissionGranted()) return false;
+                      boolean askedBefore = getSharedPreferences("weather_realtime", MODE_PRIVATE).getBoolean("location_asked_once", false);
+                      if (!askedBefore) return false;
+                      return !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)
+                          && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_COARSE_LOCATION);
+                  } catch (Exception e) { return false; }
+              }
+              private void requestLocationPermissionOnce() {
+                  if (locationAskedThisSession || locationPermissionGranted()) return;
+                  locationAskedThisSession = true;
+                  try { getSharedPreferences("weather_realtime", MODE_PRIVATE).edit().putBoolean("location_asked_once", true).commit(); } catch (Exception ignored) {}
+                  try {
+                      locationRequestInFlight = true;
+                      requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION}, LOCATION_REQUEST);
+                  } catch (Exception ignored) { locationRequestInFlight = false; }
+              }
+              private void maybeAskLocationOnOpen() {
+                  try {
+                      if (locationPermissionGranted()) return;
+                      if (locationPermanentlyDenied()) { reportProblem(LOCATION_OFF_REPORT); return; }
+                      requestLocationPermissionOnce();
+                  } catch (Exception ignored) {}
+              }
+
+              /* ============ Edge voice: Christopher (v3.9.27, item 2) ============
+                 One default voice: Microsoft Edge Read Aloud, en-US-Christopher-
+                 Neural, over an OkHttp WebSocket. One socket per utterance;
+                 sentence-sized SSML turns go over it in order; each turn's MP3
+                 lands in a temp file and the files play back-to-back with
+                 MediaPlayer. ANY failure abandons Edge for that utterance and
+                 speaks the same full text through the device voice, so the
+                 presenter hears every report exactly once. Two failed utterances
+                 in a row latch to the device voice for 10 minutes (persisted),
+                 then Edge is tried again automatically. */
+              private boolean edgeShouldTry() {
+                  try {
+                      long until = getSharedPreferences("weather_realtime", MODE_PRIVATE).getLong("edge_latch_until", 0);
+                      return System.currentTimeMillis() >= until;
+                  } catch (Exception e) { return true; }
+              }
+              private void edgeLatch() {
+                  try {
+                      getSharedPreferences("weather_realtime", MODE_PRIVATE).edit()
+                          .putLong("edge_latch_until", System.currentTimeMillis() + 10 * 60 * 1000).commit();
+                  } catch (Exception ignored) {}
+              }
+              private boolean edgeBusy() {
+                  synchronized (edgeLock) { return edgeUtteranceId != null; }
+              }
+              private okhttp3.OkHttpClient edgeHttpClient() {
+                  if (edgeHttp == null) {
+                      edgeHttp = new okhttp3.OkHttpClient.Builder()
+                          .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                          .readTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
+                          .writeTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                          .pingInterval(20, java.util.concurrent.TimeUnit.SECONDS)
+                          .build();
+                  }
+                  return edgeHttp;
+              }
+              private static String randomHex(int bytes) {
+                  byte[] b = new byte[bytes];
+                  new java.security.SecureRandom().nextBytes(b);
+                  StringBuilder sb = new StringBuilder();
+                  for (byte v : b) sb.append(String.format("%02x", v & 0xff));
+                  return sb.toString();
+              }
+              private static String edgeDateString() {
+                  java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'", java.util.Locale.US);
+                  f.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+                  return f.format(new java.util.Date());
+              }
+              private static long parseHttpDate(String s) {
+                  String[] pats = { "EEE, dd MMM yyyy HH:mm:ss zzz", "EEE, dd MMM yyyy HH:mm:ss 'GMT'" };
+                  for (String pat : pats) {
+                      try {
+                          java.text.SimpleDateFormat f = new java.text.SimpleDateFormat(pat, java.util.Locale.US);
+                          f.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+                          java.util.Date d = f.parse(s);
+                          if (d != null) return d.getTime();
+                      } catch (Exception ignored) {}
+                  }
+                  return -1;
+              }
+              private static java.util.List<String> splitSentences(String text) {
+                  java.util.List<String> out = new java.util.ArrayList<String>();
+                  String t = text == null ? "" : text.trim();
+                  if (t.length() == 0) { out.add(""); return out; }
+                  String[] parts = t.split("(?<=[.!?])\\s+");
+                  StringBuilder cur = new StringBuilder();
+                  for (String rawPart : parts) {
+                      String p = rawPart == null ? "" : rawPart.trim();
+                      if (p.length() == 0) continue;
+                      while (p.length() > 500) {
+                          if (cur.length() > 0) { out.add(cur.toString()); cur.setLength(0); }
+                          int cut = p.lastIndexOf(' ', 500);
+                          if (cut < 100) cut = 500;
+                          out.add(p.substring(0, cut).trim());
+                          p = p.substring(cut).trim();
+                      }
+                      if (cur.length() == 0) cur.append(p);
+                      else if (cur.length() + 1 + p.length() <= 300) { cur.append(' '); cur.append(p); }
+                      else { out.add(cur.toString()); cur.setLength(0); cur.append(p); }
+                  }
+                  if (cur.length() > 0) out.add(cur.toString());
+                  if (out.isEmpty()) out.add(t);
+                  return out;
+              }
+              private static String escapeXml(String s) {
+                  StringBuilder sb = new StringBuilder();
+                  for (int i = 0; i < s.length(); i++) {
+                      char c = s.charAt(i);
+                      if (c == '&') sb.append("&amp;");
+                      else if (c == '<') sb.append("&lt;");
+                      else if (c == '>') sb.append("&gt;");
+                      else if (c < 0x20 && c != '\n' && c != '\t') { /* drop control chars */ }
+                      else sb.append(c);
+                  }
+                  return sb.toString();
+              }
+              private static String edgeSsml(String sentence, boolean emergency) {
+                  String body = escapeXml(sentence);
+                  if (emergency) body = "<prosody pitch=\"-4%\" rate=\"+6%\">" + body + "</prosody>";
+                  else body = "<prosody pitch=\"+0Hz\" rate=\"+0%\" volume=\"+0%\">" + body + "</prosody>";
+                  return "<speak version=\"1.0\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"en-US\">"
+                      + "<voice name=\"Microsoft Server Speech Text to Speech Voice (en-US, ChristopherNeural)\">"
+                      + body + "</voice></speak>";
+              }
+              private static String edgeConfigMessage() {
+                  return "Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n"
+                      + "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"true\",\"wordBoundaryEnabled\":\"false\"},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}";
+              }
+              private java.io.File edgeFileForLocked(int index) {
+                  java.io.File dir = new java.io.File(getCacheDir(), "edge_tts");
+                  try { if (!dir.exists()) dir.mkdirs(); } catch (Exception ignored) {}
+                  return new java.io.File(dir, edgeUtteranceId + "_" + index + ".mp3");
+              }
+              private String edgeBeginUtterance(final String text, final int score) {
+                  if (edgeBusy()) edgeCancelUtterance();
+                  final String id;
+                  synchronized (edgeLock) {
+                      id = "edge" + (++ttsUtteranceSeq);
+                      edgeGeneration++;
+                      edgeUtteranceId = id;
+                      edgeText = text;
+                      edgeScore = score;
+                      edgeSentences = splitSentences(text);
+                      edgeFiles = new java.util.ArrayList<java.io.File>();
+                      for (int i = 0; i < edgeSentences.size(); i++) edgeFiles.add(null);
+                      edgeSynthIndex = 0;
+                      edgePlayIndex = 0;
+                      edgeTurnAudio = new java.io.ByteArrayOutputStream();
+                      edgeTurnOpen = false;
+                      edgeTurnGotAudio = false;
+                      edgeSynthDone = false;
+                      edgeSkewRetried = false;
+                  }
+                  try {
+                      android.content.SharedPreferences p = getSharedPreferences("weather_realtime", MODE_PRIVATE);
+                      long until = p.getLong("edge_latch_until", 0);
+                      if (until > 0 && System.currentTimeMillis() >= until) {
+                          p.edit().putLong("edge_latch_until", 0).commit();
+                          reportProblem("Voice: trying Christopher again.");
+                      }
+                  } catch (Exception ignored) {}
+                  edgeConnect(id);
+                  return id;
+              }
+              private void edgeConnect(final String forId) {
+                  final int gen;
+                  synchronized (edgeLock) { gen = edgeGeneration; }
+                  try {
+                      String url = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=" + EdgeGec.TOKEN
+                          + "&ConnectionId=" + randomHex(16)
+                          + "&Sec-MS-GEC=" + EdgeGec.generate(edgeSkewMs)
+                          + "&Sec-MS-GEC-Version=" + EdgeGec.VERSION;
+                      okhttp3.Request req = new okhttp3.Request.Builder().url(url)
+                          .header("User-Agent", EdgeGec.USER_AGENT)
+                          .header("Accept-Language", "en-US,en;q=0.9")
+                          .header("Accept-Encoding", "gzip, deflate, br, zstd")
+                          .header("Pragma", "no-cache")
+                          .header("Cache-Control", "no-cache")
+                          .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
+                          .header("Cookie", "muid=" + randomHex(16).toUpperCase(java.util.Locale.US) + ";")
+                          .build();
+                      okhttp3.WebSocket ws = edgeHttpClient().newWebSocket(req, new EdgeWsListener(gen, forId));
+                      synchronized (edgeLock) {
+                          if (gen == edgeGeneration) edgeSocket = ws;
+                          else { try { ws.cancel(); } catch (Exception ignored) {} }
+                      }
+                  } catch (Exception e) {
+                      edgeFailUtterance(gen, forId, "could not connect");
+                  }
+              }
+              private void edgeSendTurn(final int gen, final String forId) {
+                  final String ssml;
+                  final okhttp3.WebSocket ws;
+                  synchronized (edgeLock) {
+                      if (gen != edgeGeneration || edgeUtteranceId == null) return;
+                      if (edgeSynthIndex >= edgeSentences.size()) return;
+                      ssml = edgeSsml(edgeSentences.get(edgeSynthIndex), edgeScore >= 900);
+                      edgeTurnAudio = new java.io.ByteArrayOutputStream();
+                      edgeTurnOpen = true;
+                      edgeTurnGotAudio = false;
+                      ws = edgeSocket;
+                      if (edgeWatchdog != null) edgeHandler.removeCallbacks(edgeWatchdog);
+                      final int turnIndex = edgeSynthIndex;
+                      edgeWatchdog = new Runnable() {
+                          @Override public void run() {
+                              boolean fail;
+                              synchronized (edgeLock) {
+                                  fail = gen == edgeGeneration && edgeTurnOpen && edgeSynthIndex == turnIndex && !edgeTurnGotAudio;
+                              }
+                              if (fail) edgeFailUtterance(gen, forId, "did not answer in time");
+                          }
+                      };
+                      edgeHandler.postDelayed(edgeWatchdog, 8000);
+                  }
+                  if (ws == null) { edgeFailUtterance(gen, forId, "could not connect"); return; }
+                  try {
+                      String msg = "X-RequestId:" + randomHex(16) + "\r\n"
+                          + "Content-Type:application/ssml+xml\r\n"
+                          + "X-Timestamp:" + edgeDateString() + "Z\r\n"
+                          + "Path:ssml\r\n\r\n" + ssml;
+                      if (!ws.send(msg)) edgeFailUtterance(gen, forId, "could not connect");
+                  } catch (Exception e) { edgeFailUtterance(gen, forId, "could not connect"); }
+              }
+
+              private class EdgeWsListener extends okhttp3.WebSocketListener {
+                  private final int gen;
+                  private final String forId;
+                  EdgeWsListener(int gen, String forId) { this.gen = gen; this.forId = forId; }
+                  @Override public void onOpen(okhttp3.WebSocket ws, okhttp3.Response response) {
+                      try {
+                          ws.send(edgeConfigMessage());
+                          edgeSendTurn(gen, forId);
+                      } catch (Exception e) { edgeFailUtterance(gen, forId, "could not connect"); }
+                  }
+                  @Override public void onMessage(okhttp3.WebSocket ws, String text) { edgeOnTextMessage(gen, forId, text); }
+                  @Override public void onMessage(okhttp3.WebSocket ws, okio.ByteString bytes) { edgeOnBinaryMessage(gen, forId, bytes); }
+                  @Override public void onFailure(okhttp3.WebSocket ws, Throwable t, okhttp3.Response response) {
+                      if (response != null && response.code() == 403) {
+                          boolean retried = false;
+                          synchronized (edgeLock) {
+                              if (gen == edgeGeneration && !edgeSkewRetried) {
+                                  edgeSkewRetried = true;
+                                  retried = true;
+                                  try {
+                                      String date = response.header("Date");
+                                      if (date != null) {
+                                          long serverMs = parseHttpDate(date);
+                                          if (serverMs > 0) edgeSkewMs = serverMs - System.currentTimeMillis();
+                                      }
+                                  } catch (Exception ignored) {}
+                              }
+                          }
+                          if (retried) { edgeConnect(forId); return; }
+                          edgeFailUtterance(gen, forId, "could not connect (403)");
+                          return;
+                      }
+                      edgeFailUtterance(gen, forId, "could not connect");
+                  }
+                  @Override public void onClosed(okhttp3.WebSocket ws, int code, String reason) {
+                      edgeFailUtterance(gen, forId, "stopped mid-report");
+                  }
+              }
+              private void edgeOnTextMessage(final int gen, final String forId, String text) {
+                  if (text == null || !text.contains("Path:turn.end")) return;
+                  int action = 0; // 0 ignore, 1 fail (no audio), 2 sentence file ready
+                  java.io.File f = null;
+                  byte[] mp3 = null;
+                  synchronized (edgeLock) {
+                      if (gen != edgeGeneration || !edgeTurnOpen) return;
+                      edgeTurnOpen = false;
+                      if (edgeWatchdog != null) { edgeHandler.removeCallbacks(edgeWatchdog); edgeWatchdog = null; }
+                      if (edgeTurnAudio == null || edgeTurnAudio.size() == 0) action = 1;
+                      else { f = edgeFileForLocked(edgeSynthIndex); mp3 = edgeTurnAudio.toByteArray(); action = 2; }
+                  }
+                  if (action == 1) { edgeFailUtterance(gen, forId, "sent no audio"); return; }
+                  try {
+                      java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                      fos.write(mp3);
+                      fos.close();
+                  } catch (Exception e) { edgeFailUtterance(gen, forId, "audio could not play"); return; }
+                  boolean more;
+                  synchronized (edgeLock) {
+                      if (gen != edgeGeneration) return;
+                      edgeFiles.set(edgeSynthIndex, f);
+                      edgeSynthIndex++;
+                      if (edgeSynthIndex >= edgeSentences.size()) edgeSynthDone = true;
+                      more = edgeSynthIndex < edgeSentences.size();
+                  }
+                  if (more) edgeSendTurn(gen, forId);
+                  edgeHandler.post(new Runnable() {
+                      @Override public void run() { edgeKickPlayback(gen, forId); }
+                  });
+              }
+              private void edgeOnBinaryMessage(final int gen, final String forId, okio.ByteString bytes) {
+                  try {
+                      if (bytes.size() < 2) return;
+                      int hl = ((bytes.getByte(0) & 0xff) << 8) | (bytes.getByte(1) & 0xff);
+                      if (2 + hl > bytes.size()) return;
+                      String headers = bytes.substring(2, 2 + hl).string(java.nio.charset.Charset.forName("UTF-8"));
+                      if (!headers.contains("Path:audio")) return;
+                      byte[] data = bytes.substring(2 + hl).toByteArray();
+                      if (data.length == 0) return;
+                      synchronized (edgeLock) {
+                          if (gen != edgeGeneration || !edgeTurnOpen) return;
+                          edgeTurnAudio.write(data);
+                          edgeTurnGotAudio = true;
+                      }
+                  } catch (Exception ignored) {}
+              }
+              private void edgeWirePlayer(final android.media.MediaPlayer mp, final int gen, final String forId, final int idx) {
+                  mp.setOnPreparedListener(new android.media.MediaPlayer.OnPreparedListener() {
+                      @Override public void onPrepared(android.media.MediaPlayer p) {
+                          boolean isCurrent;
+                          synchronized (edgeLock) {
+                              if (gen != edgeGeneration) return;
+                              if (edgeNextPlayer == p) edgeNextReady = true;
+                              isCurrent = edgePlayer == p;
+                          }
+                          if (isCurrent) {
+                              try { p.start(); } catch (Exception e) { edgeFailUtterance(gen, forId, "audio could not play"); return; }
+                              edgePrepareNext(gen, forId);
+                          }
+                      }
+                  });
+                  mp.setOnCompletionListener(new android.media.MediaPlayer.OnCompletionListener() {
+                      @Override public void onCompletion(android.media.MediaPlayer p) { edgeOnSentenceDone(gen, forId, idx); }
+                  });
+                  mp.setOnErrorListener(new android.media.MediaPlayer.OnErrorListener() {
+                      @Override public boolean onError(android.media.MediaPlayer p, int what, int extra) {
+                          edgeFailUtterance(gen, forId, "audio could not play");
+                          return true;
+                      }
+                  });
+              }
+              private void edgeKickPlayback(final int gen, final String forId) {
+                  // Main thread only (posted to edgeHandler; player callbacks are main too).
+                  final int idx;
+                  final java.io.File f;
+                  synchronized (edgeLock) {
+                      if (gen != edgeGeneration || edgeUtteranceId == null) return;
+                      if (edgePlayer != null) return;
+                      if (edgePlayIndex >= edgeFiles.size()) return;
+                      f = edgeFiles.get(edgePlayIndex);
+                      if (f == null) return; // sentence still synthesizing; its turn.end kicks again
+                      idx = edgePlayIndex;
+                  }
+                  final android.media.MediaPlayer mp = new android.media.MediaPlayer();
+                  synchronized (edgeLock) {
+                      if (gen != edgeGeneration) { try { mp.release(); } catch (Exception ignored) {} return; }
+                      edgePlayer = mp;
+                  }
+                  try {
+                      mp.setDataSource(f.getAbsolutePath());
+                      edgeWirePlayer(mp, gen, forId, idx);
+                      mp.prepareAsync();
+                  } catch (Exception e) { edgeFailUtterance(gen, forId, "audio could not play"); }
+              }
+              private void edgePrepareNext(final int gen, final String forId) {
+                  final int next;
+                  final java.io.File f;
+                  synchronized (edgeLock) {
+                      if (gen != edgeGeneration) return;
+                      if (edgeNextPlayer != null) return;
+                      next = edgePlayIndex + 1;
+                      if (next >= edgeFiles.size()) return;
+                      f = edgeFiles.get(next);
+                      if (f == null) return;
+                  }
+                  final android.media.MediaPlayer np = new android.media.MediaPlayer();
+                  synchronized (edgeLock) {
+                      if (gen != edgeGeneration) { try { np.release(); } catch (Exception ignored) {} return; }
+                      edgeNextPlayer = np;
+                      edgeNextIndex = next;
+                      edgeNextReady = false;
+                  }
+                  try {
+                      np.setDataSource(f.getAbsolutePath());
+                      edgeWirePlayer(np, gen, forId, next);
+                      np.prepareAsync();
+                  } catch (Exception e) {
+                      // A spare player failing to prepare is not fatal: drop it and
+                      // let the completion path build a fresh one for that sentence.
+                      synchronized (edgeLock) { if (edgeNextPlayer == np) { edgeNextPlayer = null; edgeNextIndex = -1; edgeNextReady = false; } }
+                      try { np.release(); } catch (Exception ignored) {}
+                  }
+              }
+              private void edgeOnSentenceDone(final int gen, final String forId, final int idx) {
+                  android.media.MediaPlayer finished = null;
+                  android.media.MediaPlayer promote = null;
+                  boolean last = false;
+                  boolean promoteReady = false;
+                  synchronized (edgeLock) {
+                      if (gen != edgeGeneration) return;
+                      finished = edgePlayer;
+                      edgePlayer = null;
+                      edgePlayIndex = idx + 1;
+                      if (edgeNextPlayer != null && edgeNextIndex == edgePlayIndex) {
+                          promote = edgeNextPlayer;
+                          edgeNextPlayer = null;
+                          edgeNextIndex = -1;
+                          edgePlayer = promote;
+                          promoteReady = edgeNextReady;
+                          edgeNextReady = false;
+                      }
+                      last = edgeSynthDone && edgePlayIndex >= edgeSentences.size();
+                  }
+                  if (finished != null && finished != promote) { try { finished.release(); } catch (Exception ignored) {} }
+                  if (last) { edgeFinishSuccess(gen, forId); return; }
+                  if (promote != null) {
+                      if (promoteReady) {
+                          try { promote.start(); } catch (Exception e) { edgeFailUtterance(gen, forId, "audio could not play"); return; }
+                          edgePrepareNext(gen, forId);
+                      }
+                      // If it is still preparing, its own onPrepared starts it.
+                      return;
+                  }
+                  edgeKickPlayback(gen, forId);
+              }
+              private void edgeCleanupLocked() {
+                  // Caller holds edgeLock.
+                  if (edgeWatchdog != null) { edgeHandler.removeCallbacks(edgeWatchdog); edgeWatchdog = null; }
+                  if (edgeSocket != null) { try { edgeSocket.cancel(); } catch (Exception ignored) {} edgeSocket = null; }
+                  if (edgePlayer != null) { try { edgePlayer.stop(); } catch (Exception ignored) {} try { edgePlayer.release(); } catch (Exception ignored) {} edgePlayer = null; }
+                  if (edgeNextPlayer != null) { try { edgeNextPlayer.release(); } catch (Exception ignored) {} edgeNextPlayer = null; edgeNextIndex = -1; edgeNextReady = false; }
+                  if (edgeFiles != null) {
+                      for (java.io.File f : edgeFiles) { if (f != null) { try { f.delete(); } catch (Exception ignored) {} } }
+                  }
+                  edgeUtteranceId = null;
+                  edgeText = null;
+                  edgeSentences = null;
+                  edgeFiles = null;
+                  edgeTurnAudio = null;
+                  edgeTurnOpen = false;
+                  edgeTurnGotAudio = false;
+                  edgeSynthDone = false;
+              }
+              private void edgeFinishSuccess(final int gen, final String forId) {
+                  String doneId = null;
+                  synchronized (edgeLock) {
+                      if (gen != edgeGeneration || edgeUtteranceId == null) return;
+                      speakInfo = "Christopher: " + (edgeText == null ? 0 : edgeText.length()) + " chars";
+                      edgeFailures = 0;
+                      doneId = edgeUtteranceId;
+                      edgeCleanupLocked();
+                  }
+                  if (doneId != null) ttsDoneCallback(doneId);
+              }
+              private void edgeFailUtterance(final int gen, final String forId, final String reason) {
+                  final String text;
+                  final int score;
+                  final String doneId;
+                  synchronized (edgeLock) {
+                      if (gen != edgeGeneration || edgeUtteranceId == null || !forId.equals(edgeUtteranceId)) return;
+                      text = edgeText;
+                      score = edgeScore;
+                      doneId = edgeUtteranceId;
+                      edgeCleanupLocked();
+                      edgeFailures++;
+                  }
+                  reportProblem("Voice: Christopher " + reason + ". Used the backup voice.");
+                  boolean latch;
+                  synchronized (edgeLock) { latch = edgeFailures >= 2; if (latch) edgeFailures = 0; }
+                  if (latch) {
+                      edgeLatch();
+                      reportProblem("Voice: Christopher failed twice in a row. Using the backup voice for the next 10 minutes.");
+                  }
+                  // Speak the same full text through the device voice, exactly once;
+                  // its completion is aliased back to the id the page is waiting on.
+                  if (ttsReady && tts != null && text != null) {
+                      try {
+                          String uttId = doTtsSpeak(text, score);
+                          if (uttId != null) {
+                              synchronized (utteranceAliases) { utteranceAliases.put(uttId, doneId); }
+                              return;
+                          }
+                      } catch (Exception ignored) {}
+                  }
+                  // Device voice not ready either: stash the text — the
+                  // warm-up flush speaks it when the engine is ready, and
+                  // the presenter's own watchdog advances the queue in
+                  // the meantime (the same not-ready semantics as before
+                  // v3.9.27). No done callback here: the report was not
+                  // skipped, it is spoken late.
+                  if (text != null) { pendingTts = text; pendingTtsScore = score; }
+              }
+              private void edgeCancelUtterance() {
+                  String doneId = null;
+                  synchronized (edgeLock) {
+                      if (edgeUtteranceId != null) {
+                          doneId = edgeUtteranceId;
+                          edgeGeneration++;
+                          edgeCleanupLocked();
+                      }
+                  }
+                  if (doneId != null) ttsDoneCallback(doneId);
+              }
+
+              /* Sec-MS-GEC token generator, ported line-for-line from the
+                 upstream rany2/edge-tts v2 scheme (drm.py) and verified
+                 against the reference implementation on fixed and fuzzed
+                 timestamps before being written here. The hash is a custom
+                 SHA-256 variant (a hidden 57-byte prefix folded into the
+                 state and schedule constants) plus a custom CS64 checksum;
+                 the token input is the floored Windows-filetime ticks
+                 followed by the trusted client token. */
+              private static class EdgeGec {
+                  static final String TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+                  static final String VERSION = "2-143.0.3650.75";
+                  static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0";
+                  private static final int[] INITIAL = {
+                      0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C,
+                      0x1F83D9AB, 0x5BE0CD19
+                  };
+                  private static final int[] STATE = {
+                      0xFD9FBEA2, 0x91243CE7, 0xBE499094, 0xCD2E1E0A, 0x6C006F49, 0x04BD35AB,
+                      0xFEB0A7E4, 0x03EFFBD2
+                  };
+                  private static final int[] SCHEDULE = {
+                      0xEB24BF9E, 0x1558691F, 0xA0C09EE2, 0x0CFA32BA, 0xA622EE8C, 0xD1DD9491,
+                      0xC0DD25A0, 0xF9E70AB6, 0xF0C31573, 0x7058CE4E, 0x7188E606, 0x00E5AB33,
+                      0xD258B060, 0x72766564
+                  };
+                  private static final int[] K = {
+                      0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1,
+                      0x923F82A4, 0xAB1C5ED5, 0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3,
+                      0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174, 0xE49B69C1, 0xEFBE4786,
+                      0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+                      0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147,
+                      0x06CA6351, 0x14292967, 0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13,
+                      0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85, 0xA2BFE8A1, 0xA81A664B,
+                      0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+                      0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A,
+                      0x5B9CCA4F, 0x682E6FF3, 0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208,
+                      0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2
+                  };
+                  private static final int[][] CS64_COEF = {
+                      { 0xE82E91B1, 0xB32700D0 },
+                      { 0x44DE24C6, 0x88DFF51D },
+                      { 0x3BEB65BC, 0x29514038 },
+                      { 0xC89C5933, 0xB328CBDF },
+                      { 0x8D1EC211, 0xD405B4D5 },
+                      { 0x314EF5D5, 0x26E55F3C },
+                      { 0xE92491B1, 0x607801C6 },
+                      { 0xF0A5B9D5, 0x82B2C1FB },
+                      { 0x06064CF3, 0xFA51A3DA },
+                      { 0xDA79FA60, 0x207CC464 },
+                      { 0xBED20560, 0x3C3C74F3 },
+                      { 0x89F9C9F8, 0xD2D14B61 },
+                      { 0x35FA38C6, 0xBB04A2C1 },
+                      { 0xCB49E3C6, 0xC5626167 }
+                  };
+
+                  private static final int ADJUSTMENT = 0xC9DC06A7;
+                  private static final int SIGMA0_ADJ = 0x059C0B80;
+                  private static final int SIGMA1_ADJ = 0x000B92C0;
+                  private static final int CS64_FACTOR = 0x82893933;
+                  private static final int CS64_ADJ0 = 0xF2F90B1A;
+                  private static final int CS64_ADJ1 = 0x0B1A0000;
+                  private static final int[] BLOCK_K = buildBlockK();
+                  private static int[] buildBlockK() { int[] b = K.clone(); b[14] = ADJUSTMENT; return b; }
+                  private static int sigma0(int x) { return Integer.rotateRight(x, 7) ^ Integer.rotateRight(x, 18) ^ (x >>> 3); }
+                  private static int sigma1(int x) { return Integer.rotateRight(x, 17) ^ Integer.rotateRight(x, 19) ^ (x >>> 10); }
+                  private static int bigSigma0(int x) { return Integer.rotateRight(x, 2) ^ Integer.rotateRight(x, 13) ^ Integer.rotateRight(x, 22); }
+                  private static int bigSigma1(int x) { return Integer.rotateRight(x, 6) ^ Integer.rotateRight(x, 11) ^ Integer.rotateRight(x, 25); }
+                  private static void expandSchedule(int[] words, int firstWord) {
+                      for (int i = firstWord; i < 64; i++) words[i] = sigma1(words[i - 2]) + words[i - 7] + sigma0(words[i - 15]) + words[i - 16];
+                  }
+                  private static int[] rounds(int[] state, int[] words, int firstRound, int[] constants) {
+                      int a = state[0], b = state[1], c = state[2], d = state[3], e = state[4], f = state[5], g = state[6], h = state[7];
+                      for (int i = firstRound; i < 64; i++) {
+                          int t1 = h + bigSigma1(e) + ((e & f) ^ (~e & g)) + constants[i] + words[i];
+                          int t2 = bigSigma0(a) + ((a & b) ^ (a & c) ^ (b & c));
+                          h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+                      }
+                      return new int[]{a, b, c, d, e, f, g, h};
+                  }
+                  private static int[] initState(byte[] data7) {
+                      int[] words = new int[64];
+                      words[14] = ((data7[0] & 0xff) << 16) | ((data7[1] & 0xff) << 8) | (data7[2] & 0xff);
+                      words[15] = ((data7[3] & 0xff) << 24) | ((data7[4] & 0xff) << 16) | ((data7[5] & 0xff) << 8) | (data7[6] & 0xff);
+                      for (int index = 16; index <= 29; index++) {
+                          int value = SCHEDULE[index - 16];
+                          if (index - 2 >= 14) value += (index == 16) ? (sigma1(words[index - 2]) ^ SIGMA1_ADJ) : sigma1(words[index - 2]);
+                          if (index - 7 >= 14) value += words[index - 7];
+                          if (index - 15 >= 14) value += (index == 29) ? (sigma0(words[index - 15]) ^ SIGMA0_ADJ) : sigma0(words[index - 15]);
+                          words[index] = value;
+                      }
+                      words[30] = sigma1(words[28]) + words[23] + sigma0(words[15]) + words[14] + ADJUSTMENT - K[14];
+                      expandSchedule(words, 31);
+                      int[] working = rounds(STATE, words, 14, BLOCK_K);
+                      int[] out = new int[8];
+                      for (int i = 0; i < 8; i++) out[i] = INITIAL[i] + working[i];
+                      return out;
+                  }
+                  private static byte[] sha256Digest(byte[] data) {
+                      int length = 57 + data.length;
+                      int rem = data.length - 7;
+                      int padZeros = ((55 - length) % 64 + 64) % 64;
+                      int total = rem + 1 + padZeros + 8;
+                      byte[] padded = new byte[total];
+                      System.arraycopy(data, 7, padded, 0, rem);
+                      padded[rem] = (byte) 0x80;
+                      long bitLen = (long) length * 8L;
+                      for (int i = 0; i < 8; i++) padded[total - 8 + i] = (byte) (bitLen >>> (56 - 8 * i));
+                      int[] state = initState(java.util.Arrays.copyOfRange(data, 0, 7));
+                      int[] words = new int[64];
+                      for (int off = 0; off < total; off += 64) {
+                          for (int i = 0; i < 16; i++) {
+                              int j = off + 4 * i;
+                              words[i] = ((padded[j] & 0xff) << 24) | ((padded[j + 1] & 0xff) << 16) | ((padded[j + 2] & 0xff) << 8) | (padded[j + 3] & 0xff);
+                          }
+                          expandSchedule(words, 16);
+                          int[] working = rounds(state, words, 0, K);
+                          for (int i = 0; i < 8; i++) state[i] += working[i];
+                      }
+                      byte[] out = new byte[32];
+                      for (int i = 0; i < 8; i++) {
+                          out[4 * i] = (byte) (state[i] >>> 24); out[4 * i + 1] = (byte) (state[i] >>> 16);
+                          out[4 * i + 2] = (byte) (state[i] >>> 8); out[4 * i + 3] = (byte) state[i];
+                      }
+                      return out;
+                  }
+                  private static int le32(byte[] b, int off) {
+                      return (b[off] & 0xff) | ((b[off + 1] & 0xff) << 8) | ((b[off + 2] & 0xff) << 16) | ((b[off + 3] & 0xff) << 24);
+                  }
+                  private static int[] wordsLe4Even(byte[] data) {
+                      int count = (data.length + 3) / 4;
+                      int n = (count % 2 == 0) ? count : count + 1;
+                      int[] words = new int[n];
+                      for (int i = 0; i < count; i++) {
+                          int w = 0;
+                          for (int j = 0; j < 4; j++) {
+                              int idx = 4 * i + j;
+                              if (idx < data.length) w |= (data[idx] & 0xff) << (8 * j);
+                          }
+                          words[i] = w;
+                      }
+                      return words;
+                  }
+                  private static int rol16(int v) { return Integer.rotateLeft(v, 16); }
+                  private static int[] cs64Digest(byte[] data, byte[] digest) {
+                      int keyA = le32(digest, 0) | 1;
+                      int keyB = le32(digest, 4) | 1;
+                      int factorA = keyA * CS64_FACTOR;
+                      int factorB = keyB * CS64_FACTOR;
+                      byte[] buf = new byte[data.length + 1];
+                      System.arraycopy(data, 0, buf, 1, data.length);
+                      int[] dataWords = wordsLe4Even(buf);
+                      int total = 14 + dataWords.length;
+                      int[] terms = new int[total];
+                      int[] offsets = new int[total];
+                      for (int i = 0; i < 14; i++) {
+                          terms[i] = CS64_COEF[i][0] * ((i % 2 == 0) ? factorA : factorB);
+                          offsets[i] = CS64_COEF[i][1];
+                      }
+                      for (int index = 0; index < dataWords.length; index++) {
+                          int word = dataWords[index];
+                          int term = word * ((index % 2 == 0) ? keyA : keyB);
+                          int offset = rol16(word) * ((index % 2 == 0) ? 0xEF0569FB : 0xC31713DB);
+                          if (index == 0) { term += CS64_ADJ0 * factorA; offset += CS64_ADJ1; }
+                          terms[14 + index] = term;
+                          offsets[14 + index] = offset;
+                      }
+                      int swapAcc = 0, swapLast = 0, state = 0, acc = 0;
+                      for (int index = 0; index < total; index += 2) {
+                          int x = terms[index], y = terms[index + 1];
+                          int t = rol16(offsets[index] + x);
+                          int q = t * 0x76F50F34;
+                          swapAcc += rol16(q) * 0xC3EFEA97 + q;
+                          t = rol16(offsets[index + 1] + y);
+                          q = t * 0x1881CE3C;
+                          swapLast = rol16(q) * 0x35BD1EC9 + q;
+                          swapAcc += swapLast;
+                          state = state * keyA + x;
+                          state = rol16(state) * 0xCF98B111;
+                          state = rol16(state) * 0x87085B9F;
+                          state = rol16(state) * 0x12CEB96D;
+                          state = rol16(state) * 0x257E1D83;
+                          acc += state;
+                          t = state * keyB + y;
+                          t = rol16(t) * 0xA27416F5;
+                          t = rol16(t) * 0xD38396FF;
+                          state = rol16(rol16(t) * 0x7C932B89) * 0xBFA49F69;
+                          acc += state;
+                      }
+                      return new int[]{swapLast ^ state, swapAcc ^ acc};
+                  }
+                  static String generate(long skewMs) {
+                      double ticks = (System.currentTimeMillis() + skewMs) / 1000.0 + 11644473600.0;
+                      ticks -= ticks % 300.0;
+                      ticks *= 1.0e7;
+                      String str = String.format(java.util.Locale.US, "%.0f", ticks) + TOKEN;
+                      byte[] data;
+                      try { data = str.getBytes("US-ASCII"); } catch (Exception e) { data = str.getBytes(); }
+                      byte[] digest = sha256Digest(data);
+                      int[] cs = cs64Digest(data, digest);
+                      StringBuilder sb = new StringBuilder();
+                      for (int w : cs) for (int i = 0; i < 4; i++) sb.append(String.format("%02X", (w >>> (8 * i)) & 0xff));
+                      sb.append('-');
+                      for (byte b : digest) sb.append(String.format("%02X", b & 0xff));
+                      return sb.toString();
+                  }
+              }
+
               @Override
               public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
                   super.onRequestPermissionsResult(requestCode, permissions, grantResults);
                   if (requestCode == LOCATION_REQUEST) {
-                      boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+                      locationRequestInFlight = false;
+                      // v3.9.27 (item 8): FINE is requested first, but an
+                      // Approximate choice grants COARSE and denies FINE —
+                      // ANY granted result means location is on.
+                      boolean granted = false;
+                      for (int r : grantResults) { if (r == PackageManager.PERMISSION_GRANTED) { granted = true; break; } }
+                      if (!granted && grantResults.length > 0) {
+                          locationDeniedThisSession = true;
+                          if (locationPermanentlyDenied()) reportProblem(LOCATION_OFF_REPORT);
+                      }
                       if (pendingGeoCallback != null) {
                           try { pendingGeoCallback.invoke(pendingGeoOrigin, granted, false); } catch (Exception ignored) {}
                           pendingGeoCallback = null; pendingGeoOrigin = null;
@@ -732,6 +1474,7 @@ jobs:
               }
               @Override
               protected void onDestroy() {
+                  edgeCancelUtterance();
                   if (tts != null) { try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {} tts = null; }
                   super.onDestroy();
               }
