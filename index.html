@@ -731,14 +731,14 @@ svg.leaflet-image-layer.leaflet-interactive path {
   #alert-count { background: var(--gold); color: #111; font-weight: bold; border-radius: 20px;
     padding: 4px 14px; font-size: 16px; }
   #clock { color: #ccc; font-size: 14px; }
-  /* Bottom controls */
-  #controls { position: absolute; bottom: 0; left: 0; right: 0; z-index: 10;
-    display: flex; gap: 10px; padding: 12px; justify-content: center;
-    background: linear-gradient(transparent, rgba(0,0,0,.9)); flex-wrap: wrap; }
-  #controls button { background: var(--black); color: var(--gold); border: 2px solid var(--gold);
-    border-radius: 12px; padding: 14px 20px; font-size: 17px; font-weight: bold; min-height: 56px; }
-  #controls button:focus, #controls button:hover { background: var(--gold); color: #111; outline: 5px solid #fff; box-shadow: 0 0 0 8px rgba(255,215,0,.35); }
-  #controls button[aria-pressed="true"] { background: var(--gold); color: #111; }
+  /* v3.9.27: the bottom button bar is gone — the radar is a clean
+     full-screen view. The one main-screen control is this Settings
+     button in the top-left corner of the top bar; every old bar
+     function now lives inside Settings (or the TV side menu). */
+  #btn-settings { background: var(--black); color: var(--gold); border: 2px solid var(--gold);
+    border-radius: 12px; padding: 10px 18px; font-size: 17px; font-weight: bold;
+    min-height: 48px; flex: none; }
+  #btn-settings:focus, #btn-settings:hover { background: var(--gold); color: #111; outline: 5px solid #fff; box-shadow: 0 0 0 8px rgba(255,215,0,.35); }
   /* Panels */
   .panel { position: absolute; z-index: 20; left: 0; right: 0; bottom: 0; max-height: 70%;
     background: #0a0a0a; border-top: 3px solid var(--gold); overflow-y: auto; padding: 16px; }
@@ -778,7 +778,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
   /* TV mode: bigger text and touch targets for couch distance */
   body.tv-mode #top-bar h1 { font-size: 30px; }
   body.tv-mode #top-bar { font-size: 22px; padding: 16px; }
-  body.tv-mode #controls { display: none; } /* TV: the D-pad side menu replaces the bottom buttons */
+  body.tv-mode #btn-settings { font-size: 22px; padding: 14px 22px; min-height: 60px; }
   body.tv-mode .panel { padding: 24px; }
   body.tv-mode .panel h2 { font-size: 30px; }
   body.tv-mode .panel button.big { font-size: 22px; padding: 20px; }
@@ -795,21 +795,13 @@ svg.leaflet-image-layer.leaflet-interactive path {
   <div id="radar-tint" aria-hidden="true"></div>
 
   <div id="top-bar">
+    <button type="button" id="btn-settings" aria-label="Settings">Settings</button>
     <h1>WEATHER IN REAL TIME</h1>
     <span id="clock"></span>
     <span id="alert-count" role="status">0 alerts</span>
   </div>
 
   <div id="threat-banner" role="status" aria-live="polite"></div>
-
-  <div id="controls" role="toolbar" aria-label="Weather controls">
-    <button type="button" id="btn-repeat">Repeat last</button>
-    <button type="button" id="btn-mute" aria-pressed="false">Mute voice</button>
-    <button type="button" id="btn-myarea">My area</button>
-    <button type="button" id="btn-alerts">Alerts</button>
-    <button type="button" id="btn-recap">Recap</button>
-    <button type="button" id="btn-settings">Settings</button>
-  </div>
 
   <div id="alerts-panel" class="panel" hidden>
     <div class="close-row"><button type="button" class="big" id="btn-close-alerts" style="width:auto;display:inline-block;">Close</button></div>
@@ -823,9 +815,34 @@ svg.leaflet-image-layer.leaflet-interactive path {
     <div id="national-list"></div>
   </div>
 
+  <div id="reports-panel" class="panel" hidden>
+    <div class="close-row"><button type="button" class="big" id="btn-close-reports" style="width:auto;display:inline-block;">Close</button></div>
+    <h2>Reports</h2>
+    <div id="reports-list"></div>
+  </div>
+
   <div id="settings-panel" class="panel" hidden>
     <div class="close-row"><button type="button" class="big" id="btn-close-settings" style="width:auto;display:inline-block;">Close</button></div>
     <h2>Settings</h2>
+    <!-- v3.9.27: the old bottom-bar actions live here now (the TV side
+         menu reaches the same buttons). Mute voice was the same switch
+         as Voice announcements below, so it is not duplicated. -->
+    <div class="setting-row">
+      <span>Active alerts</span>
+      <button type="button" class="toggle" id="btn-alerts" style="min-width:140px;">View alerts</button>
+    </div>
+    <div class="setting-row">
+      <span>My area (show it on the map)</span>
+      <button type="button" class="toggle" id="btn-myarea" style="min-width:140px;">My area</button>
+    </div>
+    <div class="setting-row">
+      <span>Recap (hear the current alerts)</span>
+      <button type="button" class="toggle" id="btn-recap" style="min-width:140px;">Recap</button>
+    </div>
+    <div class="setting-row">
+      <span>Repeat the last announcement</span>
+      <button type="button" class="toggle" id="btn-repeat" style="min-width:140px;">Repeat last</button>
+    </div>
     <div class="setting-row">
       <span>Voice announcements</span>
       <button type="button" class="toggle" id="tgl-voice" aria-pressed="true">On</button>
@@ -855,12 +872,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
       <span style="text-align:right;"><span id="voice-status" style="font-weight:bold;">Setting up…</span><br><span id="voice-detail" style="font-size:12px;color:#999;">—</span></span>
     </div>
     <div class="setting-row">
-      <span>Voice engine</span>
-      <span id="voice-engines" style="text-align:right;">Device voice</span>
-    </div>
-    <div class="setting-row" style="display:block;">
-      <span>Choose a voice (tap one to hear it)</span>
-      <div id="voice-list"></div>
+      <span>Reports (problems the app has logged)</span>
+      <button type="button" class="toggle" id="btn-reports" style="min-width:140px;">View reports</button>
     </div>
     <div class="setting-row">
       <span>Background music</span>
@@ -901,8 +914,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.26";
-const WRT_VERSION_CODE = 84;
+const WRT_VERSION = "3.9.27";
+const WRT_VERSION_CODE = 85;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1150,6 +1163,11 @@ window.addEventListener("error", (e) => {
   try {
     const msg = "JS: " + String((e && e.message) || "error").slice(0, 200);
     if (typeof LynxosStore !== "undefined" && LynxosStore.setItem) LynxosStore.setItem("last_js_error", msg);
+    // Also land it in Reports with a real timestamp (deduped against the
+    // newest entry so a repeating error can't flood the log).
+    const repText = "Script error: " + msg;
+    const last = loadReports()[0];
+    if (!last || last.text !== repText) addReport(repText);
   } catch (err) {}
 });
 
@@ -1311,7 +1329,10 @@ function updateLocStatus() {
 }
 
 function requestLocation(done) {
-  const finish = (ok, approx) => { if (done) done(ok, approx); };
+  const finish = (ok, approx) => {
+    if (!ok) addReport("Location could not be set \u2014 GPS and the internet lookup both failed.");
+    if (done) done(ok, approx);
+  };
   const ipFallback = () => {
     // TV boxes and some devices have no GPS: fall back to an IP-based
     // approximate location (free, no key) so Set Location still works.
@@ -1698,6 +1719,9 @@ const DRIFT_POINTS = [
 ];
 function pauseDrift(minutes) {
   driftPausedUntil = Date.now() + minutes * 60 * 1000;
+}
+function stopIdleDrift() {
+  if (driftTimer) { clearInterval(driftTimer); driftTimer = null; }
 }
 function startIdleDrift() {
   if (driftTimer || !map) return;
@@ -2689,6 +2713,33 @@ const seenAlertIds = new Set();
 const alertMarkers = {};
 let currentFeatures = [];
 
+/* ============ Render diffing (v3.9.27 heat fix) ============
+   The 60-second poll used to rebuild every list, marker and polygon even
+   when the feeds returned byte-identical data — pure waste heat on the
+   phone. Now each poll hashes the FULL feature JSON (FNV-1a over the
+   stringified features, so every field any render reads is covered) and
+   the renders only run when the signature actually changed. First poll
+   after boot always renders. If a signature can't be computed it returns
+   null, which always renders — the safe direction. */
+function fnvHash(str, h) {
+  h = (h === undefined ? 0x811c9dc5 : h) >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+function featuresSignature(features) {
+  try {
+    let h = fnvHash("n=" + features.length + ";");
+    for (const f of features) h = fnvHash(JSON.stringify(f), h);
+    return h;
+  } catch (e) { return null; }
+}
+let lastAlertRenderSig = null;   // alerts signature at the last render
+let lastLsrRenderSig = null;     // storm-report signature at the last render
+let pollRenderChanged = true;    // set by processAlerts; gates polygons too
+
 async function pollAlerts() {
   try {
     const r = await fetch("https://api.weather.gov/alerts/active?status=actual");
@@ -2698,7 +2749,7 @@ async function pollAlerts() {
     currentFeatures = features;
     processAlerts(features);
     scheduleTourNext();
-    drawAlertPolygons(features);
+    if (pollRenderChanged) drawAlertPolygons(features);
     document.getElementById("alert-count").textContent = features.length + (features.length === 1 ? " alert" : " alerts");
   } catch (e) {
     document.getElementById("alert-count").textContent = "feed offline";
@@ -2790,8 +2841,19 @@ async function pollStormReports() {
     const data = await r.json();
     const feats = data.features || [];
     currentLsrs = feats;
-    renderNational();
-    drawStormReportIcons(feats);
+    // v3.9.27: same diffing as the alerts — skip the icon rebuild and the
+    // national-panel rebuild when the report set is unchanged. The
+    // signature carries a 30-minute time bucket because the icon layer
+    // also depends on the clock (reports age off after 3 hours), so a
+    // redraw still happens at least twice an hour. The fresh-report
+    // narration scan below is NOT gated — it must see every poll.
+    const sig = featuresSignature(feats);
+    const bucketed = sig === null ? null : (sig ^ Math.floor(Date.now() / 1800000)) >>> 0;
+    if (bucketed === null || bucketed !== lastLsrRenderSig) {
+      lastLsrRenderSig = bucketed;
+      renderNational();
+      drawStormReportIcons(feats);
+    }
     // Narrate only fresh reports (last ~90 minutes), newest first, capped
     // per poll so a big batch can't flood the voice queue. Older or
     // location-less unseen reports are still marked seen so they are never
@@ -3313,9 +3375,16 @@ function processAlerts(features) {
     newOnes.sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}));
     for (const f of newOnes.slice(0, 5)) onNewAlert(f);
   }
-  renderAlertsList();
-  renderMarkers();
-  renderNational();
+  // v3.9.27: rebuild the lists/markers/national panel only when the feed
+  // data actually changed — an unchanged poll costs a hash, not a redraw.
+  const sig = featuresSignature(features);
+  pollRenderChanged = sig === null || sig !== lastAlertRenderSig;
+  if (pollRenderChanged) {
+    lastAlertRenderSig = sig;
+    renderAlertsList();
+    renderMarkers();
+    renderNational();
+  }
 }
 
 function onNewAlert(f) {
@@ -3501,40 +3570,97 @@ function renderNational() {
   }
 }
 
+/* ============ Reports: a rolling in-app log of problems ============
+   Plain copyable text, newest first, capped at 30 entries, persisted
+   through the same store as every other setting — so the record survives
+   relaunches and is never spoken-only. Native code adds its entries
+   (voice fallbacks, latch on/off) through window.__onNativeReport. */
+const REPORTS_CAP = 30;
+function loadReports() {
+  try {
+    const a = JSON.parse(store.get("reports", "[]") || "[]");
+    return Array.isArray(a) ? a : [];
+  } catch (e) { return []; }
+}
+function addReport(text) {
+  try {
+    if (!text) return;
+    const a = loadReports();
+    a.unshift({ t: Date.now(), text: String(text) });
+    store.set("reports", JSON.stringify(a.slice(0, REPORTS_CAP)));
+  } catch (e) {}
+}
+window.__onNativeReport = function (text) { addReport(text); };
+function formatReportTime(t) {
+  try {
+    return new Date(t).toLocaleString("en-US",
+      { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  } catch (e) { return ""; }
+}
+function renderReports() {
+  const list = document.getElementById("reports-list");
+  if (!list) return;
+  list.innerHTML = "";
+  const entries = loadReports();
+  if (!entries.length) {
+    const p = document.createElement("p");
+    p.style.color = "#999";
+    p.textContent = "No reports yet. If the voice, the location or an update has a problem, it will be written here.";
+    list.appendChild(p);
+    return;
+  }
+  for (const e of entries) {
+    const p = document.createElement("p");
+    p.className = "report-entry";
+    p.textContent = formatReportTime(e.t) + " \u2014 " + e.text;
+    list.appendChild(p);
+  }
+}
+
 /* ============ UI wiring ============ */
-const PANEL_IDS = ["alerts-panel", "settings-panel", "national-panel"];
+const PANEL_IDS = ["alerts-panel", "settings-panel", "national-panel", "reports-panel"];
 function showPanel(id) {
   for (const pid of PANEL_IDS) document.getElementById(pid).hidden = pid !== id;
   if (id === "national-panel") renderNational();
+  if (id === "reports-panel") renderReports();
   syncUiOpen();
 }
 function anyPanelOpen() {
   return PANEL_IDS.some((pid) => !document.getElementById(pid).hidden);
 }
+/* v3.9.27: the top-left Settings button is the one main-screen control,
+   so it is also the focus home: closing any panel lands back on it. */
+function focusMainSettings() {
+  try { document.getElementById("btn-settings").focus(); } catch (e) {}
+}
 
 document.getElementById("btn-repeat").addEventListener("click", repeatLast);
 
-document.getElementById("btn-mute").addEventListener("click", function () {
+/* v3.9.27: the old bottom-bar Mute button is gone — muting IS the
+   Voice announcements switch (Settings toggle and the TV menu both
+   call this one function, so the duplicate control is collapsed). */
+function toggleVoice() {
   voice.enabled = !voice.enabled;
   store.set("voice", voice.enabled ? "1" : "0");
-  this.setAttribute("aria-pressed", String(!voice.enabled));
-  this.textContent = voice.enabled ? "Mute voice" : "Unmute voice";
   syncVoiceToggle();
   if (!voice.enabled) {
     presenter.clear();
   } else {
     queueSpeech("Voice on.", 999);
   }
-});
+}
 
 document.getElementById("btn-myarea").addEventListener("click", () => {
   if (userLoc && map) {
+    // v3.9.27: this button now lives in Settings — close the panel so
+    // the area it shows is actually visible on the radar.
+    showPanel(null);
+    focusMainSettings();
     smoothPan(userLoc.lat, userLoc.lon, 8);
     queueSpeech("Showing your area.", 999);
   } else {
     queueSpeech("Your location is not set. Open Settings to set it.", 999);
     showPanel("settings-panel");
-    renderVoicePicker();
   }
 });
 
@@ -3547,17 +3673,29 @@ document.getElementById("btn-alerts").addEventListener("click", () => {
 document.getElementById("btn-close-alerts").addEventListener("click", () => {
   document.getElementById("alerts-panel").hidden = true;
   syncUiOpen();
+  focusMainSettings();
 });
 
 document.getElementById("btn-settings").addEventListener("click", () => {
   panelFromDrawer = false;
   showPanel("settings-panel");
-  renderVoicePicker();
   document.getElementById("btn-close-settings").focus();
 });
 document.getElementById("btn-close-settings").addEventListener("click", () => {
   document.getElementById("settings-panel").hidden = true;
   syncUiOpen();
+  focusMainSettings();
+});
+
+document.getElementById("btn-reports").addEventListener("click", () => {
+  renderReports();
+  showPanel("reports-panel");
+  document.getElementById("btn-close-reports").focus();
+});
+document.getElementById("btn-close-reports").addEventListener("click", () => {
+  document.getElementById("reports-panel").hidden = true;
+  syncUiOpen();
+  focusMainSettings();
 });
 
 /* TV side drawer: D-pad left opens it, left/right/back closes it. */
@@ -3580,12 +3718,15 @@ function closeDrawer() {
   d.setAttribute("aria-hidden", "true");
   syncUiOpen();
 }
+/* The drawer clicks the real buttons by id. Since v3.9.27 those live
+   in Settings (alerts / my area / recap / repeat) and the top bar
+   (settings) — clicking them works the same from here. Mute has no
+   button anymore: it calls toggleVoice() directly, below. */
 var DRAWER_ACTIONS = {
   "drawer-myarea": "btn-myarea",
   "drawer-alerts": "btn-alerts",
   "drawer-recap": "btn-recap",
   "drawer-repeat": "btn-repeat",
-  "drawer-mute": "btn-mute",
   "drawer-settings": "btn-settings"
 };
 Object.keys(DRAWER_ACTIONS).forEach(function (drawerId) {
@@ -3596,6 +3737,10 @@ Object.keys(DRAWER_ACTIONS).forEach(function (drawerId) {
     if (drawerId === "drawer-alerts" || drawerId === "drawer-settings") panelFromDrawer = true;
     syncUiOpen();
   });
+});
+document.getElementById("drawer-mute").addEventListener("click", function () {
+  closeDrawer();
+  toggleVoice();
 });
 document.getElementById("drawer-close").addEventListener("click", function () {
   closeDrawer();
@@ -3614,6 +3759,7 @@ document.getElementById("drawer-national").addEventListener("click", function ()
 });
 document.getElementById("btn-close-national").addEventListener("click", () => {
   showPanel(null);
+  focusMainSettings();
 });
 window.addEventListener("keydown", function (e) {
   var k = e.key || "";
@@ -3634,6 +3780,7 @@ window.addEventListener("keydown", function (e) {
     e.stopPropagation();
     if (anyPanelOpen()) {
       showPanel(null);
+      focusMainSettings();
     } else {
       openDrawer();
     }
@@ -3667,12 +3814,9 @@ function syncVoiceToggle() {
   const t = document.getElementById("tgl-voice");
   t.setAttribute("aria-pressed", String(voice.enabled));
   t.textContent = voice.enabled ? "On" : "Off";
-  const m = document.getElementById("btn-mute");
-  m.setAttribute("aria-pressed", String(!voice.enabled));
-  m.textContent = voice.enabled ? "Mute voice" : "Unmute voice";
 }
 document.getElementById("tgl-voice").addEventListener("click", () => {
-  document.getElementById("btn-mute").click();
+  toggleVoice();
 });
 
 function syncMusicToggle() {
@@ -3709,9 +3853,9 @@ document.getElementById("tgl-tvmode").addEventListener("click", () => {
   applyTvMode();
   queueSpeech(on ? "TV mode on. Text and buttons are larger." : "TV mode off.", 999);
 });
-/* Auto-detect TV hardware: on Android TV / Google TV / Fire TV the bottom
-   button bar is hidden and the D-pad side menu is the way around. Only
-   kicks in when the user has never touched the TV-mode toggle themselves. */
+/* Auto-detect TV hardware: on Android TV / Google TV / Fire TV the
+   text and buttons go large and the D-pad side menu is the way around.
+   Only kicks in when the user has never touched the TV-mode toggle. */
 (function autoTvMode() {
   try {
     if (store.get("tv_mode", null) !== null) return;
@@ -3767,7 +3911,11 @@ window.__wrtCloseUi = function () {
   if (hadPanel && fromDrawer) {
     openDrawer(false);
     queueSpeech("Back to menu.", 60);
-  } else if (!hadPanel && !drawerOpen()) {
+  } else if (hadPanel) {
+    // v3.9.27: Back from a panel returns focus to the one main-screen
+    // control, the top-left Settings button.
+    focusMainSettings();
+  } else if (!drawerOpen()) {
     queueSpeech("Closed.", 60);
   }
 };
@@ -3807,8 +3955,11 @@ document.getElementById("btn-relocate").addEventListener("click", () => {
   });
 });
 
-/* Device voice status in Settings: Ready or Setting up. Updated every
-   few seconds. */
+/* Voice status in Settings (v3.9.27): one default voice — Christopher
+   (Microsoft Edge neural voice) with the device voice as the automatic
+   backup. The line names the path that is actually live: "Ready —
+   Christopher" while Edge is up, "Backup voice (no connection)" while
+   the app is latched to the device voice. Updated every few seconds. */
 function updateVoiceStatus() {
   const el = document.getElementById("voice-status");
   if (!el) return;
@@ -3822,11 +3973,15 @@ function updateVoiceStatus() {
   } catch (e) {}
   try {
     if (typeof LynxosTts !== "undefined" && LynxosTts.isReady && LynxosTts.isReady()) {
-      // v3.9.26: name the active engine and voice, not just "device voice".
       let info = "";
       try { if (LynxosTts.getVoiceInfo) info = LynxosTts.getVoiceInfo() || ""; } catch (e) { info = ""; }
-      el.textContent = info ? "Ready \u2014 " + info : "Ready (device voice)";
-      el.style.color = "#7fd67f";
+      if (/^Backup/.test(info)) {
+        el.textContent = info;
+        el.style.color = "#ffd97f";
+      } else {
+        el.textContent = info ? "Ready \u2014 " + info : "Ready";
+        el.style.color = "#7fd67f";
+      }
       return;
     }
   } catch (e) {}
@@ -3839,86 +3994,6 @@ updateVoiceStatus();
 document.getElementById("btn-testvoice").addEventListener("click", () => {
   queueSpeech("Voice check.", 999);
 });
-
-/* Voice picker (v3.9.26): Settings lists the current engine's US voices as
-   real buttons. Tapping one applies it natively (saved, so it sticks
-   across launches) and speaks a test phrase in the new voice. Engines can
-   be switched when more than one is installed — Google first, then
-   Samsung, then the system default. With only one engine its name is
-   shown as plain text; the current voice is marked, never a dead button. */
-function renderVoicePicker() {
-  const engWrap = document.getElementById("voice-engines");
-  const listWrap = document.getElementById("voice-list");
-  if (!engWrap || !listWrap) return;
-  engWrap.textContent = "";
-  listWrap.textContent = "";
-  if (typeof LynxosTts === "undefined" || !LynxosTts.listVoices) {
-    engWrap.textContent = "Device voice";
-    return;
-  }
-  let engines = [];
-  try { engines = JSON.parse(LynxosTts.getEngines() || "[]"); } catch (e) { engines = []; }
-  let current = "";
-  try { if (LynxosTts.getCurrentEngine) current = LynxosTts.getCurrentEngine() || ""; } catch (e) {}
-  if (engines.length > 1) {
-    for (const eng of engines) {
-      if (eng.pkg === current) {
-        const s = document.createElement("span");
-        s.style.fontWeight = "bold";
-        s.textContent = eng.label + " (current)";
-        engWrap.appendChild(s);
-      } else {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "toggle";
-        b.style.minWidth = "120px";
-        b.style.marginLeft = "8px";
-        b.textContent = eng.label;
-        b.setAttribute("aria-pressed", "false");
-        b.setAttribute("aria-label", "Switch voice engine to " + eng.label);
-        b.addEventListener("click", () => {
-          try { LynxosTts.setEngine(eng.pkg); } catch (e) {}
-          queueSpeech("Switching voice engine to " + eng.label + ".", 999);
-          // The new engine's voice list loads async — refresh once it lands.
-          setTimeout(renderVoicePicker, 4000);
-          setTimeout(renderVoicePicker, 9000);
-        });
-        engWrap.appendChild(b);
-      }
-    }
-  } else if (engines.length === 1) {
-    engWrap.textContent = engines[0].label;
-  } else {
-    engWrap.textContent = "Device voice";
-  }
-  let voices = [];
-  try { voices = JSON.parse(LynxosTts.listVoices() || "[]"); } catch (e) { voices = []; }
-  if (!voices.length) {
-    const p = document.createElement("div");
-    p.style.cssText = "color:#999;font-size:14px;margin-top:8px;";
-    p.textContent = "Voice list is still loading. Close and reopen Settings in a few seconds.";
-    listWrap.appendChild(p);
-    return;
-  }
-  for (const v of voices) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "toggle";
-    b.style.display = "block";
-    b.style.width = "100%";
-    b.style.marginTop = "8px";
-    b.style.textAlign = "left";
-    b.textContent = v.name + (v.network ? " \u2014 needs network" : " \u2014 on device") + (v.current ? " (current)" : "");
-    b.setAttribute("aria-pressed", String(!!v.current));
-    b.setAttribute("aria-label", "Voice " + v.name + (v.network ? ", needs network" : ", stored on this device") + (v.current ? ", current voice" : ""));
-    b.addEventListener("click", () => {
-      try { LynxosTts.setVoice(v.name); } catch (e) {}
-      queueSpeech("Voice check. This is how I will sound for weather reports.", 999);
-      setTimeout(renderVoicePicker, 800);
-    });
-    listWrap.appendChild(b);
-  }
-}
 
 /* In-app updates: checks the GitHub releases feed for this repo, compares
    the release's version code against the running build, and — on the real
@@ -3944,6 +4019,7 @@ async function checkForUpdates(manual) {
       const assets = rel.assets || [];
       const apk = assets.find((a) => /app-release\.apk$/i.test(a.name || "")) || assets[0];
       pendingUpdate = { name: ver.name, code: ver.code, url: apk && apk.browser_download_url };
+      addReport("Update available: version " + ver.name + ".");
       if (st) st.textContent = "Version " + ver.name + " is available.";
       if (btn) btn.hidden = false;
       queueSpeech(manual
@@ -3957,6 +4033,7 @@ async function checkForUpdates(manual) {
     }
   } catch (e) {
     if (manual) {
+      addReport("Update check failed \u2014 the update server could not be reached.");
       if (st) st.textContent = "Couldn't check for updates. Try again later.";
       queueSpeech("Couldn't check for updates right now.", 999);
     }
@@ -4028,13 +4105,17 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
     if (typeof LynxosStore !== "undefined") {
       if (LynxosStore.getLastCrash) {
         const crash = LynxosStore.getLastCrash();
-        if (crash) report = "the app crashed. The error was: " + crash + ".";
+        if (crash) {
+          report = "the app crashed. The error was: " + crash + ".";
+          addReport("Crash from the previous session: " + crash);
+        }
       }
       if (!report && LynxosStore.getItem) {
         const jserr = LynxosStore.getItem("last_js_error");
         if (jserr) {
           try { LynxosStore.setItem("last_js_error", ""); } catch (e2) {}
           report = "a script error was logged last time: " + jserr + ".";
+          addReport("Script error from the previous session: " + jserr);
         }
       }
     }
@@ -4076,8 +4157,24 @@ setTimeout(fetchMesoscaleDiscussions, 90000); // MD check after startup settles
 setTimeout(scheduleTourNext, 8000); // first tour stop shortly after launch
 setInterval(async () => { const t = await spcOutlookText(); if (t) queueSpeech(t, 65); }, 30 * 60 * 1000); // SPC outlooks update a few times daily
 setInterval(() => { const t = wisText(); if (t) queueSpeech(t, 55); }, 30 * 60 * 1000); // national intensity score readout
+/* v3.9.27 heat fix: while the app is not on screen, stop the radar
+   animation and the idle camera drift — they are pure display work and
+   the stream keeps talking without them. Alert polling, the presenter,
+   the music and the narration are deliberately NOT touched here. On
+   return, resume both: the radar frames are still resident, so the loop
+   just restarts its tick (no reload), unless a camera move has the loop
+   parked — its own resume timer handles that case. */
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) pollAlerts();
+  if (document.hidden) {
+    stopRadarAnim();
+    stopIdleDrift();
+  } else {
+    pollAlerts();
+    try {
+      if (radarLayers.length && !radarAnimTimer && !radarMoveResumeTimer) startRadarAnim();
+    } catch (e) {}
+    startIdleDrift();
+  }
 });
 </script>
 </body>
