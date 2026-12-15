@@ -254,7 +254,8 @@ jobs:
               private int edgeNextIndex = -1;
               private boolean edgeNextReady = false;
               private Runnable edgeWatchdog = null;
-              private int edgeFailures = 0;
+              private boolean edgeRetried = false;
+              private volatile boolean edgeLastUsedBackup = false;
               private long edgeSkewMs = 0;
               private boolean edgeSkewRetried = false;
               // Device-TTS utterance id -> the page-facing id it is standing
@@ -355,14 +356,12 @@ jobs:
                   webView.addJavascriptInterface(new Object() {
                       private String speakInternal(String text, int score) {
                           if (text == null) return null;
-                          // v3.9.27: Christopher (Edge) is the one default
-                          // voice; the device voice is the backup path.
-                          if (edgeShouldTry()) {
-                              return edgeBeginUtterance(text, score);
-                          }
-                          if (ttsReady && tts != null) {
-                              return doTtsSpeak(text, score);
-                          } else { pendingTts = text; pendingTtsScore = score; return null; }
+                          // v3.9.28: Christopher (Edge) is attempted for
+                          // EVERY utterance — no latch, no lockout. The
+                          // device voice speaks only inside the Edge
+                          // failure path (edgeFailUtterance), one
+                          // utterance at a time.
+                          return edgeBeginUtterance(text, score);
                       }
                       @JavascriptInterface
                       public String speak(String text) {
@@ -385,7 +384,12 @@ jobs:
                           try { if (tts != null) tts.stop(); } catch (Exception ignored) {}
                       }
                       @JavascriptInterface
-                      public boolean isReady() { return edgeShouldTry() || (ttsReady && tts != null); }
+                      /* v3.9.28: Edge needs no warm-up and is attempted
+                         for every utterance, so the voice path is always
+                         ready; if an Edge attempt fails while the device
+                         voice is still warming up, the failure path
+                         stashes the text exactly as it did before. */
+                      public boolean isReady() { return true; }
                       /* True while either voice is actually producing
                          audio. Some engines (Fire TV) fire the finished-
                          callback early, so the presenter waits for real
@@ -402,15 +406,15 @@ jobs:
                           try { return speakInfo == null ? "" : speakInfo; }
                           catch (Throwable th) { return ""; }
                       }
-                      /* v3.9.27: one default voice, no picker. The line
-                         names the live path: "Christopher" while Edge
-                         is the voice, "Backup voice (no connection)"
-                         while latched to the device voice — the page
-                         renders the latter verbatim in Settings. */
+                      /* One default voice, no picker. The line names
+                         Christopher; if the most recent report had to
+                         fall back to the device voice, it says so, so
+                         Settings never claims all is well when the last
+                         report used the backup. */
                       @JavascriptInterface
                       public String getVoiceInfo() {
                           try {
-                              if (!edgeShouldTry()) return "Backup voice (no connection)";
+                              if (edgeLastUsedBackup) return "Christopher \u2014 last report used the backup voice";
                               return "Christopher";
                           } catch (Throwable th) { return ""; }
                       }
@@ -773,23 +777,21 @@ jobs:
                  Neural, over an OkHttp WebSocket. One socket per utterance;
                  sentence-sized SSML turns go over it in order; each turn's MP3
                  lands in a temp file and the files play back-to-back with
-                 MediaPlayer. ANY failure abandons Edge for that utterance and
-                 speaks the same full text through the device voice, so the
-                 presenter hears every report exactly once. Two failed utterances
-                 in a row latch to the device voice for 10 minutes (persisted),
-                 then Edge is tried again automatically. */
-              private boolean edgeShouldTry() {
-                  try {
-                      long until = getSharedPreferences("weather_realtime", MODE_PRIVATE).getLong("edge_latch_until", 0);
-                      return System.currentTimeMillis() >= until;
-                  } catch (Exception e) { return true; }
-              }
-              private void edgeLatch() {
-                  try {
-                      getSharedPreferences("weather_realtime", MODE_PRIVATE).edit()
-                          .putLong("edge_latch_until", System.currentTimeMillis() + 10 * 60 * 1000).commit();
-                  } catch (Exception ignored) {}
-              }
+                 MediaPlayer.
+                 Fallback policy (v3.9.28, replacing the v3.9.27 latch): Edge
+                 is attempted for EVERY utterance — there is no lockout. The
+                 GEC token, the MUID cookie and the ConnectionId are all
+                 minted fresh inside edgeConnect() for every connection, so
+                 nothing in the handshake can go stale mid-session; the one
+                 cross-connection value, edgeSkewMs, clears itself when a
+                 skew-corrected retry still gets a 403 (proof the 403 was
+                 not a clock problem). On a failure before any audio has
+                 played, Edge is retried once immediately on a fresh
+                 connection; only if that also fails does the device voice
+                 speak — and only that one utterance. The next utterance
+                 tries Christopher again. (The v3.9.27 two-failure latch
+                 turned a single transient hiccup into 10 minutes of the
+                 backup voice, which is what Justin heard at ~5 minutes.) */
               private boolean edgeBusy() {
                   synchronized (edgeLock) { return edgeUtteranceId != null; }
               }
@@ -881,6 +883,22 @@ jobs:
                   try { if (!dir.exists()) dir.mkdirs(); } catch (Exception ignored) {}
                   return new java.io.File(dir, edgeUtteranceId + "_" + index + ".mp3");
               }
+              private void edgeArmLocked() {
+                  // Caller holds edgeLock. (Re)initializes all per-attempt
+                  // synthesis/playback state from edgeText/edgeScore — used
+                  // by edgeBeginUtterance and by the one immediate Edge
+                  // retry in edgeFailUtterance.
+                  edgeSentences = splitSentences(edgeText);
+                  edgeFiles = new java.util.ArrayList<java.io.File>();
+                  for (int i = 0; i < edgeSentences.size(); i++) edgeFiles.add(null);
+                  edgeSynthIndex = 0;
+                  edgePlayIndex = 0;
+                  edgeTurnAudio = new java.io.ByteArrayOutputStream();
+                  edgeTurnOpen = false;
+                  edgeTurnGotAudio = false;
+                  edgeSynthDone = false;
+                  edgeSkewRetried = false;
+              }
               private String edgeBeginUtterance(final String text, final int score) {
                   if (edgeBusy()) edgeCancelUtterance();
                   final String id;
@@ -890,25 +908,9 @@ jobs:
                       edgeUtteranceId = id;
                       edgeText = text;
                       edgeScore = score;
-                      edgeSentences = splitSentences(text);
-                      edgeFiles = new java.util.ArrayList<java.io.File>();
-                      for (int i = 0; i < edgeSentences.size(); i++) edgeFiles.add(null);
-                      edgeSynthIndex = 0;
-                      edgePlayIndex = 0;
-                      edgeTurnAudio = new java.io.ByteArrayOutputStream();
-                      edgeTurnOpen = false;
-                      edgeTurnGotAudio = false;
-                      edgeSynthDone = false;
-                      edgeSkewRetried = false;
+                      edgeRetried = false;
+                      edgeArmLocked();
                   }
-                  try {
-                      android.content.SharedPreferences p = getSharedPreferences("weather_realtime", MODE_PRIVATE);
-                      long until = p.getLong("edge_latch_until", 0);
-                      if (until > 0 && System.currentTimeMillis() >= until) {
-                          p.edit().putLong("edge_latch_until", 0).commit();
-                          reportProblem("Voice: trying Christopher again.");
-                      }
-                  } catch (Exception ignored) {}
                   edgeConnect(id);
                   return id;
               }
@@ -1001,6 +1003,12 @@ jobs:
                               }
                           }
                           if (retried) { edgeConnect(forId); return; }
+                          // A second 403 — this time with the clock corrected
+                          // from the server's own Date header — means the 403
+                          // was never a clock problem (rate limiting is the
+                          // usual cause on this endpoint). Clear the skew so
+                          // a wrong value can never poison later tokens.
+                          synchronized (edgeLock) { edgeSkewMs = 0; }
                           edgeFailUtterance(gen, forId, "could not connect (403)");
                           return;
                       }
@@ -1189,7 +1197,7 @@ jobs:
                   synchronized (edgeLock) {
                       if (gen != edgeGeneration || edgeUtteranceId == null) return;
                       speakInfo = "Christopher: " + (edgeText == null ? 0 : edgeText.length()) + " chars";
-                      edgeFailures = 0;
+                      edgeLastUsedBackup = false;
                       doneId = edgeUtteranceId;
                       edgeCleanupLocked();
                   }
@@ -1199,21 +1207,35 @@ jobs:
                   final String text;
                   final int score;
                   final String doneId;
+                  final boolean retry;
                   synchronized (edgeLock) {
                       if (gen != edgeGeneration || edgeUtteranceId == null || !forId.equals(edgeUtteranceId)) return;
                       text = edgeText;
                       score = edgeScore;
                       doneId = edgeUtteranceId;
+                      // v3.9.28 policy: if no audio has played yet and
+                      // this utterance has not had its retry, try
+                      // Christopher once more on a fresh connection
+                      // (fresh token, fresh MUID) — a transient failure
+                      // must not cost a whole report its real voice. A
+                      // failure after playback started goes straight to
+                      // the backup so the report is never restarted
+                      // mid-stream.
+                      boolean hadPlayback = edgePlayer != null || edgePlayIndex > 0;
+                      retry = !edgeRetried && !hadPlayback;
                       edgeCleanupLocked();
-                      edgeFailures++;
+                      if (retry) {
+                          edgeRetried = true;
+                          edgeGeneration++;
+                          edgeUtteranceId = doneId;
+                          edgeText = text;
+                          edgeScore = score;
+                          edgeArmLocked();
+                      }
                   }
+                  if (retry) { edgeConnect(doneId); return; }
+                  edgeLastUsedBackup = true;
                   reportProblem("Voice: Christopher " + reason + ". Used the backup voice.");
-                  boolean latch;
-                  synchronized (edgeLock) { latch = edgeFailures >= 2; if (latch) edgeFailures = 0; }
-                  if (latch) {
-                      edgeLatch();
-                      reportProblem("Voice: Christopher failed twice in a row. Using the backup voice for the next 10 minutes.");
-                  }
                   // Speak the same full text through the device voice, exactly once;
                   // its completion is aliased back to the id the page is waiting on.
                   if (ttsReady && tts != null && text != null) {
