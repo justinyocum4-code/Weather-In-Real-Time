@@ -953,8 +953,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.44";
-const WRT_VERSION_CODE = 102;
+const WRT_VERSION = "3.9.45";
+const WRT_VERSION_CODE = 103;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1140,6 +1140,17 @@ const presenter = {
     // on the spot — the presenter never sleeps through new content
     // waiting for its re-check timer.
     this.exitIdle();
+    // v3.9.45: a TV idle notice still sitting unspoken in the queue
+    // is stale the moment real content exists — drop it here rather
+    // than let it announce "nothing new" behind an actual report,
+    // and rather than make a breaking report wait behind it. (The
+    // score >= 900 branch below would clear it anyway via clear();
+    // this covers every score, and it is the ONLY queued item ever
+    // dropped this way — the notice is queued only by enterIdle,
+    // directly, never through this method.)
+    for (let qi = this.queue.length - 1; qi >= 0; qi--) {
+      if (this.queue[qi].dedupeKey === "idle-notice") this.queue.splice(qi, 1);
+    }
     score = score || 50;
     // v3.9.35 (banner by construction): a banner payload is only
     // meaningful for an item the map flies to. An item with no move
@@ -1488,7 +1499,8 @@ const presenter = {
      add() (a traffic poll landing, the roundup gate elapsing).
      Any add() exits the episode immediately (exitIdle, in add). */
   enterIdle() {
-    if (!this.idleActive) {
+    const freshEpisode = !this.idleActive;
+    if (freshEpisode) {
       this.idleActive = true;
       try { addReport("Idle: waiting for new reports — everything current has been read, and the app will speak up as soon as something new or changed comes in, with a short status check-in every 15 minutes while it waits."); } catch (e) {}
     }
@@ -1502,6 +1514,33 @@ const presenter = {
     // any add() exits idle and cancels them.
     try { bedSetAudible(true); } catch (e) {}
     this.armHeartbeat();
+    // v3.9.45 (TV idle behaviours, Justin's asks): on a TV the wait
+    // is SPOKEN and the map goes home. The notice is pushed
+    // directly onto the queue — never via add(), which would exit
+    // the episode it announces — at the check-in's score, once per
+    // episode, and it is not content: its completion never stamps
+    // lastContentAt (see next()), so the 15-minute check-in clock
+    // keeps the offsets it has always had. Like the check-in it is
+    // not gated by quiet hours (Justin's v3.9.42 choice for status
+    // speech). The home flight is asked for on EVERY entry, not
+    // just fresh ones: startHomeFlight itself no-ops when the map
+    // is already home, so a rest survives beats and re-checks
+    // without re-flying. The phone gets neither behaviour.
+    try {
+      if (typeof tvModeOn === "function" && tvModeOn()) {
+        // The home flight is asked for FIRST, while the presenter
+        // is provably at rest — after the notice takes the voice
+        // the presenter is busy, and the flight would have to wait
+        // for the next drain. The glide and the notice overlap:
+        // the map pulls back to the whole country while the voice
+        // says the wait has begun.
+        if (typeof startHomeFlight === "function") startHomeFlight();
+        if (freshEpisode) {
+          this.queue.push({ text: "That is everything current. No new weather or traffic reports right now — still watching.", move: null, score: 30, alertId: null, bannerProps: null, dedupeKey: "idle-notice" });
+          this.pump();
+        }
+      }
+    } catch (e) {}
   },
 
   exitIdle() {
@@ -1823,6 +1862,9 @@ const presenter = {
     this.disarmHeadStart();
     if (this.fallbackTimer) { clearTimeout(this.fallbackTimer); this.fallbackTimer = null; }
     if (this.softEntryTimer) { clearTimeout(this.softEntryTimer); this.softEntryTimer = null; }
+    // v3.9.45: remember WHICH item finished before the slot is
+    // cleared below — the check-in clock stamp depends on it.
+    const finishedItem = this.currentItem;
     // v3.9.33: a gate item discarded here can never speak later —
     // its token is cancelled and its promise callback checks it.
     if (this.gateToken) { this.gateToken.cancelled = true; this.gateToken = null; }
@@ -1833,7 +1875,13 @@ const presenter = {
     this.phase = "idle";
     this.phaseSince = Date.now();
     this.lastActivityAt = Date.now();
-    this.lastContentAt = Date.now(); // v3.9.42: a completion resets the check-in clock
+    // v3.9.42: a completion resets the check-in clock.
+    // v3.9.45: the TV idle notice is not content — if IT stamped
+    // the clock, the first check-in of every TV idle episode would
+    // land 15 minutes after the notice instead of 15 minutes
+    // after the last real report, and the beat offsets Justin
+    // verified in v3.9.42 would drift by the notice's length.
+    if (!(finishedItem && finishedItem.dedupeKey === "idle-notice")) this.lastContentAt = Date.now();
     // v3.9.38: the pump pulls the next content itself now (tour
     // first — see pullContent); the separate scheduleTourNext call
     // that used to ride along here is the pull cascade's step (a).
@@ -3277,6 +3325,78 @@ function scheduleRadarRelease() {
   if (radarMoveResumeTimer) clearTimeout(radarMoveResumeTimer);
   radarMoveResumeTimer = setTimeout(releaseRadarAfterMove, 1500);
 }
+/* The TV home view (v3.9.45, Justin's ask): while the presenter
+   waits on a TV, the map rests on the whole United States; the
+   next report flies to its location exactly as it always has.
+   The home flight is a presenter flight IN SHAPE — it registers
+   as currentFlight, so a report's flight supersedes it through
+   cancelCurrentFlight with the full hygiene (container opacity
+   restored, every timer and listener cleared by settleFlight) —
+   but it is NOT a speak gate: nothing waits on its promise, it
+   never begins a tile wait (the paint predicate is never
+   consulted), it writes no Reports entry and no settle line
+   (settleFlight logs only gated and pre-flight flights), and its
+   deadline resolves silently — a hard setView if the glide never
+   lands. The radar is never parked for it and the drift never
+   runs under it (driftGatesOpen is TV-gated): the animation
+   cycles through the glide and at rest. Entered only from
+   enterIdle, only on TV, and a no-op when the map is already
+   home, when a flight owns the camera, or when the presenter is
+   not fully at rest. */
+const HOME_BOUNDS = [[24.0, -125.0], [50.0, -66.5]]; // continental US
+function homeViewTarget() {
+  try {
+    const b = L.latLngBounds(HOME_BOUNDS);
+    const c = b.getCenter();
+    return { lat: c.lat, lon: c.lng, zoom: map.getBoundsZoom(b) };
+  } catch (e) { return null; }
+}
+function startHomeFlight() {
+  if (!map || typeof L === "undefined" || !L.latLngBounds) return null;
+  if (presenter.busy || presenter.queue.length) return null;
+  if (currentFlight) return null; // a flight (or this flight) owns the camera
+  const t = homeViewTarget();
+  if (!t) return null;
+  if (mapOnTarget(t.lat, t.lon, t.zoom)) return null; // already resting at home
+  try { map.stop(); } catch (e) {} // end any drift leg or glide cleanly
+  const from = map.getCenter();
+  const dist = distanceMiles(from.lat, from.lng, t.lat, t.lon);
+  let resolveFn = null;
+  const promise = new Promise((res) => { resolveFn = res; });
+  const flight = {
+    key: flightKey(t.lat, t.lon, t.zoom), lat: t.lat, lon: t.lon, zoom: t.zoom,
+    dist: dist, settled: false, how: null, resolve: resolveFn, promise: promise,
+    deadlineTimer: null, hardTimer: null, timers: [], moveEndHandler: null,
+    tileTimer: null, tileWait: false, gated: false, startedAt: Date.now(),
+    preflight: false, alreadyThere: false, idleHome: true
+  };
+  currentFlight = flight;
+  const dur = presenterFlightDuration(dist);
+  // The deadline mirrors a gated flight's (duration + grace) but
+  // resolves in silence: on target counts as the arrival it is;
+  // off target, the view is forced and the flight still settles —
+  // no entry either way, because resting at home is not news.
+  flight.deadlineTimer = setTimeout(() => {
+    if (flight.settled) return;
+    if (!mapOnTarget(t.lat, t.lon, t.zoom)) {
+      try { map.setView([t.lat, t.lon], t.zoom, { animate: false }); } catch (e) {}
+    }
+    settleFlight(flight, "arrived");
+  }, dur * 1000 + 2500);
+  try {
+    map.flyTo([t.lat, t.lon], t.zoom, { animate: true, duration: dur });
+  } catch (e) {
+    try { map.setView([t.lat, t.lon], t.zoom, { animate: false }); } catch (e2) {}
+    settleFlight(flight, "arrived");
+    return flight;
+  }
+  flight.moveEndHandler = () => {
+    if (flight.settled) return;
+    if (mapOnTarget(t.lat, t.lon, t.zoom)) settleFlight(flight, "arrived");
+  };
+  try { map.on("moveend", flight.moveEndHandler); } catch (e) {}
+  return flight;
+}
 function startPresenterFlight(lat, lon, zoom) {
   if (!map) return null;
   cancelCurrentFlight(); // one unsettled flight at a time — supersedes cleanly
@@ -3451,6 +3571,9 @@ function stopIdleDrift() {
 }
 function driftGatesOpen() {
   if (!map || document.hidden) return false;
+  // v3.9.45: on TV the idle camera belongs to the home view — the
+  // drift never starts a leg there. The phone's drift is untouched.
+  try { if (typeof tvModeOn === "function" && tvModeOn()) return false; } catch (e) {}
   if (Date.now() < driftPausedUntil) return false;
   if (presenter.busy || presenter.queue.length) return false;
   try { if (anyPanelOpen()) return false; } catch (e) {}
