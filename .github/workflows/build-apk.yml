@@ -258,6 +258,18 @@ jobs:
               private volatile boolean edgeLastUsedBackup = false;
               private long edgeSkewMs = 0;
               private boolean edgeSkewRetried = false;
+              // v3.9.30 (item 1): hard per-utterance deadline — a Runnable
+              // on edgeHandler plus the wall-clock it fires at. Armed by
+              // edgeBeginUtterance and by the retry in edgeFailUtterance;
+              // disarmed in edgeCleanupLocked.
+              private Runnable edgeDeadline = null;
+              private long edgeDeadlineAtMs = 0;
+              // v3.9.30 (item 5): device-voice utterances standing in for
+              // a failed Edge utterance: uttId -> {text, score, doneId,
+              // retriedFlag}. Lets a backup utterance that itself dies
+              // mid-text be re-spoken once from the start instead of the
+              // report silently counting as done.
+              private final java.util.Map<String, String[]> backupStandIns = new java.util.HashMap<String, String[]>();
               // Device-TTS utterance id -> the page-facing id it is standing
               // in for (set when an Edge utterance falls back mid-flight).
               private final java.util.Map<String, String> utteranceAliases = new java.util.HashMap<String, String>();
@@ -579,7 +591,7 @@ jobs:
                                       tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                                           @Override public void onStart(String utteranceId) {}
                                           @Override public void onDone(String utteranceId) { ttsDoneCallback(utteranceId); }
-                                          @Override public void onError(String utteranceId) { ttsDoneCallback(utteranceId); }
+                                          @Override public void onError(String utteranceId) { ttsErrorCallback(utteranceId); }
                                           @Override public void onStop(String utteranceId, boolean interrupted) { ttsDoneCallback(utteranceId); }
                                       });
                                   } catch (Exception ignored) {}
@@ -678,9 +690,15 @@ jobs:
                           if (score >= 900) { tts.setSpeechRate(0.95f); tts.setPitch(0.90f); }
                           else { tts.setSpeechRate(0.85f); tts.setPitch(0.93f); }
                       } catch (Exception ignored) {}
-                      tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id);
+                      int r = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id);
+                      // v3.9.30 (item 5): honor the result. The old code
+                      // returned the id even when speak() had failed to
+                      // start — an utterance no listener callback would
+                      // ever arrive for, leaving whoever aliased it
+                      // waiting forever. Null now means "did not start".
+                      if (r == TextToSpeech.ERROR) { speakInfo = "device voice failed"; return null; }
                       speakInfo = "device voice: " + text.length() + " chars";
-                  } catch (Exception ignored) { speakInfo = "device voice failed"; }
+                  } catch (Exception ignored) { speakInfo = "device voice failed"; return null; }
                   return id;
               }
               private void ttsDoneCallback(final String utteranceId) {
@@ -690,6 +708,7 @@ jobs:
                   // alias is consumed here).
                   String mapped = null;
                   synchronized (utteranceAliases) { mapped = utteranceAliases.remove(utteranceId); }
+                  synchronized (backupStandIns) { backupStandIns.remove(utteranceId); }
                   final String fireId = mapped != null ? mapped : utteranceId;
                   try {
                       final WebView wv = webView;
@@ -715,8 +734,20 @@ jobs:
                       org.json.JSONArray arr;
                       try { arr = new org.json.JSONArray(p.getString("reports", "[]")); }
                       catch (Exception e) { arr = new org.json.JSONArray(); }
-                      if (arr.length() > 0) {
-                          try { if (text.equals(arr.getJSONObject(0).optString("text", ""))) return; } catch (Exception ignored) {}
+                      // v3.9.30 (item 3): dedupe against the last 3
+                      // entries within 10 minutes — the same rule the
+                      // page's addReport applies. The old newest-only
+                      // check let the native write and the page's
+                      // __onNativeReport echo of the SAME event each
+                      // land a copy whenever anything interleaved, and
+                      // let back-to-back identical failures (two
+                      // utterances dying a minute apart) write twice.
+                      long nowMs = System.currentTimeMillis();
+                      for (int i = 0; i < arr.length() && i < 3; i++) {
+                          try {
+                              org.json.JSONObject e = arr.getJSONObject(i);
+                              if (text.equals(e.optString("text", "")) && nowMs - e.optLong("t", 0) < 600000) return;
+                          } catch (Exception ignored) {}
                       }
                       org.json.JSONObject o = new org.json.JSONObject();
                       o.put("t", System.currentTimeMillis());
@@ -791,20 +822,98 @@ jobs:
                  speak — and only that one utterance. The next utterance
                  tries Christopher again. (The v3.9.27 two-failure latch
                  turned a single transient hiccup into 10 minutes of the
-                 backup voice, which is what Justin heard at ~5 minutes.) */
+                 backup voice, which is what Justin heard at ~5 minutes.)
+                 v3.9.30 (items 1 + 5): the transport now heals itself.
+                 The retry in edgeFailUtterance first rebuilds the
+                 OkHttp client and pool (edgeRebuildTransport), explicit
+                 timeouts bound every phase, and a 20 s per-utterance
+                 deadline (edgeArmDeadlineLocked) fails any attempt that
+                 neither plays nor finishes synthesizing — the pre-fix
+                 wedge was a half-dead pooled path every attempt reused,
+                 curable only by restarting the app. And a report that
+                 dies after playback has started is guaranteed a
+                 completion: the socket is ignored once every sentence
+                 is on disk (edgeSynthDone shield in the listener), and
+                 the backup handoff (edgeSpeakViaBackup +
+                 ttsErrorCallback) either speaks the whole report from
+                 the start or resolves the item exactly once with the
+                 reason written to Reports. */
               private boolean edgeBusy() {
                   synchronized (edgeLock) { return edgeUtteranceId != null; }
               }
               private okhttp3.OkHttpClient edgeHttpClient() {
-                  if (edgeHttp == null) {
-                      edgeHttp = new okhttp3.OkHttpClient.Builder()
-                          .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
-                          .readTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
-                          .writeTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
-                          .pingInterval(20, java.util.concurrent.TimeUnit.SECONDS)
-                          .build();
+                  synchronized (edgeLock) {
+                      if (edgeHttp == null) {
+                          edgeHttp = new okhttp3.OkHttpClient.Builder()
+                              // v3.9.30 (item 1): explicit bounds on every
+                              // phase. connectTimeout caps the TCP connect;
+                              // readTimeout bounds the upgrade exchange
+                              // (after the upgrade, WebSocket liveness is
+                              // the ping interval's job — a pong missed at
+                              // the next ping fails the socket); the
+                              // per-utterance deadline in
+                              // edgeArmDeadlineLocked backstops them all.
+                              .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+                              .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                              .writeTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                              .pingInterval(20, java.util.concurrent.TimeUnit.SECONDS)
+                              .build();
+                      }
+                      return edgeHttp;
                   }
-                  return edgeHttp;
+              }
+              /* v3.9.30 (item 1): tear the voice transport down so the
+                 next attempt runs on a fresh client and a fresh pool.
+                 The audit behind this build: the client used to be built
+                 once and shared for the process lifetime, the pool was
+                 never evicted, and the failure retry reused both — so a
+                 half-dead pooled path (the classic shape of a phone
+                 network handover: the socket looks open, nothing flows)
+                 poisoned every attempt until the whole app restarted,
+                 which is exactly what Justin had to do on Dec 15. The
+                 client serves Edge sockets only, so cancelling all its
+                 calls can never touch anything else. */
+              private void edgeRebuildTransport() {
+                  okhttp3.OkHttpClient old;
+                  synchronized (edgeLock) { old = edgeHttp; edgeHttp = null; }
+                  if (old != null) {
+                      try { old.dispatcher().cancelAll(); } catch (Exception ignored) {}
+                      try { old.connectionPool().evictAll(); } catch (Exception ignored) {}
+                  }
+              }
+              /* v3.9.30 (item 1): the hard per-utterance deadline. 20 s,
+                 sized from the phases it backstops: a healthy connect is
+                 ~1 s and the first turn's own watchdog is 8 s, so any
+                 utterance that has neither played audio nor finished
+                 synthesizing 20 s after speak() was entered is stuck in
+                 a phase no other timer covers — above all a WebSocket
+                 upgrade hanging on a half-dead pooled connection, where
+                 onOpen/onFailure may never fire at all (the pre-v3.9.30
+                 readTimeout was 0 and the 8 s watchdog is only armed
+                 when a turn is sent, i.e. after onOpen). Expiry fails
+                 the utterance into the normal retry/backup path. Once
+                 audio is playing or every sentence is on disk, the
+                 player chain owns completion and the deadline stands
+                 down. */
+              private static final long EDGE_DEADLINE_MS = 20000;
+              private void edgeArmDeadlineLocked() {
+                  // Caller holds edgeLock.
+                  if (edgeDeadline != null) edgeHandler.removeCallbacks(edgeDeadline);
+                  edgeDeadlineAtMs = System.currentTimeMillis() + EDGE_DEADLINE_MS;
+                  final int gen = edgeGeneration;
+                  final String forId = edgeUtteranceId;
+                  edgeDeadline = new Runnable() {
+                      @Override public void run() { edgeDeadlineExpired(gen, forId); }
+                  };
+                  edgeHandler.postDelayed(edgeDeadline, EDGE_DEADLINE_MS);
+              }
+              private void edgeDeadlineExpired(final int gen, final String forId) {
+                  boolean fail;
+                  synchronized (edgeLock) {
+                      if (gen != edgeGeneration || edgeUtteranceId == null) return;
+                      fail = !edgeSynthDone && edgePlayer == null && edgePlayIndex == 0;
+                  }
+                  if (fail) edgeFailUtterance(gen, forId, "did not answer in time");
               }
               private static String randomHex(int bytes) {
                   byte[] b = new byte[bytes];
@@ -910,6 +1019,7 @@ jobs:
                       edgeScore = score;
                       edgeRetried = false;
                       edgeArmLocked();
+                      edgeArmDeadlineLocked();
                   }
                   edgeConnect(id);
                   return id;
@@ -987,6 +1097,13 @@ jobs:
                   @Override public void onMessage(okhttp3.WebSocket ws, String text) { edgeOnTextMessage(gen, forId, text); }
                   @Override public void onMessage(okhttp3.WebSocket ws, okio.ByteString bytes) { edgeOnBinaryMessage(gen, forId, bytes); }
                   @Override public void onFailure(okhttp3.WebSocket ws, Throwable t, okhttp3.Response response) {
+                      // v3.9.30 (item 5): if every sentence's audio is
+                      // already on disk, the socket has done its job —
+                      // its death must not tear down live playback, which
+                      // runs entirely from the local files.
+                      synchronized (edgeLock) {
+                          if (gen == edgeGeneration && edgeSynthDone) { if (edgeSocket == ws) edgeSocket = null; return; }
+                      }
                       if (response != null && response.code() == 403) {
                           boolean retried = false;
                           synchronized (edgeLock) {
@@ -1015,6 +1132,12 @@ jobs:
                       edgeFailUtterance(gen, forId, "could not connect");
                   }
                   @Override public void onClosed(okhttp3.WebSocket ws, int code, String reason) {
+                      // v3.9.30 (item 5): same shield as onFailure — a
+                      // close after the last sentence landed is not a
+                      // failure at all.
+                      synchronized (edgeLock) {
+                          if (gen == edgeGeneration && edgeSynthDone) { if (edgeSocket == ws) edgeSocket = null; return; }
+                      }
                       edgeFailUtterance(gen, forId, "stopped mid-report");
                   }
               }
@@ -1177,6 +1300,7 @@ jobs:
               private void edgeCleanupLocked() {
                   // Caller holds edgeLock.
                   if (edgeWatchdog != null) { edgeHandler.removeCallbacks(edgeWatchdog); edgeWatchdog = null; }
+                  if (edgeDeadline != null) { edgeHandler.removeCallbacks(edgeDeadline); edgeDeadline = null; }
                   if (edgeSocket != null) { try { edgeSocket.cancel(); } catch (Exception ignored) {} edgeSocket = null; }
                   if (edgePlayer != null) { try { edgePlayer.stop(); } catch (Exception ignored) {} try { edgePlayer.release(); } catch (Exception ignored) {} edgePlayer = null; }
                   if (edgeNextPlayer != null) { try { edgeNextPlayer.release(); } catch (Exception ignored) {} edgeNextPlayer = null; edgeNextIndex = -1; edgeNextReady = false; }
@@ -1208,6 +1332,7 @@ jobs:
                   final int score;
                   final String doneId;
                   final boolean retry;
+                  final boolean hadPlayback;
                   synchronized (edgeLock) {
                       if (gen != edgeGeneration || edgeUtteranceId == null || !forId.equals(edgeUtteranceId)) return;
                       text = edgeText;
@@ -1221,7 +1346,7 @@ jobs:
                       // failure after playback started goes straight to
                       // the backup so the report is never restarted
                       // mid-stream.
-                      boolean hadPlayback = edgePlayer != null || edgePlayIndex > 0;
+                      hadPlayback = edgePlayer != null || edgePlayIndex > 0;
                       retry = !edgeRetried && !hadPlayback;
                       edgeCleanupLocked();
                       if (retry) {
@@ -1231,29 +1356,104 @@ jobs:
                           edgeText = text;
                           edgeScore = score;
                           edgeArmLocked();
+                          edgeArmDeadlineLocked();
                       }
                   }
-                  if (retry) { edgeConnect(doneId); return; }
-                  edgeLastUsedBackup = true;
-                  reportProblem("Voice: Christopher " + reason + ". Used the backup voice.");
-                  // Speak the same full text through the device voice, exactly once;
-                  // its completion is aliased back to the id the page is waiting on.
-                  if (ttsReady && tts != null && text != null) {
-                      try {
-                          String uttId = doTtsSpeak(text, score);
-                          if (uttId != null) {
-                              synchronized (utteranceAliases) { utteranceAliases.put(uttId, doneId); }
-                              return;
-                          }
-                      } catch (Exception ignored) {}
+                  if (retry) {
+                      // v3.9.30 (item 1): the retry — and, because the
+                      // rebuilt client stays in place, every later
+                      // utterance too — runs on a fresh client and pool.
+                      // Before this, a wedged transport survived every
+                      // retry and only an app restart cleared it.
+                      edgeRebuildTransport();
+                      edgeConnect(doneId);
+                      return;
                   }
-                  // Device voice not ready either: stash the text — the
-                  // warm-up flush speaks it when the engine is ready, and
-                  // the presenter's own watchdog advances the queue in
-                  // the meantime (the same not-ready semantics as before
-                  // v3.9.27). No done callback here: the report was not
-                  // skipped, it is spoken late.
-                  if (text != null) { pendingTts = text; pendingTtsScore = score; }
+                  edgeLastUsedBackup = true;
+                  // v3.9.30 (item 5): say plainly which kind of failure
+                  // it was — a report cut off mid-sentence is a
+                  // different event from one that never started.
+                  if (hadPlayback) reportProblem("Voice: Christopher stopped mid-report (" + reason + "). The backup voice read the whole report from the start.");
+                  else reportProblem("Voice: Christopher " + reason + ". Used the backup voice.");
+                  // Speak the same full text through the device voice;
+                  // its completion is aliased back to the id the page
+                  // is waiting on. v3.9.30 (item 5): the handoff goes
+                  // through edgeSpeakViaBackup, which guarantees the
+                  // report is either spoken or the item is resolved
+                  // exactly once with the reason in Reports — the old
+                  // inline call trusted a single doTtsSpeak whose
+                  // failure modes could leave the report unspoken and
+                  // the presenter waiting on a callback that would
+                  // never come.
+                  edgeSpeakViaBackup(text, score, doneId, false);
+              }
+              /* v3.9.30 (item 5): the guaranteed backup completion.
+                 Speaks the failed Edge utterance's full text through
+                 the device voice, restarted from the beginning, and
+                 records the stand-in so that if the backup utterance
+                 itself dies mid-text, ttsErrorCallback re-speaks it
+                 once more from the start. If the device voice is still
+                 warming up, the pre-existing pending-stash semantics
+                 apply (spoken at the init flush; the presenter's
+                 watchdog advances the queue meanwhile). If the voice
+                 is ready but the speak call itself will not start —
+                 twice — the item is resolved exactly once via its
+                 done callback and Reports says why: the report is
+                 lost only when the device voice itself refuses to
+                 speak, and even then it never hangs silently. */
+              private void edgeSpeakViaBackup(final String text, final int score, final String doneId, final boolean isRetry) {
+                  if (text == null) { ttsDoneCallback(doneId); return; }
+                  if (!ttsReady || tts == null) {
+                      pendingTts = text;
+                      pendingTtsScore = score;
+                      return;
+                  }
+                  String uttId = null;
+                  try { uttId = doTtsSpeak(text, score); } catch (Exception ignored) { uttId = null; }
+                  if (uttId != null) {
+                      synchronized (utteranceAliases) { utteranceAliases.put(uttId, doneId); }
+                      synchronized (backupStandIns) { backupStandIns.put(uttId, new String[]{ text, String.valueOf(score), doneId, "0" }); }
+                      return;
+                  }
+                  if (!isRetry) {
+                      edgeHandler.postDelayed(new Runnable() {
+                          @Override public void run() { edgeSpeakViaBackup(text, score, doneId, true); }
+                      }, 1500);
+                      return;
+                  }
+                  reportProblem("Voice: the backup voice could not speak that report.");
+                  ttsDoneCallback(doneId);
+              }
+              /* v3.9.30 (item 5): a device-voice utterance errored. If
+                 it was standing in for a failed Christopher report, the
+                 report is still owed — re-speak the whole text once
+                 from the start under a fresh id, alias and stand-in
+                 transferred, and do NOT resolve the item yet. A second
+                 failure, or an error on an ordinary device utterance,
+                 resolves through the normal done callback (the
+                 presenter advances exactly once). Deliberate stops
+                 (onStop) keep the old behavior: the presenter's own
+                 park/resume logic owns re-speaking those. */
+              private void ttsErrorCallback(final String utteranceId) {
+                  String[] stand = null;
+                  synchronized (backupStandIns) { stand = backupStandIns.get(utteranceId); }
+                  if (stand != null && "0".equals(stand[3])) {
+                      int sc = -1;
+                      try { sc = Integer.parseInt(stand[1]); } catch (Exception ignored) {}
+                      String newId = null;
+                      try { newId = doTtsSpeak(stand[0], sc); } catch (Exception ignored) { newId = null; }
+                      if (newId != null) {
+                          synchronized (utteranceAliases) { utteranceAliases.remove(utteranceId); utteranceAliases.put(newId, stand[2]); }
+                          synchronized (backupStandIns) {
+                              backupStandIns.remove(utteranceId);
+                              stand[3] = "1";
+                              backupStandIns.put(newId, stand);
+                          }
+                          return;
+                      }
+                      reportProblem("Voice: the backup voice could not speak that report.");
+                  }
+                  ttsDoneCallback(utteranceId);
               }
               private void edgeCancelUtterance() {
                   String doneId = null;
