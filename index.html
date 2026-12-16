@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.35";
-const WRT_VERSION_CODE = 93;
+const WRT_VERSION = "3.9.36";
+const WRT_VERSION_CODE = 94;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1064,7 +1064,7 @@ const presenter = {
      alertId (optional): the NWS alert this narration belongs to — the
      pump drops the item silently if that alert has left the active
      feed by the time it reaches the front (live edge, v3.9.28). */
-  add(text, move, score, alertId, bannerProps) {
+  add(text, move, score, alertId, bannerProps, dedupeKey) {
     if (!voice.enabled || !text) return;
     score = score || 50;
     // v3.9.35 (banner by construction): a banner payload is only
@@ -1073,12 +1073,23 @@ const presenter = {
     // the single entry point — a banner can never name a place the
     // map is not going (deep-dive #3, Path 2, closed at the source).
     if (!move) bannerProps = null;
+    // v3.9.36: optional dedupe key. An item whose key matches the
+    // item currently speaking, or any item already queued, is
+    // dropped — a producer that fires again for the same event can
+    // never stack copies of the same announcement behind itself.
+    // (The tornado-signature pipeline keys its items by episode;
+    // see loadStormCells.)
+    dedupeKey = dedupeKey || null;
+    if (dedupeKey) {
+      if ((this.currentItem && this.currentItem.dedupeKey === dedupeKey) ||
+          this.queue.some(q => q.dedupeKey === dedupeKey)) return;
+    }
     if (score >= 900) {
       // Park whatever was playing and let it finish right after the urgent
       // news — a warning jumping in no longer kills a report mid-sentence.
       const resume = this.currentItem;
       this.clear();
-      this.queue.unshift({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null });
+      this.queue.unshift({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null, dedupeKey: dedupeKey });
       // v3.9.30 (item 5): a parked item is a report that was cut off
       // mid-sentence and is owed a full restart — flag it so the queue
       // truncation below can never silently drop it (as the lowest
@@ -1088,7 +1099,7 @@ const presenter = {
       this.pump();
       return;
     }
-    this.queue.push({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null });
+    this.queue.push({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null, dedupeKey: dedupeKey });
     this.queue.sort((a, b) => b.score - a.score);
     // Don't go stale: cap the queue at 8, dropping the lowest-scored
     // ordinary items first — parked items are exempt (see above).
@@ -1149,6 +1160,15 @@ const presenter = {
     // summaries, recaps and user-tapped reports always play.
     while (item && item.alertId && currentFeatures.length &&
            !currentFeatures.some(f => f.id === item.alertId)) {
+      item = this.queue.shift();
+    }
+    // v3.9.36: the same live-edge rule for tornado signatures. A
+    // queued TVS whose signature has since cleared — a later poll
+    // found the cell unflagged, or the episode has ended outright
+    // (tvsEpisodeCleared) — is dropped silently instead of flown
+    // to: there is nothing left to announce when its turn comes.
+    while (item && item.dedupeKey && item.dedupeKey.indexOf("tvs|") === 0 &&
+           tvsEpisodeCleared(item.dedupeKey.slice(4))) {
       item = this.queue.shift();
     }
     if (!item) {
@@ -1757,9 +1777,12 @@ function stopMusic() {
    move is optional {lat, lon, zoom} — the radar flies there first.
    bannerProps (optional) is the alert properties object the LIVE
    banner should name — it is shown when this item actually starts
-   speaking, never when it is queued (v3.9.34, item T1). */
-function queueSpeech(text, score, move, alertId, bannerProps) {
-  presenter.add(text, move || null, score || 50, alertId, bannerProps);
+   speaking, never when it is queued (v3.9.34, item T1).
+   dedupeKey (optional, v3.9.36) is passed through to the
+   presenter: a second item with the same key as the speaking or a
+   queued item is dropped instead of stacking behind itself. */
+function queueSpeech(text, score, move, alertId, bannerProps, dedupeKey) {
+  presenter.add(text, move || null, score || 50, alertId, bannerProps, dedupeKey || null);
 }
 
 /* fetch with a hard ceiling (v3.9.35): the poll fetches used to
@@ -1938,7 +1961,67 @@ function drawAlertPolygons(features) {
 /* Storm cells: NEXRAD-detected rotation, hail, and tornado signatures.
    This is the high-tech layer — shows what's happening inside the storms. */
 let stormCellLayer = null;
-const seenTvsIds = new Set();
+/* v3.9.36: tornado-signature EPISODES, persisted. The old seen-set
+   keyed each announcement on "tvs-" + storm_id + "-" + valid — and
+   valid is the radar's scan timestamp, which advances with every
+   volume scan (~5 minutes). Every new scan minted a new id, so a
+   cell that kept its TVS flag was re-announced as breaking news on
+   every scan, at score 90, with a cross-country flight each time:
+   on Dec 15 a Big Island cell (HKM storm H5) stayed flagged for
+   over an hour and hijacked the tour all evening (deep-dive #4).
+   The set was also session-only, so every relaunch re-presented
+   the same cell as new.
+   Now an EPISODE is keyed on the cell's own stable identity — the
+   nexrad site plus the storm_id, never the scan time — and is
+   announced exactly once, when first flagged. The episode stays
+   open while the cell keeps its flag, and ends only after the
+   cell is absent from the feed, or present without its flag, for
+   2 consecutive polls; a re-flag after that is a genuinely new
+   episode and may announce once again. Episodes persist across
+   launches in the store (first-seen and last-flagged times per
+   key, capped at 200 entries, least-recently-flagged evicted), so
+   a relaunch never re-presents an open episode.
+   presenter.pump() consults tvsEpisodeCleared() to drop a queued
+   TVS whose signature has already cleared. */
+const tvsEpisodes = new Map();
+try {
+  const savedTvs = JSON.parse(store.get("tvs_seen", "{}") || "{}");
+  if (savedTvs && typeof savedTvs === "object" && !Array.isArray(savedTvs)) {
+    for (const k of Object.keys(savedTvs)) {
+      const e = savedTvs[k] || {};
+      tvsEpisodes.set(k, { first: +e.first || 0, last: +e.last || 0, absent: +e.absent || 0 });
+    }
+  }
+} catch (e) {}
+function tvsEpisodeKey(p) {
+  return String((p && p.nexrad) || "") + "|" + String((p && p.storm_id) || "");
+}
+function saveTvsEpisodes() {
+  try {
+    let entries = [...tvsEpisodes.entries()];
+    if (entries.length > 200) {
+      entries.sort((a, b) => (a[1].last || 0) - (b[1].last || 0));
+      entries = entries.slice(entries.length - 200);
+      tvsEpisodes.clear();
+      for (const pair of entries) tvsEpisodes.set(pair[0], pair[1]);
+    }
+    const obj = {};
+    for (const pair of tvsEpisodes) obj[pair[0]] = pair[1];
+    store.set("tvs_seen", JSON.stringify(obj));
+  } catch (e) {}
+}
+/* Has this episode's signature cleared since it was queued? The
+   evidence is the episode record itself: absent >= 1 means a
+   successful poll AFTER the flagging one found the cell
+   unflagged, and a missing record means the episode has ended.
+   absent == 0 can never be a stale item — in particular not in
+   the very poll that queued it, whose own bookkeeping is still
+   running when the presenter first sees the item. */
+function tvsEpisodeCleared(key) {
+  const ep = tvsEpisodes.get(key);
+  if (!ep) return true;
+  return (ep.absent || 0) >= 1;
+}
 
 /* Point-in-polygon helpers, so tornado signatures can be located inside
    warning areas ("in Dallas County, Texas"). */
@@ -1985,13 +2068,18 @@ function describeTvsLocation(lat, lon) {
 async function loadStormCells() {
   if (!map) return;
   try {
-    const r = await fetch("https://mesonet.agron.iastate.edu/geojson/nexrad_attr.py");
+    // v3.9.36: this was the one feed still on a bare fetch, so a
+    // hung connection left the poll pending forever. Same 15 s
+    // ceiling as every other feed now.
+    const r = await fetchWithTimeout("https://mesonet.agron.iastate.edu/geojson/nexrad_attr.py", 15000);
     if (!r.ok) return;
     const data = await r.json();
     const feats = data.features || [];
     if (stormCellLayer) { try { map.removeLayer(stormCellLayer); } catch (e) {} }
     stormCellLayer = L.layerGroup();
     let rotCount = 0;
+    const flaggedNow = new Set();
+    let episodesDirty = false;
     for (const f of feats) {
       const p = f.properties || {};
       const coords = f.geometry && f.geometry.coordinates;
@@ -2000,27 +2088,42 @@ async function loadStormCells() {
       const tvs = p.tvs && p.tvs !== "NONE";
       const meso = p.meso && p.meso !== "NONE";
       if (tvs) {
-        // Tornado vortex signature — red pulsing marker, always announce.
+        // Tornado vortex signature — red pulsing marker.
         const m = L.circleMarker([lat, lon], {
           radius: 12, color: "#ff0000", weight: 3, fillColor: "#ff0000", fillOpacity: 0.5
         }).addTo(stormCellLayer);
         m.bindTooltip("TORNADO SIGNATURE", { permanent: false });
-        const id = "tvs-" + (p.storm_id || "") + "-" + (p.valid || "");
-        if (!seenTvsIds.has(id)) {
-          seenTvsIds.add(id);
+        const key = tvsEpisodeKey(p);
+        flaggedNow.add(key);
+        const ep = tvsEpisodes.get(key);
+        if (!ep) {
+          // First flag of a new episode: record it and announce it
+          // exactly once (v3.9.36 — see the episode store above).
+          // The spoken line carries the first-detection time, so
+          // it can never sound like a stale repeat happening live.
+          // The camera move goes through the presenter, like every
+          // other located report (v3.9.35): the item carries its
+          // location and the speak gate flies there before the
+          // line is read — the pre-v3.9.35 code panned directly,
+          // outside the presenter, ungated and unlogged. The item
+          // also carries the episode's dedupe key, so a copy can
+          // never stack behind itself in the queue, and pump()
+          // drops it silently if the signature clears first.
+          const now = Date.now();
+          tvsEpisodes.set(key, { first: now, last: now, absent: 0 });
+          episodesDirty = true;
           let tvsLine = nextTvsLine();
+          const firstStr = formatClockTime(now);
+          if (firstStr) tvsLine += " This rotation was first picked up at " + firstStr + ".";
           const where = describeTvsLocation(lat, lon);
           if (where) tvsLine += " This rotation is " + where + ".";
-          // v3.9.35: the camera move goes through the presenter,
-          // like every other located report — the TVS item
-          // carries its location and the speak gate flies there
-          // before the line is read. The old code panned directly,
-          // outside the presenter entirely: the move was not
-          // gated, was not logged, could fire mid-report (shoving
-          // the map off the location being described), and its
-          // deferred zoom step could land inside another item's
-          // flight and break that flight's zoom check.
-          queueSpeech(tvsLine, 90, { lat: lat, lon: lon, zoom: 8 });
+          queueSpeech(tvsLine, 90, { lat: lat, lon: lon, zoom: 8 }, null, null, "tvs|" + key);
+        } else {
+          // Same episode, still flagged: refresh its bookkeeping
+          // and say nothing — one announcement per episode.
+          ep.last = Date.now();
+          ep.absent = 0;
+          episodesDirty = true;
         }
       } else if (meso) {
         // Rotating storm — orange marker.
@@ -2030,6 +2133,19 @@ async function loadStormCells() {
         }).addTo(stormCellLayer);
       }
     }
+    // Episode endings (v3.9.36): an episode whose cell was not
+    // flagged in this poll — absent from the feed entirely, or
+    // present without its TVS flag — counts one absence; two
+    // consecutive absences END the episode, and a later re-flag is
+    // a new episode. This runs only on a successful poll: a failed
+    // fetch concludes nothing about any cell.
+    for (const pair of [...tvsEpisodes]) {
+      if (flaggedNow.has(pair[0])) continue;
+      pair[1].absent = (pair[1].absent || 0) + 1;
+      episodesDirty = true;
+      if (pair[1].absent >= 2) tvsEpisodes.delete(pair[0]);
+    }
+    if (episodesDirty) saveTvsEpisodes();
     stormCellLayer.addTo(map);
   } catch (e) {}
 }
@@ -3038,12 +3154,29 @@ function cycler(lines) {
   };
 }
 
+/* "9:59 PM" — a plain local clock time for spoken lines, so a
+   report can carry WHEN it happened (v3.9.36). */
+function formatClockTime(ms) {
+  try {
+    const d = new Date(ms);
+    let h = d.getHours();
+    const ap = h >= 12 ? "PM" : "AM";
+    h = h % 12 || 12;
+    return h + ":" + String(d.getMinutes()).padStart(2, "0") + " " + ap;
+  } catch (e) { return ""; }
+}
+
 /* YallBot-style personality: sassy, quick-witted, knowledgeable. Never robotic.
    The warning FACTS stay serious; the character lives in the openers, hooks,
    asides, check-ins, and calm-weather chatter around them. */
+/* v3.9.36: no "just flagged" / "right now" framing — an
+   announcement is made once per episode, and loadStormCells
+   appends the episode's first-detection time, so the line always
+   carries when the rotation was picked up and can never make an
+   old signature sound like it is happening this second. */
 const nextTvsLine = cycler([
-  "Heads up, radar is showing a possible tornado signature. This is rotation the radar is detecting right now, not a confirmed tornado. Stay weather aware.",
-  "Whoa — the radar just flagged a possible tornado signature. Rotation detected, not confirmed. Keep your eyes up.",
+  "Heads up, radar is showing a possible tornado signature. This is rotation the radar is detecting, not a confirmed tornado. Stay weather aware.",
+  "Whoa — the radar is showing a possible tornado signature. Rotation detected, not confirmed. Keep your eyes up.",
   "Radar's picking up rotation that could be a tornado signature. Not confirmed, but I'm watching it close.",
   "Possible tornado signature on the radar, folks. It's rotation the radar sees — not a confirmed tornado. Stay alert.",
 ]);
@@ -3872,7 +4005,15 @@ function drawStormReportIcons(feats) {
 
 async function pollStormReports() {
   try {
-    const r = await fetchWithTimeout("https://mesonet.agron.iastate.edu/geojson/lsr.py", 15000);
+    // v3.9.36: the bare request returns ZERO reports, always —
+    // the current IEM service defaults its window bounds to NULL
+    // when no window is given, so the query matches nothing
+    // (deep-dive #4, verified live: the bare request answered an
+    // empty feature list while ?hours=1 answered real reports).
+    // ?hours=3 matches the icon layer's existing 3-hour window
+    // and comfortably covers the 90-minute narration gate below
+    // plus late-filed reports.
+    const r = await fetchWithTimeout("https://mesonet.agron.iastate.edu/geojson/lsr.py?hours=3", 15000);
     if (!r.ok) return;
     const data = await r.json();
     const feats = data.features || [];
@@ -4457,6 +4598,16 @@ function onNewStormReport(f) {
     (city ? " over in " + city : "") +
     (county ? ", " + county + " County" : "") +
     (state ? ", " + state : "") + ". ";
+  // v3.9.36: the report's own valid time is spoken (deep-dive
+  // #4), so a report can never sound live when it isn't — a
+  // 2-minute-old and an 89-minute-old report used to read
+  // identically.
+  let validMs = NaN;
+  try { validMs = new Date(p.valid).getTime(); } catch (e) {}
+  if (isFinite(validMs)) {
+    const validStr = formatClockTime(validMs);
+    if (validStr) text += "That was reported at " + validStr + ". ";
+  }
   // How far it is from the listener — the detail that makes it real.
   let plat = parseFloat(p.lat), plon = parseFloat(p.lon);
   if (!isFinite(plat) || !isFinite(plon)) {
