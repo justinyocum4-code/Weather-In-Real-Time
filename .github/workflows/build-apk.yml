@@ -685,7 +685,7 @@ jobs:
                                       try { fid = doTtsSpeak(text, sc); } catch (Exception ignored) {}
                                       if (fid != null && pid != null) {
                                           synchronized (utteranceAliases) { utteranceAliases.put(fid, pid); }
-                                          synchronized (voiceStandIns) { voiceStandIns.put(fid, new String[]{ text, String.valueOf(sc), pid, "0" }); }
+                                          synchronized (voiceStandIns) { voiceStandIns.put(fid, new String[]{ text, String.valueOf(sc), pid, "0", String.valueOf(System.currentTimeMillis()) }); }
                                       } else if (pid != null) {
                                           reportProblem("Voice: the voice could not speak that report (\"" + firstWords(text) + "\u2026\").");
                                           ttsDoneCallback(pid);
@@ -978,7 +978,10 @@ jobs:
                   try { uttId = doTtsSpeak(text, score); } catch (Exception ignored) { uttId = null; }
                   if (uttId != null) {
                       synchronized (utteranceAliases) { utteranceAliases.put(uttId, pid); }
-                      synchronized (voiceStandIns) { voiceStandIns.put(uttId, new String[]{ text, String.valueOf(score), pid, "0" }); }
+                      // v3.9.35: the stand-in also carries the speak start
+                      // time (element 4), so a full completion can log how
+                      // long the report actually ran (see voiceOnDone).
+                      synchronized (voiceStandIns) { voiceStandIns.put(uttId, new String[]{ text, String.valueOf(score), pid, "0", String.valueOf(System.currentTimeMillis()) }); }
                       return;
                   }
                   if (!isRetry) {
@@ -1007,7 +1010,23 @@ jobs:
                   if (stand != null) {
                       boolean logIt;
                       synchronized (voiceStandIns) { voiceDoneCount++; logIt = voiceDoneCount <= 5; }
-                      if (logIt) reportProblem("Voice: \"" + firstWords(stand[0]) + "\u2026\" finished in full.");
+                      if (logIt) {
+                          // v3.9.35: the entry carries the utterance's
+                          // measured duration. Until now a completion that
+                          // the page resolved EARLY (an early finish signal
+                          // plus a quiet lull) was indistinguishable in the
+                          // log from a real one — both read "finished in
+                          // full". A duration far under the report's length
+                          // now identifies itself in one screenshot.
+                          String dur = "";
+                          try {
+                              if (stand.length > 4) {
+                                  long secs = (System.currentTimeMillis() - Long.parseLong(stand[4])) / 1000;
+                                  if (secs >= 0) dur = " (" + secs + " s)";
+                              }
+                          } catch (Exception ignored) {}
+                          reportProblem("Voice: \"" + firstWords(stand[0]) + "\u2026\" finished in full" + dur + ".");
+                      }
                   }
                   ttsDoneCallback(utteranceId);
               }
@@ -1050,6 +1069,9 @@ jobs:
                           synchronized (voiceStandIns) {
                               voiceStandIns.remove(utteranceId);
                               stand[3] = "1";
+                              // The re-read is a new utterance: its duration
+                              // is measured from ITS start (v3.9.35).
+                              if (stand.length > 4) stand[4] = String.valueOf(System.currentTimeMillis());
                               voiceStandIns.put(newId, stand);
                           }
                           return;
@@ -1080,6 +1102,22 @@ jobs:
                           pendingGeoCallback = null; pendingGeoOrigin = null;
                       }
                   }
+              }
+              /* v3.9.35: memory pressure used to have NO handling anywhere
+                 — the app runs at a high, bounded memory plateau (radar
+                 tiles) with a spike at every radar refresh, and when
+                 Android asked for memory back, nothing answered. Now, at
+                 RUNNING_LOW or worse: clear the WebView's in-memory picture
+                 cache, have the page park the radar on its newest frame,
+                 and write a Reports entry so the event is visible instead
+                 of silent. */
+              @Override
+              public void onTrimMemory(int level) {
+                  super.onTrimMemory(level);
+                  if (level < TRIM_MEMORY_RUNNING_LOW) return;
+                  reportProblem("App: the device asked the app to free up memory, so the radar was parked on its newest picture and the picture cache was cleared.");
+                  try { if (webView != null) webView.clearCache(false); } catch (Exception ignored) {}
+                  jsCall("window.__onMemoryPressure && window.__onMemoryPressure()");
               }
               @Override
               protected void onDestroy() {
