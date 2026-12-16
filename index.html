@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.32";
-const WRT_VERSION_CODE = 90;
+const WRT_VERSION = "3.9.33";
+const WRT_VERSION_CODE = 91;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1009,6 +1009,25 @@ function ttsStop() {
   try { if (typeof LynxosTts !== "undefined" && LynxosTts.stop) LynxosTts.stop(); } catch (e) {}
 }
 
+/* The native presenter-facing id (spkN) behind a page speaker id —
+   pvIdMap maps native pid -> page id, so this scans it backwards.
+   The presenter needs the pid to resync one utterance natively
+   (abandonUtterance) without touching any other. */
+function pidForPageId(pageId) {
+  try {
+    for (const pid in pvIdMap) { if (pvIdMap[pid] === pageId) return pid; }
+  } catch (e) {}
+  return null;
+}
+
+/* The first five words of a report, for Reports entries — enough for
+   Justin to match an entry to what he heard. (The native side has
+   its own copy for its entries.) */
+function reportFirstWords(text) {
+  if (!text) return "";
+  return String(text).trim().split(/\s+/).slice(0, 5).join(" ");
+}
+
 /* ============ Presenter: ONE queue drives the map AND the voice together.
    Every item: fly the radar to the item's location, wait until it arrives,
    then narrate THAT item. The next item starts only after the native TTS
@@ -1023,6 +1042,21 @@ const presenter = {
   epoch: 0, // bumped by clear(): a stale fly-to arrival stays silent
   settleSeq: 0, // bumped by settleThenNext()/clear(): a stale settle wait stays silent
   headStartTimer: null, // v3.9.32: poll that starts the next stop's flight early
+  /* v3.9.33: the narration loop as an explicit state machine. phase is
+     "idle" | "gate" (waiting for the map) | "speaking" | "settle"
+     (waiting for confirmed silence after the finish callback), and
+     phaseSince stamps every transition — the watchdog (watchdogTick)
+     enforces the global bound on every non-speaking phase. gateToken
+     identifies the item waiting at the speak gate: next()/clear()
+     cancel it, and a cancelled gate can NEVER speak afterwards —
+     the v3.9.32 design let a discarded gate item speak later as a
+     "zombie" because next() left its flight waiter armed. */
+  gateToken: null,
+  phase: "idle",
+  phaseSince: Date.now(),
+  currentPid: null,   // native presenter-facing id (spkN) of the live utterance
+  currentSpokeAt: 0,  // when the live utterance started (settle floor + reconcile)
+  lastActivityAt: Date.now(),
 
   /* move: {lat, lon, zoom} or null. score >= 900 interrupts everything.
      alertId (optional): the NWS alert this narration belongs to — the
@@ -1070,15 +1104,18 @@ const presenter = {
     this.busy = false;
     this.currentId = null;
     this.currentItem = null;
+    this.currentPid = null;
     this.epoch++;
     this.settleSeq++; // abort any pending settle wait
     this.disarmHeadStart();
-    // Cancel any tracked flight — a head start in the air, or one the
-    // speak gate is waiting on (v3.9.32). This runs AFTER the epoch
-    // bump above, so a waiter resolved by the cancel sees the new
-    // epoch in doSpeak and stays silent; the urgent item's own flight
-    // starts fresh when pump() runs.
-    cancelActiveFlight();
+    // v3.9.33: cancel the speak gate outright (its item must never
+    // speak after this) and supersede any flight in the air. The
+    // urgent item's own flight starts fresh when pump() runs.
+    if (this.gateToken) { this.gateToken.cancelled = true; this.gateToken = null; }
+    this.phase = "idle";
+    this.phaseSince = Date.now();
+    this.lastActivityAt = Date.now();
+    cancelCurrentFlight();
     musicDuck(false);
     if (this.fallbackTimer) { clearTimeout(this.fallbackTimer); this.fallbackTimer = null; }
     try { ttsStop(); } catch (e) {}
@@ -1124,6 +1161,8 @@ const presenter = {
           if (typeof LynxosTts !== "undefined" && LynxosTts.isReady && !LynxosTts.isReady()) {
             this.queue.unshift(item);
             this.busy = false;
+            this.phase = "idle";
+            this.phaseSince = Date.now();
             setTimeout(() => this.pump(), 2000);
             return;
           }
@@ -1131,6 +1170,11 @@ const presenter = {
         this.next(); return;
       }
       this.currentId = id;
+      this.currentPid = pidForPageId(id);
+      this.currentSpokeAt = Date.now();
+      this.phase = "speaking";
+      this.phaseSince = Date.now();
+      this.lastActivityAt = Date.now();
       // Warm the next queued stop's tiles while this report is read,
       // so its flight lands on loaded imagery (v3.9.28, item 2c).
       const nxtStop = this.queue[0];
@@ -1139,51 +1183,81 @@ const presenter = {
       // still being read, begin the next stop's flight early so the
       // map has arrived by the time this report ends.
       this.armHeadStart(item);
-      // Watchdog only: the native side reports real utterance completion,
-      // so this timer should essentially never fire. It exists in case
-      // the finished-callback is ever lost — set far beyond any real
-      // speech time so it can never cut a report short. It goes through
-      // settleThenNext too, so a still-talking engine is never cut off.
-      const ms = Math.min(600000, Math.max(45000, item.text.length * 800));
+      // Lost-callback safeguard (v3.9.33, reconciled): the native
+      // side reports real utterance completion, so this timer should
+      // essentially never fire. The v3.9.32 version fired at
+      // len*800ms into settleThenNext — up to ten minutes of silence
+      // after a lost callback, and settle could then advance while
+      // the native layer still held the utterance live, which is
+      // what desynced the whole session on Dec 15 (see
+      // reconcileUtterance). The bound is now the report's expected
+      // duration (real speech at the app's rates runs ~84-94ms per
+      // character; 100ms/char plus 15s is a padded estimate, floored
+      // at 30s, capped at 5 minutes) — and firing does NOT advance
+      // the presenter directly: it reconciles with the native layer
+      // first, so one lost callback heals instead of poisoning
+      // every later report.
+      const len = item.text.length;
+      const bound = Math.min(300000, Math.max(30000, len * 100 + 15000));
       if (this.fallbackTimer) clearTimeout(this.fallbackTimer);
-      this.fallbackTimer = setTimeout(() => this.settleThenNext(), ms);
+      this.fallbackTimer = setTimeout(() => this.reconcileUtterance(item, id), bound);
+    };
+    const speakNow = () => {
+      try { doSpeak(); }
+      catch (e) {
+        // A speak that throws must not wedge the loop busy forever:
+        // name it and move on (the watchdog is the backstop).
+        try { addReport("App: a report could not be started (" + String((e && e.message) || e).slice(0, 80) + "). It was skipped."); } catch (e2) {}
+        this.next();
+      }
     };
     if (item.move && map) {
-      // Speak gate (v3.9.32, item 1): the voice starts when the map
-      // has ACTUALLY arrived — the tracked flight's own completion,
-      // nothing else. The v3.9.28 fixed 4s cap is gone: on a long
-      // flight it expired mid-flight and started the report over a
-      // still-moving map, which is exactly what Justin reported. The
-      // only timer left is the flight's own hang guard (its duration
-      // + 1.5s, armed inside startPresenterFlight), which exists for
-      // a moveend that never comes and writes a Reports entry when it
-      // fires. Exactly-once discipline is unchanged: `moved` dedupes
-      // here, and doSpeak re-checks the epoch, so a superseded item
-      // stays silent.
-      let moved = false;
-      const arrived = () => {
-        if (moved) return; moved = true;
-        doSpeak();
-      };
-      // Head start (item 3): a flight for this exact stop may already
-      // be in the air — or already landed — begun while the previous
-      // report was being read. Ride it instead of starting over; a
-      // flight tracked for a different (superseded) stop is replaced
-      // inside startPresenterFlight.
+      // Speak gate (v3.9.33): the voice starts when the map has
+      // VERIFIABLY arrived — the flight promise resolves "arrived"
+      // only when the map's real center sits on this report's
+      // location (see startPresenterFlight), or "timeout" when the
+      // flight's own deadline forced it (Reports says so). The gate
+      // holds a token: next()/clear() cancel it, and a cancelled
+      // gate NEVER speaks — in v3.9.32 a gate item discarded by a
+      // stray utterance callback could still speak later when its
+      // flight resolved (a "zombie"), QUEUE_FLUSH-cutting whatever
+      // report was legitimately playing and desyncing the session.
+      this.phase = "gate";
+      this.phaseSince = Date.now();
+      const token = { cancelled: false };
+      this.gateToken = token;
+      // Head start: a flight for this exact stop may already be in
+      // the air, begun while the previous report was being read.
+      // Ride it instead of starting over; a flight for a different
+      // (superseded) stop is replaced inside startPresenterFlight.
       const key = flightKey(item.move.lat, item.move.lon, item.move.zoom || 7);
-      let flight = (activeFlight && activeFlight.key === key) ? activeFlight : null;
+      let flight = (currentFlight && currentFlight.key === key) ? currentFlight : null;
       if (!flight) flight = startPresenterFlight(item.move.lat, item.move.lon, item.move.zoom || 7);
-      if (!flight) { arrived(); return; }
-      whenFlightArrives(flight, arrived);
+      if (!flight || !flight.promise) { speakNow(); return; }
+      flight.promise.then(() => {
+        if (token.cancelled) return; // discarded while gated: stay silent, forever
+        if (myEpoch !== this.epoch) return; // cleared mid-flight: stay silent
+        speakNow();
+      });
     } else {
-      doSpeak();
+      speakNow();
     }
   },
 
-  /* Called by native code when an utterance finishes (or is stopped). */
+  /* Called by native code when an utterance finishes (or is stopped).
+     v3.9.33: ONLY a callback whose id matches the utterance the
+     presenter believes is live may advance the loop — every other
+     callback is ignored, always. The v3.9.32 check skipped the
+     stale-id test whenever currentId was null, and currentId is
+     null for the whole speak-gate wait (the item has not spoken
+     yet): a stopped previous utterance's late callback landing in
+     that window ran settleThenNext, discarded the gate item, and
+     started the desync cascade that ate the Dec 15 session. In the
+     gate state nothing is speaking, so no callback can legitimately
+     belong to the current item — ignoring them all is correct. */
   onUtteranceDone(id) {
     if (!this.busy) return;
-    if (id && this.currentId && id !== this.currentId) return; // stale callback
+    if (!id || !this.currentId || id !== this.currentId) return;
     this.settleThenNext();
   },
 
@@ -1193,16 +1267,30 @@ const presenter = {
      report off mid-sentence: short reports would finish, long ones wouldn't.
      So after the callback we wait until the engine is truly silent (two
      consecutive silent polls, ~800ms of real quiet), or a generous timeout,
-     before advancing. */
+     before advancing.
+     v3.9.33: a silence FLOOR comes first. An utterance cannot physically
+     finish faster than ~55ms per character — the app's fastest delivery
+     preset (0.95 rate) still runs ~84ms/char, so a callback arriving
+     before the floor is early BY CONSTRUCTION, and quiet polls before
+     the floor are ignored: an inter-sentence lull in the engine's
+     isSpeaking signal (the Dec 15 Colorado cutoff: an early callback
+     plus an ~800ms lull resolved the item while the voice was still
+     reading) can no longer resolve the item. After the floor, two
+     consecutive silent polls confirm the audio really ended. */
   settleThenNext() {
     if (this.fallbackTimer) { clearTimeout(this.fallbackTimer); this.fallbackTimer = null; }
     const mySeq = ++this.settleSeq;
+    this.phase = "settle";
+    this.phaseSince = Date.now();
     const textLen = this.currentItem ? this.currentItem.text.length : 0;
     const maxWait = Math.min(600000, Math.max(45000, textLen * 800));
+    const floorMs = Math.max(3000, textLen * 55);
+    const spokeAt = this.currentSpokeAt || 0;
     const started = Date.now();
     let quietPolls = 0;
     const check = () => {
       if (mySeq !== this.settleSeq) return; // superseded (cleared / urgent cut-in)
+      if (Date.now() - spokeAt < floorMs) { setTimeout(check, 400); return; } // too early to be truly done
       let speaking = false;
       try {
         speaking = (typeof LynxosTts !== "undefined" && LynxosTts.isSpeaking) ?
@@ -1214,6 +1302,129 @@ const presenter = {
       setTimeout(check, 400);
     };
     check();
+  },
+
+  /* Reconcile a possibly-lost finish callback (v3.9.33). Armed by
+     doSpeak at the report's expected duration. Three outcomes:
+     - The callback already resolved the item: the guard below makes
+       this a no-op (the normal case is that this timer was cleared).
+     - The voice is STILL audibly reading (isSpeaking true) and the
+       absolute cap (len*800ms, the old fallback bound) has not
+       passed: the estimate was short or the callback is merely
+       late — never cut a talking voice; check again later.
+     - The voice is silent, or has been "speaking" past the absolute
+       cap (a wedged engine): the callback is lost. Resync FIRST —
+       the native layer drops the utterance's alias and stand-in and
+       stops the engine (abandonUtterance), so the utterance's late
+       callback, if it ever arrives, resolves nothing and the page's
+       own stale-id guard ignores it — then advance. One lost
+       callback now costs one bounded pause and a Reports entry,
+       instead of desyncing every later report (Dec 15, v3.9.32:
+       after one page-side advance against a still-live native
+       utterance, every subsequent resolution left the instrumented
+       paths and the session never recovered). A wedged-engine
+       utterance is re-queued once for a full re-read. */
+  reconcileUtterance(item, id) {
+    if (!this.busy || this.currentId !== id || this.currentItem !== item) return;
+    if (this.fallbackTimer) { clearTimeout(this.fallbackTimer); this.fallbackTimer = null; }
+    let speaking = false;
+    try {
+      speaking = (typeof LynxosTts !== "undefined" && LynxosTts.isSpeaking) ?
+        !!LynxosTts.isSpeaking() : false;
+    } catch (e) { speaking = false; }
+    const hardCapMs = Math.min(600000, Math.max(45000, item.text.length * 800));
+    const elapsed = Date.now() - (this.currentSpokeAt || Date.now());
+    if (speaking && elapsed < hardCapMs) {
+      const againMs = Math.min(30000, Math.max(5000, item.text.length * 55));
+      this.fallbackTimer = setTimeout(() => this.reconcileUtterance(item, id), againMs);
+      return;
+    }
+    const pid = this.currentPid || pidForPageId(id);
+    try {
+      if (typeof LynxosTts !== "undefined" && LynxosTts.abandonUtterance) LynxosTts.abandonUtterance(pid || "");
+    } catch (e) {}
+    try { if (pid) delete pvIdMap[pid]; } catch (e) {}
+    const words = reportFirstWords(item.text);
+    if (speaking) {
+      addReport("Voice: the voice got stuck on a report (\"" + words + "…\"), so the app stopped it, resynced the voice, and will read that report again.");
+      if (!item.resyncRetried) {
+        item.resyncRetried = true;
+        this.queue.unshift(item);
+      }
+    } else {
+      addReport("Voice: the finish signal for \"" + words + "…\" never arrived, so the app resynced the voice and moved on.");
+    }
+    this.logResolution(item, speaking ? "the stuck-voice safeguard" : "the lost-signal safeguard");
+    this.next();
+  },
+
+  /* First five resolutions of a session are written to Reports with
+     the resolver named — native full completions are logged by the
+     native side ("finished in full"); page-side resolutions log
+     here, so every early ending is accounted for in the log. */
+  resolutionLogCount: 0,
+  logResolution(item, how) {
+    if (this.resolutionLogCount >= 5) return;
+    this.resolutionLogCount++;
+    try { addReport("Report check: \"" + reportFirstWords(item.text) + "…\" ended by " + how + "."); } catch (e) {}
+  },
+
+  /* The presenter watchdog (v3.9.33): a one-second tick that enforces
+     the loop's global invariant — NO non-speaking phase may sit
+     unexplained for more than 15 seconds. Speech itself is bounded
+     by the reconciled fallback (reconcileUtterance), and the gate by
+     the flight promise's own deadline (at most ~7.5s), so a phase
+     older than 15s is by definition a state the designers did not
+     foresee: the watchdog NAMES it in Reports (phase, the report it
+     was stuck on, the flight target if any) and forces recovery —
+     cancel the gate, fully resync the native voice, supersede the
+     flight, advance. After three rounds of wedges that left no
+     trace, a stuck state now identifies itself and heals. */
+  watchdogTick() {
+    try {
+      const now = Date.now();
+      if (!this.busy) {
+        if (this.queue.length && now - (this.lastActivityAt || now) > 6000) {
+          this.lastActivityAt = now;
+          this.pump(); // a queued item with an idle presenter is a stall too
+        }
+        return;
+      }
+      if (this.phase === "speaking") return; // bounded by reconcileUtterance
+      const age = now - (this.phaseSince || now);
+      if (age <= 15000) return;
+      // A settle whose voice is still audibly finishing is a working
+      // state, not a stall — the invariant bounds unexplained
+      // SILENCE. (At the gate nothing may legitimately be speaking;
+      // audio there means a leftover utterance, which is exactly
+      // what the recovery below stops.)
+      if (this.phase === "settle") {
+        let speakingNow = false;
+        try {
+          speakingNow = (typeof LynxosTts !== "undefined" && LynxosTts.isSpeaking) ?
+            !!LynxosTts.isSpeaking() : false;
+        } catch (e) { speakingNow = false; }
+        if (speakingNow) { this.phaseSince = now; return; }
+      }
+      const item = this.currentItem;
+      const words = item ? reportFirstWords(item.text) : "";
+      const phaseWords = this.phase === "gate" ? "waiting for the map to reach a report location"
+        : this.phase === "settle" ? "waiting for the voice to go quiet"
+        : "between reports";
+      let detail = "";
+      if (this.phase === "gate" && currentFlight) {
+        detail = " The map move was headed for " + currentFlight.lat.toFixed(1) + ", " + currentFlight.lon.toFixed(1) + ".";
+      }
+      addReport("App: the narration got stuck " + phaseWords + (words ? " on \"" + words + "…\"" : "") +
+        " — nothing had happened for " + Math.round(age / 1000) + " seconds, so the app recovered on its own." + detail);
+      if (this.gateToken) { this.gateToken.cancelled = true; this.gateToken = null; }
+      try {
+        if (typeof LynxosTts !== "undefined" && LynxosTts.abandonUtterance) LynxosTts.abandonUtterance("");
+      } catch (e) {}
+      if (item) this.logResolution(item, "the stuck-state watchdog");
+      cancelCurrentFlight();
+      this.next();
+    } catch (e) {}
   },
 
   /* Head-start flights (v3.9.32, item 3): while the current report is
@@ -1239,9 +1450,9 @@ const presenter = {
         const nxt = this.queue[0];
         if (!nxt || !nxt.move || !map) return; // nothing to fly to yet — keep watching
         const key = flightKey(nxt.move.lat, nxt.move.lon, nxt.move.zoom || 7);
-        if (activeFlight) {
-          if (activeFlight.key === key) { this.disarmHeadStart(); return; } // already coming, or landed
-          if (!activeFlight.arrived) return; // another move is in the air — never fight it
+        if (currentFlight) {
+          if (currentFlight.key === key) { this.disarmHeadStart(); return; } // already coming, or landed
+          return; // another move is in the air — never fight it
         }
         const remainingMs = estMs - (Date.now() - startedAt);
         if (remainingMs <= presenterMoveMs(nxt.move.lat, nxt.move.lon, nxt.move.zoom || 7) + 4000) {
@@ -1259,9 +1470,16 @@ const presenter = {
   next() {
     this.disarmHeadStart();
     if (this.fallbackTimer) { clearTimeout(this.fallbackTimer); this.fallbackTimer = null; }
+    // v3.9.33: a gate item discarded here can never speak later —
+    // its token is cancelled and its promise callback checks it.
+    if (this.gateToken) { this.gateToken.cancelled = true; this.gateToken = null; }
     this.busy = false;
     this.currentId = null;
     this.currentItem = null;
+    this.currentPid = null;
+    this.phase = "idle";
+    this.phaseSince = Date.now();
+    this.lastActivityAt = Date.now();
     musicDuck(false); // voice done — swell the music back up
     setTimeout(() => { this.pump(); scheduleTourNext(); }, 700);
   }
@@ -1938,24 +2156,32 @@ function smoothPan(lat, lon, zoom) {
   }
 }
 
-/* Presenter flights (v3.9.32): ONE atomic move per report — center
-   and zoom travel together and a single arrival signal means "the
-   map is showing this report's location", which is the only thing
-   pump() waits for before speaking.
+/* Presenter flights (v3.9.33): a flight is a PROMISE, created fresh
+   for one speak gate (or one head start), that settles exactly once
+   with "arrived", "timeout", or "superseded". There is no shared
+   flight object whose lifecycle other code can wedge — v3.9.32's
+   tracked-flight registry had states with no exit timer (the
+   fade-cut path armed no hang guard at all, so a fade whose timer
+   chain died left its flight un-arrived forever and froze every
+   later move behind it). Each promise here carries its OWN deadline
+   timer, armed at creation and cleared only by settling; a new
+   flight request unconditionally supersedes the previous one.
    Duration: a constant cruise of ~300 miles per second, floored at
-   1.2s so short hops glide instead of snapping — a 100-mile hop and
-   an 800-mile flight feel like the same camera at the same speed
-   (1.2s vs 2.7s). Beyond 1,200 miles the formula passes 4s and a
-   flyTo reads as a long swoop, so the map instead fades out, jumps,
-   and fades back in (0.5s total): a clean cut lands "on time" where
-   a swoop cannot.
-   Flights are tracked objects (activeFlight): pump() can ride a
-   flight the head-start logic already began for the same stop, an
-   urgent interrupt cancels whatever is in the air, and every flight
-   resolves its waiters exactly once. */
+   1.2s so short hops glide instead of snapping. Beyond 1,200 miles
+   the map instead fades out, jumps, and fades back in (0.5s of
+   timers — the fade's arrival is its timers completing, never a DOM
+   transition event).
+   ARRIVAL IS VERIFIED: the promise resolves "arrived" only when the
+   map's real center sits on the target (within 2 miles and half a
+   zoom level). A moveend fired by any OTHER animation — a drift
+   leg, a deferred zoom step, a storm-cell pan — can no longer
+   complete a flight early: Leaflet stops a flyTo without firing
+   its moveend, so the v3.9.32 once("moveend") handler could be
+   satisfied by a later, unrelated animation's moveend while this
+   flight's own animation had been stopped mid-way. */
 const FLIGHT_FADE_DIST = 1200; // miles: beyond this, fade-cut instead of flying
 const FLIGHT_FADE_MS = 250;    // fade-out (and fade-in) time for a cut
-let activeFlight = null;       // the one tracked presenter flight, if any
+let currentFlight = null;      // the one unsettled flight, if any (settling clears this)
 
 function flightKey(lat, lon, zoom) {
   return lat.toFixed(3) + "," + lon.toFixed(3) + "@" + (zoom || 7);
@@ -1973,41 +2199,37 @@ function presenterMoveMs(lat, lon, zoom) {
   return dist > FLIGHT_FADE_DIST ? FLIGHT_FADE_MS * 2
                                  : presenterFlightDuration(dist) * 1000;
 }
-/* A timer that belongs to one flight: it runs only while that flight
-   is still the tracked one and has not arrived. */
-function flightTimeout(flight, ms, fn) {
-  const t = setTimeout(() => {
-    if (activeFlight === flight && !flight.arrived) fn();
-  }, ms);
-  flight.timers.push(t);
-  return t;
-}
-function completeFlight(flight) {
-  if (!flight || flight.arrived) return;
-  flight.arrived = true;
-  if (flight.hangTimer) { clearTimeout(flight.hangTimer); flight.hangTimer = null; }
-  for (const t of flight.timers) clearTimeout(t);
-  flight.timers = [];
-  const ws = flight.waiters; flight.waiters = [];
-  for (const w of ws) { try { w(); } catch (e) {} }
-}
-function whenFlightArrives(flight, fn) {
-  if (!flight || flight.arrived) { fn(); return; }
-  flight.waiters.push(fn);
-}
-/* Supersede the tracked flight: its pending steps die, the map is
-   never left mid-fade, and any speak gate waiting on it resolves now
-   (the gate's own epoch check decides whether it may speak). The
-   caller starts the replacement flight right after. */
-function cancelActiveFlight() {
-  const flight = activeFlight;
-  if (!flight) return;
-  activeFlight = null;
+function restoreMapOpacity() {
   try {
     const el = document.getElementById("radar-map");
     if (el) el.style.opacity = "1";
   } catch (e) {}
-  completeFlight(flight);
+}
+/* Settle a flight exactly once, whatever the reason: its deadline
+   dies with it, its moveend listener comes off, and if it was the
+   tracked flight the slot frees for the next one. */
+function settleFlight(flight, how) {
+  if (!flight || flight.settled) return;
+  flight.settled = true;
+  flight.how = how;
+  if (flight.deadlineTimer) { clearTimeout(flight.deadlineTimer); flight.deadlineTimer = null; }
+  for (const t of flight.timers) clearTimeout(t);
+  flight.timers = [];
+  if (flight.moveEndHandler) {
+    try { map.off("moveend", flight.moveEndHandler); } catch (e) {}
+    flight.moveEndHandler = null;
+  }
+  if (currentFlight === flight) currentFlight = null;
+  try { flight.resolve(how); } catch (e) {}
+}
+/* Supersede the tracked flight (presenter cleared / a replacement
+   is starting): the map is never left mid-fade, and any speak gate
+   riding it resolves as "superseded" — the gate's own token decides
+   whether it may speak (after a clear(), it may not). */
+function cancelCurrentFlight() {
+  if (!currentFlight) return;
+  restoreMapOpacity();
+  settleFlight(currentFlight, "superseded");
 }
 function scheduleRadarRelease() {
   if (radarMoveResumeTimer) clearTimeout(radarMoveResumeTimer);
@@ -2015,27 +2237,72 @@ function scheduleRadarRelease() {
 }
 function startPresenterFlight(lat, lon, zoom) {
   if (!map) return null;
-  cancelActiveFlight(); // one tracked flight at a time
+  cancelCurrentFlight(); // one unsettled flight at a time — supersedes cleanly
   pauseDrift(2); // let the alert move finish before the drift resumes
-  // No deferred zoom step from an earlier smoothPan may fire mid-flight
-  // or consume this flight's moveend.
+  // No deferred zoom step from an earlier smoothPan may fire mid-flight.
   if (panResumeTimer) { clearTimeout(panResumeTimer); panResumeTimer = null; }
   holdRadarForMove(); // park the radar on its newest frame while moving
   try { map.stop(); } catch (e) {} // end any drift/previous glide cleanly
   const targetZoom = zoom || map.getZoom();
   const from = map.getCenter();
   const dist = distanceMiles(from.lat, from.lng, lat, lon);
-  const flight = { key: flightKey(lat, lon, targetZoom), arrived: false, waiters: [], timers: [], hangTimer: null };
-  activeFlight = flight;
+  let resolveFn = null;
+  const promise = new Promise((res) => { resolveFn = res; });
+  const flight = {
+    key: flightKey(lat, lon, targetZoom), lat: lat, lon: lon, zoom: targetZoom,
+    dist: dist, settled: false, how: null, resolve: resolveFn, promise: promise,
+    deadlineTimer: null, timers: [], moveEndHandler: null, startedAt: Date.now()
+  };
+  currentFlight = flight;
+  const onTarget = () => {
+    try {
+      const c = map.getCenter();
+      return distanceMiles(c.lat, c.lng, lat, lon) <= 2 && Math.abs(map.getZoom() - targetZoom) < 0.6;
+    } catch (e) { return false; }
+  };
+  // Already showing this stop (a head start landed it, or the tour
+  // stayed put): no move needed — settle on a tick so callers always
+  // receive a still-pending promise.
+  if (onTarget()) {
+    flight.timers.push(setTimeout(() => { scheduleRadarRelease(); settleFlight(flight, "arrived"); }, 0));
+    return flight;
+  }
+  // The deadline: this flight's OWN bound, armed at creation — the
+  // only timer that can force it, and the fade path finally has one
+  // too (v3.9.32's fade had none). flyTo gets its duration + 2.5s of
+  // grace: flyTo positions by the clock, so a starved animation
+  // frame still self-completes on the first frame past the duration
+  // — the grace is headroom for a busy WebView (a cold boot above
+  // all), not a normal path. A fade gets its 0.5s of steps + 2s. If
+  // the map is verifiably on target when the deadline fires it
+  // counts as an arrival and stays silent; otherwise Reports names
+  // the timeout and the gate proceeds — bounded, never wedged.
+  const deadlineMs = dist > FLIGHT_FADE_DIST ? FLIGHT_FADE_MS * 2 + 2000
+                                              : presenterFlightDuration(dist) * 1000 + 2500;
+  flight.deadlineTimer = setTimeout(() => {
+    if (flight.settled) return;
+    if (onTarget()) { scheduleRadarRelease(); settleFlight(flight, "arrived"); return; }
+    if (dist > FLIGHT_FADE_DIST) {
+      // A fade whose step timers died (a throttled background tab is
+      // the known killer): do the jump now, visibly, rather than
+      // leaving the map dark or the gate parked on it.
+      try { map.setView([lat, lon], targetZoom, { animate: false }); } catch (e) {}
+      restoreMapOpacity();
+    }
+    try { addReport("Map: a move to a report location did not finish, so the report started anyway."); } catch (e) {}
+    settleFlight(flight, "timeout");
+  }, deadlineMs);
   if (dist > FLIGHT_FADE_DIST) {
-    // Fade-cut (item 2): the whole map container fades — base,
-    // transport, labels, radar and polygons are all children of it,
-    // so everything dims and returns together and no layer is torn
+    // Fade-cut: the whole map container fades — base, transport,
+    // labels, radar and polygons are all children of it, so
+    // everything dims and returns together and no layer is torn
     // down. The view jumps while the map is dark and fades back in
     // on the new location. The target's tiles were prefetched while
     // the previous report was read (same templates, same zoom), so
     // the new view lands on loaded imagery; anything still loading
-    // shows the earth-tone container background, never black.
+    // shows the earth-tone container background, never black. The
+    // fade's arrival is these two timers completing — never a DOM
+    // transition event — and the deadline above backstops them.
     const el = document.getElementById("radar-map");
     try {
       if (el) {
@@ -2043,14 +2310,16 @@ function startPresenterFlight(lat, lon, zoom) {
         el.style.opacity = "0";
       }
     } catch (e) {}
-    flightTimeout(flight, FLIGHT_FADE_MS, () => {
+    flight.timers.push(setTimeout(() => {
+      if (flight.settled) return;
       try { map.setView([lat, lon], targetZoom, { animate: false }); } catch (e) {}
       try { if (el) el.style.opacity = "1"; } catch (e) {}
-      flightTimeout(flight, FLIGHT_FADE_MS, () => {
+      flight.timers.push(setTimeout(() => {
+        if (flight.settled) return;
         scheduleRadarRelease();
-        completeFlight(flight);
-      });
-    });
+        settleFlight(flight, "arrived");
+      }, FLIGHT_FADE_MS));
+    }, FLIGHT_FADE_MS));
     // Fallback in case a fade step is ever lost: never park the radar.
     setTimeout(() => { if (!radarAnimTimer) releaseRadarAfterMove(); }, FLIGHT_FADE_MS * 2 + 8000);
     return flight;
@@ -2061,30 +2330,24 @@ function startPresenterFlight(lat, lon, zoom) {
   } catch (e) {
     try { map.setView([lat, lon], targetZoom, { animate: false }); } catch (e2) {}
     scheduleRadarRelease();
-    completeFlight(flight);
+    settleFlight(flight, "arrived");
     return flight;
   }
-  try {
-    map.once("moveend", () => {
+  // Arrival, verified: this handler hears EVERY moveend — including
+  // other animations' (a drift leg landing, a deferred zoom) — and
+  // only an on-target one settles the flight. A moveend that finds
+  // the map somewhere else is ignored; the flight keeps waiting for
+  // its own landing or its deadline.
+  flight.moveEndHandler = () => {
+    if (flight.settled) return;
+    if (onTarget()) {
       scheduleRadarRelease();
-      completeFlight(flight);
-    });
-  } catch (e) {}
+      settleFlight(flight, "arrived");
+    }
+  };
+  try { map.on("moveend", flight.moveEndHandler); } catch (e) {}
   // Hard fallback in case moveend never fires: never leave the loop parked.
   setTimeout(() => { if (!radarAnimTimer) releaseRadarAfterMove(); }, dur * 1000 + 8000);
-  // Hang guard (item 1): the speak gate waits for real arrival, so
-  // this timer — the flight's own duration + 1.5s of grace — is the
-  // only cap left, and it exists solely for a moveend that never
-  // comes. flyTo is time-based (each frame jumps to the position the
-  // clock dictates), so a healthy flight lands within a frame of its
-  // duration; 1.5s of grace is headroom, not a normal path. If it
-  // ever fires, Reports says so (deduped like every entry).
-  flight.hangTimer = setTimeout(() => {
-    if (activeFlight === flight && !flight.arrived) {
-      try { addReport("Map: a move to a report location did not finish, so the report started anyway."); } catch (e) {}
-      completeFlight(flight);
-    }
-  }, (dur + 1.5) * 1000);
   return flight;
 }
 
@@ -4684,6 +4947,17 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
       noteNarrated(f);
       queueSpeech(buildAnnouncement(p, f), 800, c ? { lat: c.lat, lon: c.lon, zoom: 7 } : null);
     }
+    // v3.9.33: start the first warning's flight NOW, while the
+    // opening summary is still being read — the map is already
+    // traveling (on cold boot tiles, under a busy first render)
+    // instead of starting its move only after the summary ends.
+    // The summary's own head-start would do this seconds later;
+    // doing it here removes the session-start lag where the voice
+    // reached the first location before the map did.
+    try {
+      const firstMove = presenter.queue.find(q => q.move);
+      if (firstMove && map) startPresenterFlight(firstMove.move.lat, firstMove.move.lon, firstMove.move.zoom || 7);
+    } catch (e) {}
     const wis = wisText();
     if (wis) queueSpeech(wis, 800);
     const spc = await spcOutlookText();
@@ -4700,6 +4974,10 @@ setTimeout(fetchMesoscaleDiscussions, 90000); // MD check after startup settles
 // The presenter drives the tour itself: when it runs dry it pulls the next
 // top warning, so the radar never sits still and voice always matches the map.
 setTimeout(scheduleTourNext, 8000); // first tour stop shortly after launch
+/* v3.9.33: the presenter watchdog — a one-second tick enforcing the
+   narration loop's global bound (no non-speaking phase sits
+   unexplained for more than 15 seconds; see presenter.watchdogTick). */
+setInterval(() => { try { presenter.watchdogTick(); } catch (e) {} }, 1000);
 setInterval(async () => { const t = await spcOutlookText(); if (t) queueSpeech(t, 65); }, 30 * 60 * 1000); // SPC outlooks update a few times daily
 setInterval(() => { const t = wisText(); if (t) queueSpeech(t, 55); }, 30 * 60 * 1000); // national intensity score readout
 /* v3.9.27 heat fix: while the app is not on screen, stop the radar
