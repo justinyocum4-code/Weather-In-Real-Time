@@ -300,7 +300,43 @@ jobs:
                   webView.getSettings().setAllowFileAccessFromFileURLs(true);
                   webView.getSettings().setAllowUniversalAccessFromFileURLs(true);
                   webView.getSettings().setMediaPlaybackRequiresUserGesture(false); // alert audio must play hands-free
-                  webView.setWebViewClient(new WebViewClient());
+                  webView.setWebViewClient(new WebViewClient() {
+                      /* Renderer death (v3.9.39): on Dec 16 at 12:43 AM
+                         the renderer died under memory pressure and the
+                         page reloaded mid-session with no record
+                         anywhere — the tour simply restarted from the
+                         top. This callback is that death caught at the
+                         source. reportProblem writes the entry straight
+                         into the SharedPreferences reports store, so
+                         the record does not depend on the dead page:
+                         the live JS echo will fail silently, and the
+                         durable write is what the reloaded page renders.
+                         The page's own boot marker writes the same
+                         sentence for reloads this callback cannot see;
+                         the shared store's dedupe (nativeAddReport /
+                         addReport, same text among the last 3 within
+                         10 minutes) keeps the pair to one entry.
+                         Recovery is an activity recreate: the WebView
+                         IS the content view, so onCreate rebuilding it
+                         is the clean reload Android requires — a WebView
+                         whose renderer is gone may not be reused. A
+                         second death inside two minutes does NOT
+                         recreate again: returning false there lets the
+                         system end the process instead of looping. */
+                      @Override
+                      public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                          reportProblem("App: the screen reloaded and the tour restarted.");
+                          try {
+                              android.content.SharedPreferences p = getSharedPreferences("weather_realtime", MODE_PRIVATE);
+                              long lastRestart = p.getLong("renderer_restart_at", 0);
+                              long nowMs = System.currentTimeMillis();
+                              if (nowMs - lastRestart < 120000) return false;
+                              p.edit().putLong("renderer_restart_at", nowMs).commit();
+                          } catch (Exception ignored) {}
+                          try { recreate(); } catch (Exception ignored) {}
+                          return true;
+                      }
+                  });
                   webView.getSettings().setGeolocationEnabled(true);
                   webView.setWebChromeClient(new WebChromeClient() {
                       @Override
