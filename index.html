@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.37";
-const WRT_VERSION_CODE = 95;
+const WRT_VERSION = "3.9.38";
+const WRT_VERSION_CODE = 96;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1028,11 +1028,33 @@ function reportFirstWords(text) {
   return String(text).trim().split(/\s+/).slice(0, 5).join(" ");
 }
 
-/* ============ Presenter: ONE queue drives the map AND the voice together.
-   Every item: fly the radar to the item's location, wait until it arrives,
-   then narrate THAT item. The next item starts only after the native TTS
-   reports the utterance finished (or a fallback timeout fires). The voice
-   can never describe a place the radar isn't showing. ============ */
+/* ============ Presenter: the ONE pipeline (remodeled in v3.9.38).
+   Every spoken item in the app is a single object — text, an optional
+   map move, an optional banner payload, a score, an optional alert id
+   and dedupe key — handed to presenter.add() (via queueSpeech or
+   presenter.urgent). NOTHING outside this object speaks through the
+   native voice, moves the map for a report, or touches the LIVE
+   banner: producers only construct items. (The audited exceptions
+   are not report paths: the boot pre-flight rides this object's own
+   flight machinery, the idle drift below is presenter-owned and
+   gated on the presenter being idle, the My Area button is a user
+   gesture, and initMap positions the map before the presenter
+   exists.)
+   The presenter is one explicit state machine, phase:
+   "idle" (IDLE) → "gate" (GATING: the map is flying to the item's
+   location and the voice waits for verified, painted arrival) →
+   "speaking" (SPEAKING) → "settle" (SETTLING: waiting for confirmed
+   silence after the finish callback) → "idle". The watchdog observes
+   the machine; it does not drive it.
+   PULL-ON-DRAIN (v3.9.38): when the queue runs dry the presenter
+   PULLS the next content itself (pullContent) instead of waiting
+   for a producer's interval tick to push something — on Dec 16 a
+   due traffic roundup sat unspoken for ~2.5 minutes after a storm
+   report because the queue had drained just after a chatter tick.
+   When genuinely nothing is due, the presenter enters a named idle
+   state (enterIdle): one Reports entry per idle episode and a
+   bounded 30-second re-check, with any producer add() waking it
+   immediately. ============ */
 const presenter = {
   queue: [],
   busy: false,
@@ -1044,6 +1066,9 @@ const presenter = {
   epoch: 0, // bumped by clear(): a stale fly-to arrival stays silent
   settleSeq: 0, // bumped by settleThenNext()/clear(): a stale settle wait stays silent
   headStartTimer: null, // v3.9.32: poll that starts the next stop's flight early
+  idleActive: false, // v3.9.38: inside a named idle episode (pull found nothing due)
+  idleTimer: null, // v3.9.38: the idle episode's bounded re-check timer
+  idleRecheckMs: 30 * 1000, // v3.9.38: how often an idle presenter re-runs the pull cascade
   /* v3.9.33: the narration loop as an explicit state machine. phase is
      "idle" | "gate" (waiting for the map) | "speaking" | "settle"
      (waiting for confirmed silence after the finish callback), and
@@ -1066,6 +1091,10 @@ const presenter = {
      feed by the time it reaches the front (live edge, v3.9.28). */
   add(text, move, score, alertId, bannerProps, dedupeKey) {
     if (!voice.enabled || !text) return;
+    // v3.9.38: any producer handing in an item ends an idle episode
+    // on the spot — the presenter never sleeps through new content
+    // waiting for its re-check timer.
+    this.exitIdle();
     score = score || 50;
     // v3.9.35 (banner by construction): a banner payload is only
     // meaningful for an item the map flies to. An item with no move
@@ -1120,6 +1149,7 @@ const presenter = {
 
   clear() {
     this.queue.length = 0;
+    this.exitIdle(); // v3.9.38: a cleared presenter is not in an idle episode
     this.busy = false;
     this.currentId = null;
     this.currentItem = null;
@@ -1141,8 +1171,26 @@ const presenter = {
     try { ttsStop(); } catch (e) {}
   },
 
-  pump() {
-    if (this.busy || !this.queue.length || !voice.enabled) return;
+  pump() { this._pump(false); },
+
+  /* The drain engine. With an empty queue the presenter first PULLS
+     (pullContent) — content that is due is spoken within seconds of
+     the previous report ending, not at the next producer tick.
+     `pulled` marks the stale-drop retry at the bottom: it may not
+     pull a second time in the same chain (a pulled item is built
+     from the live feed and is never itself stale, so one pull per
+     chain always suffices), it goes idle instead. */
+  _pump(pulled) {
+    if (this.busy || !voice.enabled) return;
+    if (!this.queue.length) {
+      if (pulled) { this.enterIdle(); return; }
+      if (!this.pullContent()) { this.enterIdle(); return; }
+      // A producer's add() inside the pull already pumped: if it
+      // took the item (busy) or deferred it (voice warming, queue
+      // still holding it), there is nothing more to do here — the
+      // readiness gate below handles the deferred case.
+      if (this.busy || !this.queue.length) return;
+    }
     // The device voice can take a moment to initialize on first launch:
     // never drop narration while it is warming up. Wait and retry.
     try {
@@ -1172,8 +1220,11 @@ const presenter = {
       item = this.queue.shift();
     }
     if (!item) {
+      // Every queued item was stale-dropped: try one pull for fresh
+      // content, else go idle (the _pump(true) call may not pull
+      // again in this chain).
       this.busy = false;
-      setTimeout(() => scheduleTourNext(), 300);
+      this._pump(true);
       return;
     }
     if (item.parked) delete item.parked; // back in play — the flag's job is done
@@ -1335,6 +1386,66 @@ const presenter = {
     } else {
       speakNow();
     }
+  },
+
+  /* Pull-on-drain cascade (v3.9.38): ask each content producer, in
+     priority order, for the next item it has DUE — the presenter
+     never waits for an interval tick when content exists. Returns
+     true when a producer handed an item in (queued, or already
+     taken by the add() inside the producer). Data polls keep their
+     own cadences for FETCHING; this cascade only spends what the
+     producers already hold. Order:
+     (a) the tour's next unspoken alert;
+     (b) the traffic roundup, when its due rule says so (chatty
+         mode only — the same gate its chatter slot has always had);
+     (c) the national summary (WIS), when the score has genuinely
+         moved — wisText returns null otherwise;
+     (d) chatter, DUE items only (dueOnly): an alert not narrated
+         in 45 minutes. The fallback re-read of the most recent
+         alert stays with the 3-minute chatter interval — pulling
+         it here would re-read the same alert back to back forever
+         whenever it is the only content.
+     Every hook is typeof-guarded: the cascade degrades to whichever
+     producers exist, and a throwing producer can never wedge the
+     drain. */
+  pullContent() {
+    const progressed = () => this.busy || this.queue.length > 0;
+    try { if (typeof scheduleTourNext === "function") scheduleTourNext(); } catch (e) {}
+    if (progressed()) return true;
+    try {
+      if (typeof queueTrafficRoundupIfDue === "function" && typeof chatterMode === "function" &&
+          chatterMode() === "chatty" && queueTrafficRoundupIfDue()) return true;
+    } catch (e) {}
+    if (progressed()) return true;
+    try {
+      if (typeof wisText === "function") {
+        const t = wisText();
+        if (t) this.add(t, null, 55, null, null, null);
+      }
+    } catch (e) {}
+    if (progressed()) return true;
+    try { if (typeof chatterUpdate === "function") chatterUpdate(true); } catch (e) {}
+    return progressed();
+  },
+
+  /* The named idle state (v3.9.38): the pull found nothing due, so
+     the presenter rests — ONCE per idle episode a Reports entry
+     says so in plain words, and a bounded re-check (30 s) re-runs
+     the cascade in case a producer's state changed without an
+     add() (a traffic poll landing, the roundup gate elapsing).
+     Any add() exits the episode immediately (exitIdle, in add). */
+  enterIdle() {
+    if (!this.idleActive) {
+      this.idleActive = true;
+      try { addReport("Idle: waiting for new reports — everything current has been read, and the app will speak up as soon as something new comes in."); } catch (e) {}
+    }
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => { this.idleTimer = null; this.pump(); }, this.idleRecheckMs);
+  },
+
+  exitIdle() {
+    this.idleActive = false;
+    if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
   },
 
   /* Called by native code when an utterance finishes (or is stopped).
@@ -1621,7 +1732,10 @@ const presenter = {
     this.phaseSince = Date.now();
     this.lastActivityAt = Date.now();
     musicDuck(false); // voice done — swell the music back up
-    setTimeout(() => { this.pump(); scheduleTourNext(); }, 700);
+    // v3.9.38: the pump pulls the next content itself now (tour
+    // first — see pullContent); the separate scheduleTourNext call
+    // that used to ride along here is the pull cascade's step (a).
+    setTimeout(() => this.pump(), 700);
   }
 };
 
@@ -1640,13 +1754,21 @@ window.addEventListener("error", (e) => {
   } catch (err) {}
 });
 
-/* Memory pressure (v3.9.35): the native side calls this from
-   Activity.onTrimMemory when the device asks the app to free
-   memory. Park the radar on its newest frame (its cheapest
+/* Memory pressure (v3.9.35, redesigned v3.9.38): the native side
+   calls this from Activity.onTrimMemory when the device asks the
+   app to free memory, passing the trim level. The page opens a
+   10-minute pressure window (see memoryPressureActive in the
+   radar block): preload suspended, animation on its base frame
+   set — and the picture cache is NOT touched here or natively
+   at ordinary levels, so the map never goes cold behind the next
+   report (the v3.9.35 native cache clear did exactly that on
+   Dec 16). Park the radar on its newest frame (its cheapest
    useful state) and let the normal release path restart the
-   loop shortly after. The native side clears the WebView cache
-   and writes the Reports entry itself. */
-window.__onMemoryPressure = function () {
+   loop shortly after — the restart reads radarTickMs, so the
+   loop comes back at the pressure window's base rate. The
+   native side writes the Reports entry itself. */
+window.__onMemoryPressure = function (level) {
+  try { memoryPressureUntil = Date.now() + MEMORY_PRESSURE_MS; } catch (e) {}
   try { holdRadarForMove(); } catch (e) {}
   try { scheduleRadarRelease(); } catch (e) {}
 };
@@ -2153,6 +2275,25 @@ async function loadStormCells() {
 let radarFrameIndex = 0;
 let radarAnimTimer = null;
 
+/* Memory pressure (v3.9.38): when the device asks the app to free
+   memory (native onTrimMemory → window.__onMemoryPressure), the
+   page enters a 10-minute pressure window instead of sacrificing
+   its picture cache. The v3.9.35 response cleared the WebView's
+   whole HTTP cache natively, which left every later tile load
+   cold — on Dec 16 at 12:04 a trim was followed at 12:09 by a
+   report starting over a still-loading map. During the window:
+   radar PRELOAD is suspended (loadRadar defers — the current
+   frame set keeps animating, parked on its newest frame by the
+   hook), and the animation falls back to its base frame set
+   (the classic 8 frames at the 900 ms tick — see radarAnimTick
+   and radarTickMs). The cache itself is left alone at ordinary
+   trim levels; the native side clears it only at
+   TRIM_MEMORY_COMPLETE, where the process is a kill candidate
+   anyway (see build-apk.yml). */
+const MEMORY_PRESSURE_MS = 10 * 60 * 1000;
+let memoryPressureUntil = 0;
+function memoryPressureActive() { return Date.now() < memoryPressureUntil; }
+
 /* IEM probe, cached for the session: is the real NEXRAD tile service up? */
 let iemOkPromise = null;
 function iemReachable() {
@@ -2182,7 +2323,12 @@ function iemReachable() {
    applies on the next load with no rebuild. */
 function smoothRadar() { return store.get("smooth_radar", "1") === "1"; }
 function radarFrameCount() { return smoothRadar() ? 16 : 8; }
-function radarTickMs() { return smoothRadar() ? 550 : 900; }
+function radarTickMs() {
+  // v3.9.38: under memory pressure the loop ticks at the base
+  // frame set's rate (900 ms), whatever the Smooth setting says.
+  if (memoryPressureActive()) return 900;
+  return smoothRadar() ? 550 : 900;
+}
 
 /* v3.9.35: single-flight guard. loadRadar is triggered by the
    5-minute interval, by initMap, and by the Smooth-radar toggle,
@@ -2195,6 +2341,12 @@ function radarTickMs() { return smoothRadar() ? 550 : 900; }
    frames, cover it). */
 let radarLoadInFlight = false;
 async function loadRadar() {
+  // v3.9.38: preload is suspended during a memory-pressure window
+  // — building a whole new frame set is the app's biggest memory
+  // spike, and it is exactly what the device just asked us not to
+  // do. The current frames keep animating; the next 5-minute tick
+  // after the window loads fresh frames as usual.
+  if (memoryPressureActive()) return;
   if (radarLoadInFlight) return;
   radarLoadInFlight = true;
   try { await loadRadarNow(); }
@@ -2311,12 +2463,17 @@ function finishRadarFade() {
 function radarAnimTick() {
   if (!radarLayers.length) return;
   finishRadarFade();
-  if (radarLayers.length === 1) {
+  // v3.9.38: under memory pressure the loop falls back to its base
+  // frame set — only the first 8 frames cycle until the window
+  // passes, so the compositor holds fewer full-screen pictures.
+  const span = memoryPressureActive() ? Math.min(8, radarLayers.length) : radarLayers.length;
+  if (radarFrameIndex >= span) radarFrameIndex = 0;
+  if (span === 1) {
     try { radarLayers[0].setOpacity(0.85); } catch (e) {}
     return;
   }
   radarFadeOut = radarLayers[radarFrameIndex];
-  radarFrameIndex = (radarFrameIndex + 1) % radarLayers.length;
+  radarFrameIndex = (radarFrameIndex + 1) % span;
   radarFadeIn = radarLayers[radarFrameIndex];
   const out = radarFadeOut, inn = radarFadeIn;
   const dur = Math.max(120, Math.floor(radarTickMs() * 0.45));
@@ -2784,18 +2941,12 @@ function startPresenterFlight(lat, lon, zoom) {
   return flight;
 }
 
-let lastPan = 0;
-function panToAlert(p, immediate) {
-  if (!map) return;
-  const c = alertCentroid(p);
-  if (!c) return;
-  const now = Date.now();
-  // New alerts and reports pan right away. Chatter rotation waits 8 seconds
-  // between moves so it doesn't yank the map constantly.
-  if (!immediate && now - lastPan < 8000) return;
-  lastPan = now;
-  smoothPan(c.lat, c.lon, 8);
-}
+/* panToAlert was removed in the v3.9.38 remodel: it was a camera
+   path that moved the map outside the presenter (the pre-gate
+   chatter pan), it had no callers left, and pillar 1 of the
+   remodel is that no such path exists — every report's camera
+   move is a presenter flight. smoothPan remains only for the
+   My Area button, a user gesture. */
 
 /* Idle drift (reworked in v3.9.29): the camera is always in slow
    motion while nothing else needs it. The old drift hopped between
@@ -3841,7 +3992,12 @@ function noteNarrated(f) {
   } catch (e) {}
 }
 let chatterIndex = 0;
-function chatterUpdate() {
+/* dueOnly (v3.9.38): the presenter's pull cascade calls with
+   dueOnly=true and takes only a genuinely DUE re-read (an alert not
+   narrated in 45 minutes, the QUIET_MS gate below). The 3-minute
+   interval calls with no argument and keeps the legacy behavior,
+   including the least-recently-narrated fallback pick. */
+function chatterUpdate(dueOnly) {
   if (chatterMode() === "off") return;
   // v3.9.37: a due traffic roundup takes this filler slot instead of
   // a weather chatter item (see queueTrafficRoundupIfDue). The check
@@ -3864,6 +4020,7 @@ function chatterUpdate() {
     for (const f of pool) {
       if (now - (lastNarratedAt.get(f.id) || 0) > QUIET_MS) { pick = f; break; }
     }
+    if (!pick && dueOnly) return; // pull cascade: nothing due — stay idle
     if (!pick) {
       pick = pool[0];
       for (const f of pool) {
@@ -4316,7 +4473,10 @@ async function pollTraffic() {
     // storm reports (75) and the national readout (55) — traffic fills
     // gaps in the stream, it never jumps the weather queue.
     for (const n of fresh.slice(0, 4)) {
-      queueSpeech(trafficAnnounceText(n, ref), 45, { lat: n.pt.lat, lon: n.pt.lon, zoom: 9 });
+      // v3.9.38: street-level zoom (14), like the roundup — Justin:
+      // a traffic report should land on the street it names, not a
+      // regional view (the breaking move used zoom 9 until now).
+      queueSpeech(trafficAnnounceText(n, ref), 45, { lat: n.pt.lat, lon: n.pt.lon, zoom: 14 });
       // v3.9.37: remember when this incident was announced breaking,
       // so the roundup's due rule can hold off on its heels (see
       // trafficRoundupDue). Stale entries are pruned here, on the
@@ -4370,10 +4530,16 @@ async function pollTraffic() {
    outlook 65, discussions 70, storm reports 75, TVS 90 — so a
    roundup can never preempt weather or a breaking alert, and the
    queue cap drops it first under pressure, which is what filler
-   is for. No move, no banner payload: it is location-free, so at
-   speak time it clears the threat banner exactly like the summary
-   and the WIS readout do (the v3.9.35 rule) — a traffic roundup is
-   not a weather threat and must not sit under one's name. */
+   is for.
+   v3.9.38: the roundup now carries a MOVE — to its top-priority
+   incident at street-level zoom 14, gated like any located item
+   (Justin, Dec 16: "when doing traffic reports it should zoom in
+   on the street or the exact location"; the v3.9.37 roundup was
+   location-free and the map stayed on the weather while it spoke).
+   It stays BANNER-free: at speak time it clears the threat banner
+   exactly like the summary and the WIS readout do (the v3.9.35
+   rule) — a traffic roundup is not a weather threat and must not
+   sit under one's name. */
 const TRAFFIC_ROUNDUP_GATE_MS = 45 * 60 * 1000;
 
 /* The roundup's content pool: the whole current eligible set in the
@@ -4432,7 +4598,12 @@ function queueTrafficRoundupIfDue() {
   trafficRoundupLastAt = Date.now();
   trafficRoundupLastIds.clear();
   for (const n of lastTrafficNear) trafficRoundupLastIds.add(trafficId(n.inc));
-  queueSpeech(trafficRoundupText(items, lastTrafficRef), 40, null, null, null, "traffic-roundup");
+  // v3.9.38: fly to the top-priority incident at street level —
+  // the speak gate holds the roundup until the map is verifiably
+  // there, like every other located item. No banner payload.
+  const top = items[0];
+  const move = (top && top.pt) ? { lat: top.pt.lat, lon: top.pt.lon, zoom: 14 } : null;
+  queueSpeech(trafficRoundupText(items, lastTrafficRef), 40, move, null, null, "traffic-roundup");
   return true;
 }
 
