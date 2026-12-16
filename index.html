@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.40";
-const WRT_VERSION_CODE = 98;
+const WRT_VERSION = "3.9.41";
+const WRT_VERSION_CODE = 99;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -2049,16 +2049,28 @@ function initMap() {
   document.getElementById("radar-map").setAttribute("tabindex", "-1");
   // Satellite imagery base (the TV-weather look) with city labels on top,
   // so the map looks like real earth instead of a cartoon.
+  // v3.9.41 (zoom-cap fix): these layers carried a max-zoom cap of
+  // 12 from before any flight went deeper — but GridLayer loads
+  // NOTHING past its configured max zoom (its tile zoom goes
+  // undefined and no tile is ever
+  // queued), so the traffic flights at street level (zoom 14) landed
+  // on three layers that were forbidden to paint there: transparent
+  // radar over the dark container background, the Dec 16 black
+  // traffic screen. Esri serves zoom 14 fine (live-verified in the
+  // audit), so the ceilings lift: the base is uncapped, and the two
+  // reference overlays run to zoom 18 on tiles native to 14 (deeper
+  // zooms scale the verified level instead of requesting an
+  // unverified one).
   baseTileLayer = L.tileLayer(BASE_TILE_TEMPLATE, {
-    maxZoom: 12, attribution: "Imagery: Esri World Imagery",
+    attribution: "Imagery: Esri World Imagery",
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
   transportTileLayer = L.tileLayer(TRANSPORT_TILE_TEMPLATE, {
-    maxZoom: 12, zIndex: 19, attribution: "Roads: Esri World Transportation",
+    maxZoom: 18, maxNativeZoom: 14, zIndex: 19, attribution: "Roads: Esri World Transportation",
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
   labelTileLayer = L.tileLayer(LABEL_TILE_TEMPLATE, {
-    maxZoom: 12, zIndex: 20, attribution: "Labels: Esri World Boundaries and Places",
+    maxZoom: 18, maxNativeZoom: 14, zIndex: 20, attribution: "Labels: Esri World Boundaries and Places",
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
   alertPolyLayer = L.layerGroup().addTo(map);
@@ -2358,6 +2370,13 @@ async function loadRadar() {
   // do. The current frames keep animating; the next 5-minute tick
   // after the window loads fresh frames as usual.
   if (memoryPressureActive()) return;
+  // v3.9.41: at street level the existing frame set stays. A
+  // rebuild there queues a fresh 16-layer street-viewport burst —
+  // hundreds of same-host requests — for a picture that gains
+  // nothing from new frames at this zoom, and the burst would
+  // contend with any gate unlucky enough to run during it. The
+  // next refresh back at a touring zoom rebuilds as usual.
+  try { if (map && map.getZoom() >= 13 && radarLayers.length) return; } catch (e) {}
   if (radarLoadInFlight) return;
   radarLoadInFlight = true;
   try { await loadRadarNow(); }
@@ -2449,6 +2468,7 @@ async function loadRadarNow() {
   for (const l of radarLayers) { try { map.removeLayer(l); } catch (e) {} }
   stopRadarAnim();
   radarLayers = newLayers;
+  radarDetachedFrames = []; // v3.9.41: the retired generation's detached frames go with it
   warmedTileUrls.clear(); // tile URLs changed with the new frame set
   radarFrameIndex = 0;
   radarLayers[0].setOpacity(0.85);
@@ -2477,7 +2497,11 @@ function radarAnimTick() {
   // v3.9.38: under memory pressure the loop falls back to its base
   // frame set — only the first 8 frames cycle until the window
   // passes, so the compositor holds fewer full-screen pictures.
-  const span = memoryPressureActive() ? Math.min(8, radarLayers.length) : radarLayers.length;
+  // v3.9.41: at street level the loop is frame 0 only — a
+  // street-level radar picture gains nothing from a 16-frame loop,
+  // and cycling frames there only churns tile queues.
+  const span = (map && map.getZoom() >= 13) ? 1
+    : memoryPressureActive() ? Math.min(8, radarLayers.length) : radarLayers.length;
   if (radarFrameIndex >= span) radarFrameIndex = 0;
   if (span === 1) {
     try { radarLayers[0].setOpacity(0.85); } catch (e) {}
@@ -2501,15 +2525,48 @@ function radarAnimTick() {
    narration starts and the radar no longer lags behind the tour on slower
    TV hardware. */
 let radarMoveResumeTimer = null;
-function holdRadarForMove() {
+/* Street-level gate discipline (v3.9.41): on arrival at zoom 14
+   every radar frame layer queues a full street-viewport tile set
+   from the same host at once — a few hundred requests — and frame
+   0's own set, the one the paint gate watches, drains behind its
+   fifteen siblings (measured ~1.3 s per tile: frame 0 alone
+   cannot be guaranteed inside the paint bound). During a gated
+   flight to zoom 13+ the invisible frames 1..N-1 are therefore
+   DETACHED from the map — a detached GridLayer issues no
+   requests — so frame 0 drains uncontended, and the release
+   re-adds them (re-adding fetches their per-view tiles exactly
+   as a radar rebuild does). Touring-zoom gates never detach. */
+let radarDetachedFrames = [];
+function detachRadarFramesForGate() {
+  if (radarDetachedFrames.length) return; // already detached for this gate
+  for (let i = 1; i < radarLayers.length; i++) {
+    const l = radarLayers[i];
+    try { if (map && map.hasLayer(l)) { map.removeLayer(l); radarDetachedFrames.push(l); } } catch (e) {}
+  }
+}
+function reattachRadarFrames() {
+  if (!radarDetachedFrames.length) return;
+  const frames = radarDetachedFrames;
+  radarDetachedFrames = [];
+  for (const l of frames) {
+    try { if (map && radarLayers.indexOf(l) >= 0 && !map.hasLayer(l)) l.addTo(map); } catch (e) {}
+  }
+}
+function holdRadarForMove(targetZoom) {
   try {
     stopRadarAnim();
     radarFrameIndex = 0;
     radarLayers.forEach((l, i) => { try { l.setOpacity(i === 0 ? 0.85 : 0); } catch (e) {} });
+    if (typeof targetZoom === "number" && targetZoom >= 13) detachRadarFramesForGate();
   } catch (e) {}
 }
 function releaseRadarAfterMove() {
   if (radarMoveResumeTimer) { clearTimeout(radarMoveResumeTimer); radarMoveResumeTimer = null; }
+  // Give the detached frames back — unless a gate is still in
+  // progress (a stale release timer from the previous move can
+  // fire inside the next gate): that gate's own release
+  // reattaches them when it lands.
+  if (!(typeof currentFlight !== "undefined" && currentFlight && !currentFlight.settled)) reattachRadarFrames();
   try { if (!radarAnimTimer && radarLayers.length) startRadarAnim(); } catch (e) {}
 }
 function startRadarAnim() {
@@ -2693,6 +2750,18 @@ let flightLogCount = 0;    // "Map: settled on …" entries: the session's first
 let preflightSettledKey = null; // v3.9.35: flight key whose arrival the pre-flight line already logged
 function layerTilesReady(layer) {
   if (!layer) return true;
+  // v3.9.41: a layer whose configured zoom range excludes the
+  // current map zoom can never paint here — past its maxZoom a
+  // GridLayer queues no tiles at all, so its bookkeeping reads
+  // "not loading, nothing to load", which this probe used to take
+  // for "painted" (the false ready behind the Dec 16 dark traffic
+  // stop: three layers capped at 12 reporting ready at zoom 14).
+  // Out of range is NOT ready, whatever the tile set says.
+  try {
+    const o = layer.options || {};
+    if (map && ((typeof o.maxZoom === "number" && map.getZoom() > o.maxZoom) ||
+                (typeof o.minZoom === "number" && map.getZoom() < o.minZoom))) return false;
+  } catch (e) {}
   try {
     if (typeof layer._noTilesToLoad === "function") return !layer._loading && layer._noTilesToLoad();
     return !layer._loading;
@@ -2837,15 +2906,49 @@ function cancelCurrentFlight() {
    never confirmed inside the bound, and Reports says so in fade
    words — a fade never falls back to a bare timer-flavoured
    settle. */
+/* Per-layer paint diagnosis for a tile-wait expiry (v3.9.41):
+   the expiry entry used to be layer-blind, so the Dec 16 dark
+   traffic stop — three layers configured away at zoom 14 while
+   the slow radar took the blame — needed a sandbox audit instead
+   of one screenshot. Each watched layer now reports its own
+   state at expiry: "not available at this zoom" when its
+   configured range excludes the map's zoom (it will never paint
+   here), "still loading, N pictures outstanding" with the count
+   of its unloaded tiles, or "painted". With the zoom caps lifted
+   the first state should never appear again; if a future layer
+   regresses, the entry convicts it by name. */
+function layerPaintReport(flight) {
+  try {
+    const z = map ? map.getZoom() : (flight ? flight.zoom : 0);
+    const describe = (name, layer) => {
+      if (!layer) return name + ": painted";
+      const o = layer.options || {};
+      if ((typeof o.maxZoom === "number" && z > o.maxZoom) ||
+          (typeof o.minZoom === "number" && z < o.minZoom)) return name + ": not available at this zoom";
+      if (layerTilesReady(layer)) return name + ": painted";
+      let n = 0;
+      try {
+        const tiles = layer._tiles || {};
+        for (const k in tiles) { if (tiles[k] && tiles[k].loaded === false) n++; }
+      } catch (e) {}
+      return name + ": still loading, " + n + " pictures outstanding";
+    };
+    const parts = [describe("streets", baseTileLayer),
+                   describe("roads", transportTileLayer),
+                   describe("labels", labelTileLayer)];
+    if (radarLayers && radarLayers.length) parts.push(describe("radar", radarLayers[0]));
+    return " (At zoom " + z + " — " + parts.join("; ") + ".)";
+  } catch (e) { return ""; }
+}
 function expireTileWait(flight) {
   if (!flight || flight.settled) return;
   if (flight.tileBaseMode === "fadedOk" || flight.tileBaseMode === "fadedForced") {
-    try { addReport("Map: the pictures for a report location were still loading after a long-distance move, so the report started anyway."); } catch (e) {}
+    try { addReport("Map: the pictures for a report location were still loading after a long-distance move, so the report started anyway." + layerPaintReport(flight)); } catch (e) {}
     scheduleRadarRelease();
     settleFlight(flight, "fadedUnconfirmed");
     return;
   }
-  try { addReport("Map: the pictures for a report location were still loading, so the report started anyway."); } catch (e) {}
+  try { addReport("Map: the pictures for a report location were still loading, so the report started anyway." + layerPaintReport(flight)); } catch (e) {}
   scheduleRadarRelease();
   settleFlight(flight, "tiles");
 }
@@ -2913,7 +3016,7 @@ function startPresenterFlight(lat, lon, zoom) {
   pauseDrift(2); // let the alert move finish before the drift resumes
   // No deferred zoom step from an earlier smoothPan may fire mid-flight.
   if (panResumeTimer) { clearTimeout(panResumeTimer); panResumeTimer = null; }
-  holdRadarForMove(); // park the radar on its newest frame while moving
+  holdRadarForMove(zoom || map.getZoom()); // park the radar on its newest frame while moving (v3.9.41: the target zoom arms the street-level detachment)
   try { map.stop(); } catch (e) {} // end any drift/previous glide cleanly
   const targetZoom = zoom || map.getZoom();
   const from = map.getCenter();
