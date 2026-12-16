@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.41";
-const WRT_VERSION_CODE = 99;
+const WRT_VERSION = "3.9.42";
+const WRT_VERSION_CODE = 100;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1070,6 +1070,10 @@ const presenter = {
   idleActive: false, // v3.9.38: inside a named idle episode (pull found nothing due)
   idleTimer: null, // v3.9.38: the idle episode's bounded re-check timer
   idleRecheckMs: 30 * 1000, // v3.9.38: how often an idle presenter re-runs the pull cascade
+  lastContentAt: Date.now(), // v3.9.42: when the last item finished speaking — the check-in clock
+  lastBeatAt: 0, // v3.9.42: when the last status check-in fired
+  heartbeatTimer: null, // v3.9.42: the pending check-in timer (armed in enterIdle)
+  heartbeatMs: 15 * 60 * 1000, // v3.9.42: the check-in interval — Justin's pick, 15 minutes
   /* v3.9.33: the narration loop as an explicit state machine. phase is
      "idle" | "gate" (waiting for the map) | "speaking" | "settle"
      (waiting for confirmed silence after the finish callback), and
@@ -1166,7 +1170,6 @@ const presenter = {
     this.phaseSince = Date.now();
     this.lastActivityAt = Date.now();
     cancelCurrentFlight();
-    musicDuck(false);
     if (this.fallbackTimer) { clearTimeout(this.fallbackTimer); this.fallbackTimer = null; }
     if (this.softEntryTimer) { clearTimeout(this.softEntryTimer); this.softEntryTimer = null; }
     try { ttsStop(); } catch (e) {}
@@ -1239,8 +1242,10 @@ const presenter = {
     let gateHow = null;
     const doSpeak = () => {
       if (myEpoch !== this.epoch) return; // cleared mid-flight: stay silent
-      ensureMusic();
-      musicDuck(true); // dip the music bed while the voice reports
+      // v3.9.42: the ambient bed is never under a voice — it fades
+      // out fast here, before this item's first word, the check-in
+      // item included (see bedSetAudible).
+      try { bedSetAudible(false); } catch (e) {}
       const id = ttsSpeak(item.text, item.score);
       if (!id) {
         // Device voice still warming up: put the item back and wait — never skip.
@@ -1408,11 +1413,11 @@ const presenter = {
          mode only — the same gate its chatter slot has always had);
      (c) the national summary (WIS), when the score has genuinely
          moved — wisText returns null otherwise;
-     (d) chatter, DUE items only (dueOnly): an alert not narrated
-         in 45 minutes. The fallback re-read of the most recent
-         alert stays with the 3-minute chatter interval — pulling
-         it here would re-read the same alert back to back forever
-         whenever it is the only content.
+     (d) chatter (dueOnly): since v3.9.42 "due" means change-only —
+         an alert that has never been read, or whose content has
+         changed since it was read (see the alert read state).
+         There is no time-based re-read anywhere anymore: an
+         unchanged alert is never spoken twice, on any path.
      Every hook is typeof-guarded: the cascade degrades to whichever
      producers exist, and a throwing producer can never wedge the
      drain. */
@@ -1445,15 +1450,64 @@ const presenter = {
   enterIdle() {
     if (!this.idleActive) {
       this.idleActive = true;
-      try { addReport("Idle: waiting for new reports — everything current has been read, and the app will speak up as soon as something new comes in."); } catch (e) {}
+      try { addReport("Idle: waiting for new reports — everything current has been read, and the app will speak up as soon as something new or changed comes in, with a short status check-in every 15 minutes while it waits."); } catch (e) {}
     }
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => { this.idleTimer = null; this.pump(); }, this.idleRecheckMs);
+    // v3.9.42: the waiting stretches are audible, two ways. The
+    // ambient bed fades in HERE — the drain is the only place the
+    // presenter is known to be fully at rest — and the check-in
+    // clock is armed here, against the last completion (or the
+    // last check-in). Both follow the presenter state exactly:
+    // any add() exits idle and cancels them.
+    try { bedSetAudible(true); } catch (e) {}
+    this.armHeartbeat();
   },
 
   exitIdle() {
     this.idleActive = false;
     if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+    if (this.heartbeatTimer) { clearTimeout(this.heartbeatTimer); this.heartbeatTimer = null; }
+  },
+
+  /* The status check-in clock (v3.9.42). Armed from enterIdle —
+     the presenter's fully drained state — for the moment 15
+     minutes after the later of the last completed item and the
+     last check-in. Any item completing resets the clock (next()
+     stamps lastContentAt, and the drain that follows re-arms
+     here), so the 15 minutes are always CONTINUOUS idle. */
+  armHeartbeat() {
+    if (this.heartbeatTimer) { clearTimeout(this.heartbeatTimer); this.heartbeatTimer = null; }
+    const due = Math.max(this.lastContentAt || 0, this.lastBeatAt || 0) + this.heartbeatMs;
+    const delay = Math.max(1000, due - Date.now());
+    this.heartbeatTimer = setTimeout(() => { this.heartbeatTimer = null; this.heartbeatDue(); }, delay);
+  },
+
+  /* A check-in comes due. It fires ONLY from the fully drained
+     idle state — never over speech, a gate, or a queue: if real
+     content exists at this moment the beat is skipped entirely
+     (not queued behind the content; the content's own drain
+     re-arms the clock). The beat itself is an ordinary
+     location-free presenter item, pushed directly so the idle
+     episode survives it (add() would exit the episode and the
+     once-per-episode Idle entry would repeat after every beat).
+     Beats write NO Reports entries — the episode's Idle entry
+     already records the state. Quiet hours do not gate the
+     check-in: Justin chose it to run every 15 minutes while
+     idle, night included (see the v3.9.42 notes). */
+  heartbeatDue() {
+    if (!this.idleActive || this.busy || this.queue.length || !voice.enabled) return;
+    if (Date.now() - Math.max(this.lastContentAt || 0, this.lastBeatAt || 0) < this.heartbeatMs - 1000) {
+      this.armHeartbeat(); // armed early by a stale clock read — re-arm for the true due time
+      return;
+    }
+    this.lastBeatAt = Date.now();
+    let n = 0;
+    try { if (typeof currentFeatures !== "undefined" && currentFeatures) n = currentFeatures.length; } catch (e) {}
+    let text = "Still watching — no new or changed reports right now.";
+    if (n > 0) text += " " + n + (n === 1 ? " alert is" : " alerts are") + " active, all already reported.";
+    this.queue.push({ text, move: null, score: 30, alertId: null, bannerProps: null, dedupeKey: "status-checkin" });
+    this.pump();
   },
 
   /* Called by native code when an utterance finishes (or is stopped).
@@ -1739,7 +1793,7 @@ const presenter = {
     this.phase = "idle";
     this.phaseSince = Date.now();
     this.lastActivityAt = Date.now();
-    musicDuck(false); // voice done — swell the music back up
+    this.lastContentAt = Date.now(); // v3.9.42: a completion resets the check-in clock
     // v3.9.38: the pump pulls the next content itself now (tour
     // first — see pullContent); the separate scheduleTourNext call
     // that used to ride along here is the pull cascade's step (a).
@@ -1791,15 +1845,31 @@ window.__onTtsDone = function (pid) {
 
 /* ============ Background music: a soft generative ambient pad ============
    Synthesized live with the Web Audio API — no audio files, no network, no
-   copyright or licensing to worry about, ever. It sits quietly under the
-   radar, dips down while the voice gives a report, and swells back up when
-   she's done. Toggle in Settings. Starts on first tap or first announcement
-   (mobile autoplay rules need a user gesture before audio can begin). */
-let musicCtx = null, musicMaster = null, musicTimer = null;
+   copyright or licensing to worry about, ever. A few detuned sine
+   oscillators per chord voice through a lowpass filter with a slow
+   filter LFO; chords crossfade on a ~24-second cycle through a calm
+   warm progression; fixed low volume; no loop points, no clicks.
+   STATE DISCIPLINE (v3.9.42, Justin's design): the bed belongs to
+   the WAITING stretches only. It fades in (~2 s) when the presenter
+   reaches the fully drained idle state (enterIdle), and fades out
+   fast (~0.7 s) at doSpeak, before any item's first word — the
+   check-in item included. It is NEVER under speech (the pre-v3.9.42
+   duck-under-speech behavior is gone). Toggle in Settings ("music",
+   default on): off stops the bed immediately, even mid-idle, and
+   stays off across relaunch; on resumes it at the next drain, or
+   immediately if the presenter is already idle. The AudioContext
+   is created lazily at the first idle entry; if Web Audio is
+   unavailable or the context cannot start, the bed no-ops silently
+   — no Reports entries, ever, and a bed failure can never touch
+   the presenter (every hook is try/catch wrapped at its call site
+   and here). */
+let musicCtx = null, musicMaster = null, musicFilter = null, musicTimer = null;
 let musicChordIdx = 0, musicNextChordAt = 0, musicNextSparkleAt = 0;
+let bedAudible = false; // v3.9.42: the bed's state — true only inside presenter idle
+const BED_LEVEL = 0.05; // fixed low volume at the master gain
 function musicEnabled() { return store.get("music", "on") === "on"; }
 function midiHz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
-/* Warm, never tense: Cmaj9 -> Am9 -> Fmaj9 -> G add9, 14 seconds each. */
+/* Warm, never tense: Cmaj9 -> Am9 -> Fmaj9 -> G add9, ~24 seconds each. */
 const MUSIC_CHORDS = [
   [48, 55, 62, 64, 71],
   [45, 52, 60, 64, 71],
@@ -1807,6 +1877,7 @@ const MUSIC_CHORDS = [
   [43, 50, 59, 62, 66]
 ];
 const MUSIC_SPARKLE = [72, 74, 76, 79, 81, 84, 86];
+const MUSIC_CHORD_MS = 24000;
 function ensureMusic() {
   if (!musicEnabled()) return;
   if (musicCtx) {
@@ -1817,8 +1888,24 @@ function ensureMusic() {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
     musicCtx = new AC();
+    // Chain: chord/sparkle voices -> lowpass filter -> master -> out.
+    // The filter's cutoff breathes on a slow LFO (0.06 Hz, roughly
+    // 500-1100 Hz) so the pad evolves without ever getting bright.
+    musicFilter = musicCtx.createBiquadFilter();
+    musicFilter.type = "lowpass";
+    musicFilter.frequency.value = 800;
+    musicFilter.Q.value = 0.4;
+    const lfo = musicCtx.createOscillator();
+    lfo.type = "sine";
+    lfo.frequency.value = 0.06;
+    const lfoDepth = musicCtx.createGain();
+    lfoDepth.gain.value = 280;
+    lfo.connect(lfoDepth);
+    lfoDepth.connect(musicFilter.frequency);
+    lfo.start();
     musicMaster = musicCtx.createGain();
     musicMaster.gain.value = 0;
+    musicFilter.connect(musicMaster);
     musicMaster.connect(musicCtx.destination);
     if (musicCtx.state === "suspended") {
       const wake = () => { try { musicCtx.resume(); } catch (e) {} };
@@ -1829,14 +1916,13 @@ function ensureMusic() {
     const now = Date.now();
     musicNextChordAt = now;
     musicNextSparkleAt = now + 12000;
-    if (!musicTimer) musicTimer = setInterval(musicTick, 2000);
-    musicDuck(false);
-  } catch (e) { musicCtx = null; }
+  } catch (e) { musicCtx = null; musicFilter = null; }
 }
 function musicPlayChord(notes) {
-  if (!musicCtx || !musicMaster) return;
+  if (!musicCtx || !musicFilter) return;
   try {
     const t = musicCtx.currentTime;
+    const span = MUSIC_CHORD_MS / 1000;
     for (const m of notes) {
       for (const detune of [-5, 5]) {
         const o = musicCtx.createOscillator();
@@ -1844,18 +1930,21 @@ function musicPlayChord(notes) {
         o.frequency.value = midiHz(m);
         o.detune.value = detune;
         const g = musicCtx.createGain();
+        // Slow attack, long sustain, slow release: consecutive
+        // chords overlap for the middle third of the cycle, which
+        // is what makes the change a crossfade instead of a seam.
         g.gain.setValueAtTime(0, t);
-        g.gain.linearRampToValueAtTime(0.05, t + 4);
-        g.gain.setValueAtTime(0.05, t + 10);
-        g.gain.linearRampToValueAtTime(0, t + 14);
-        o.connect(g); g.connect(musicMaster);
-        o.start(t); o.stop(t + 14.5);
+        g.gain.linearRampToValueAtTime(0.05, t + 6);
+        g.gain.setValueAtTime(0.05, t + span - 7);
+        g.gain.linearRampToValueAtTime(0, t + span);
+        o.connect(g); g.connect(musicFilter);
+        o.start(t); o.stop(t + span + 0.5);
       }
     }
   } catch (e) {}
 }
 function musicSparkle() {
-  if (!musicCtx || !musicMaster) return;
+  if (!musicCtx || !musicFilter) return;
   try {
     const t = musicCtx.currentTime;
     const o = musicCtx.createOscillator();
@@ -1870,37 +1959,66 @@ function musicSparkle() {
     const fb = musicCtx.createGain(); fb.gain.value = 0.35;
     const wet = musicCtx.createGain(); wet.gain.value = 0.4;
     o.connect(g);
-    g.connect(musicMaster);
-    g.connect(d); d.connect(fb); fb.connect(d); d.connect(wet); wet.connect(musicMaster);
+    g.connect(musicFilter);
+    g.connect(d); d.connect(fb); fb.connect(d); d.connect(wet); wet.connect(musicFilter);
     o.start(t); o.stop(t + 4);
   } catch (e) {}
 }
+/* The chord scheduler: a timeout chain, not an interval — it runs
+   only while the bed is audible and lapses on its own when the
+   bed fades out, so a non-idle presenter carries no scheduler. */
+function musicSchedule() {
+  if (musicTimer || !bedAudible) return;
+  musicTimer = setTimeout(() => {
+    musicTimer = null;
+    musicTick();
+    if (bedAudible) musicSchedule();
+  }, 2000);
+}
 function musicTick() {
-  if (!musicEnabled() || !musicCtx || musicCtx.state !== "running") return;
+  if (!bedAudible || !musicEnabled() || !musicCtx || musicCtx.state !== "running") return;
   const now = Date.now();
   if (now >= musicNextChordAt) {
     musicPlayChord(MUSIC_CHORDS[musicChordIdx % MUSIC_CHORDS.length]);
     musicChordIdx++;
-    musicNextChordAt = now + 14000;
+    musicNextChordAt = now + MUSIC_CHORD_MS;
   }
   if (now >= musicNextSparkleAt) {
     musicSparkle();
     musicNextSparkleAt = now + 15000 + Math.random() * 15000;
   }
 }
-/* Duck the bed under the voice, swell it back up after. */
-function musicDuck(down) {
-  if (!musicCtx || !musicMaster) return;
+/* The bed's single state control (v3.9.42) — called from exactly
+   three places: enterIdle (fade in), doSpeak (fade out), and the
+   Settings toggle (immediate off / resume-if-idle). Fade in ~2 s
+   (setTargetAtTime tau 0.6 s), fade out ~0.7 s (tau 0.23 s), both
+   on the master gain so no oscillator is ever hard-cut. */
+function bedSetAudible(on) {
   try {
-    const t = musicCtx.currentTime;
-    musicMaster.gain.cancelScheduledValues(t);
-    musicMaster.gain.setTargetAtTime(down ? 0.008 : (musicEnabled() ? 0.05 : 0), t, down ? 0.4 : 1.5);
+    if (on) {
+      if (!musicEnabled()) { bedAudible = false; return; }
+      bedAudible = true;
+      ensureMusic(); // lazy context creation, at the first idle entry
+      if (!musicCtx || !musicMaster) { bedAudible = false; return; }
+      if (musicCtx.state === "suspended") { try { musicCtx.resume(); } catch (e) {} }
+      musicSchedule();
+      const t = musicCtx.currentTime;
+      musicMaster.gain.cancelScheduledValues(t);
+      musicMaster.gain.setTargetAtTime(BED_LEVEL, t, 0.6);
+    } else {
+      bedAudible = false;
+      if (!musicCtx || !musicMaster) return;
+      const t = musicCtx.currentTime;
+      musicMaster.gain.cancelScheduledValues(t);
+      musicMaster.gain.setTargetAtTime(0, t, 0.23);
+    }
   } catch (e) {}
 }
 function stopMusic() {
-  if (musicTimer) { clearInterval(musicTimer); musicTimer = null; }
+  bedAudible = false;
+  if (musicTimer) { clearTimeout(musicTimer); musicTimer = null; }
   try { if (musicCtx) musicCtx.close(); } catch (e) {}
-  musicCtx = null; musicMaster = null;
+  musicCtx = null; musicMaster = null; musicFilter = null;
 }
 
 /* Queue speech. Higher score = sooner. 900+ interrupts what's playing.
@@ -3240,9 +3358,13 @@ function startIdleDrift() {
    The radar flies there first, then the full warning is narrated — the voice
    always describes exactly what the radar is showing. */
 let tourIndex = 0, nearTourIndex = 0;
-/* Alerts the tour has already read out loud. The tour covers each active
-   alert exactly once, then rests — it never loops back over the same
-   reports. Expired alerts are forgotten so a re-issued alert reads again. */
+/* Alerts the tour has already read out loud — the coverage record
+   noteNarrated maintains for every narration path. Since v3.9.42
+   the tour's ELIGIBILITY no longer comes from this set: it comes
+   from the alert read state (alertNarrationDue) — an alert is due
+   when it has never been read, or when its content has changed
+   since it was read. Expired alerts are forgotten so a re-issued
+   alert reads again. */
 const tourSpokenIds = new Set();
 function scheduleTourNext() {
   if (presenter.busy || presenter.queue.length) return;
@@ -3252,9 +3374,13 @@ function scheduleTourNext() {
     // Report EVERYTHING: the full active list, most severe first, each read
     // exactly once. With hundreds of alerts this runs for hours like a
     // 24/7 stream — new alerts still jump in immediately via onNewAlert.
+    // v3.9.42: "exactly once" is now change-only — an alert whose
+    // content changed since its read is due ONE more time, framed
+    // as an update (the short form below); an unchanged alert is
+    // never due again, however long the tour runs.
     const feats = [...currentFeatures]
       .sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}))
-      .filter(f => !tourSpokenIds.has(f.id));
+      .filter(f => alertNarrationDue(f));
     if (!feats.length) return; // every active alert has been read — rest until new ones arrive
     // A storm within 25 miles of the listener owns the tour: stay on it
     // instead of wandering the country.
@@ -3277,6 +3403,12 @@ function scheduleTourNext() {
     } else {
       tourIndex++;
     }
+    // v3.9.42: capture the read status BEFORE noteNarrated records
+    // this read — a stop whose alert CHANGED since its last read
+    // is framed as an update, in the app's existing condensed
+    // update form (buildShortAnnouncement, whose non-bare shape
+    // opens with "Update: "), never the full warning read again.
+    const changed = alertReadStatus(f) === "changed";
     tourSpokenIds.add(f.id);
     noteNarrated(f);
     const tp = f.properties || {};
@@ -3287,7 +3419,7 @@ function scheduleTourNext() {
     // item carries its banner payload along. (The banner is also
     // an aria-live region, so TalkBack announces it — at queue time
     // it announced the next stop a full report early.)
-    presenter.add(intro + buildAnnouncement(tp), move, 60, f.id, tp);
+    presenter.add(intro + (changed ? buildShortAnnouncement(tp) : buildAnnouncement(tp)), move, 60, f.id, tp);
     // Warm the likely next stop's tiles while this one is read (item 2c).
     const nxtF = feats.find(g => g !== f);
     if (nxtF) { const nc = alertCentroid(nxtF); if (nc) prefetchTilesFor(nc.lat, nc.lon, 7); }
@@ -4209,16 +4341,102 @@ function startupSummaryText() {
 
 /* Chatter: periodic check-ins while alerts are active. Quiet weather stays
    quiet — no jokes, no filler. */
+
+/* ============ Alert read state: change-only narration (v3.9.42) ============
+   Justin's rule: "I don't want it to repeat the same reports
+   unless it changes." So an alert is narrated once, and again
+   ONLY when its content changes — never on a timer. The content
+   fingerprint below is built ONLY from the fields the narration
+   templates actually speak (verified against buildAnnouncement /
+   buildShortAnnouncement / formatArea / expiresSpoken /
+   tornadoThreat / scoreAlert and the alertMove geometry path):
+   event, headline, areaDesc, severity, expires, ends,
+   description, instruction, parameters (tornadoDetection drives
+   the spoken threat line), the UGC zone codes and the geometry
+   (both drive where the report flies and what it says about the
+   storm's position). Deliberately EXCLUDED — pure feed
+   bookkeeping that changes nothing the listener hears: the id
+   (it is the record KEY, not content), sent (a reissue with
+   identical content must not count as a change), effective,
+   messageType, references, sender, status, and urgency/certainty
+   (no template reads them — grep-verified — so a change there
+   alone changes nothing spoken). The read records persist
+   across launches in the store, so a relaunch never re-reads an
+   unchanged alert either; the first-poll baseline in
+   processAlerts records the whole active feed the same way.
+   Cap: 1000 records, least-recently-read evicted first — the
+   largest live feed observed on device was ~630 active alerts,
+   so the cap holds a full heavy day with headroom while the
+   stored JSON stays small. */
+function alertFingerprint(f) {
+  try {
+    const p = (f && f.properties) || {};
+    const parts = [
+      p.event || "", p.headline || "", p.areaDesc || "",
+      p.severity || "", p.expires || "", p.ends || "",
+      p.description || "", p.instruction || "",
+      JSON.stringify(p.parameters || null),
+      JSON.stringify((p.geocode && p.geocode.UGC) || null),
+      JSON.stringify((f && f.geometry) || null)
+    ];
+    return fnvHash(parts.join("\u0001")).toString(16);
+  } catch (e) {
+    try { return "id:" + String((f && f.id) || ""); } catch (e2) { return "0"; }
+  }
+}
+const ALERT_READ_CAP = 1000;
+const alertReadState = new Map(); // alert id -> {fp, at}
+try {
+  const savedReads = JSON.parse(store.get("alert_reads", "{}") || "{}");
+  if (savedReads && typeof savedReads === "object") {
+    for (const id of Object.keys(savedReads)) {
+      const r = savedReads[id];
+      if (r && typeof r.fp === "string") alertReadState.set(id, { fp: r.fp, at: r.at || 0 });
+    }
+  }
+} catch (e) {}
+function saveAlertReads() {
+  try {
+    if (alertReadState.size > ALERT_READ_CAP) {
+      const byAge = [...alertReadState.entries()].sort((a, b) => (a[1].at || 0) - (b[1].at || 0));
+      for (const [id] of byAge.slice(0, alertReadState.size - ALERT_READ_CAP)) alertReadState.delete(id);
+    }
+    const obj = {};
+    for (const [id, r] of alertReadState) obj[id] = r;
+    store.set("alert_reads", JSON.stringify(obj));
+  } catch (e) {}
+}
+function noteAlertRead(f) {
+  if (!f || f.id == null) return;
+  alertReadState.set(f.id, { fp: alertFingerprint(f), at: Date.now() });
+  saveAlertReads();
+}
+/* "new" (never read), "changed" (read, but the content has
+   moved since), or "read" (read, unchanged — never spoken again
+   while it stays this way). */
+function alertReadStatus(f) {
+  if (!f || f.id == null) return "new";
+  const r = alertReadState.get(f.id);
+  if (!r) return "new";
+  return r.fp === alertFingerprint(f) ? "read" : "changed";
+}
+function alertNarrationDue(f) { return alertReadStatus(f) !== "read"; }
+
 /* Narration memory: when each alert was last read out loud. The chatter
    check-ins use it to rotate through different threats instead of circling
    the same top few every few minutes. noteNarrated also marks the tour as
-   having covered the alert, so the tour never re-covers what was heard. */
+   having covered the alert, so the tour never re-covers what was heard.
+   v3.9.42: noteNarrated also records the alert's read-state
+   fingerprint — every path that counts an alert as covered (tour,
+   chatter, breaking, recap, the first-poll baseline) records WHAT
+   was read, so only a later change can make it due again. */
 const lastNarratedAt = new Map();
 function noteNarrated(f) {
   try {
     if (!f || f.id == null) return;
     lastNarratedAt.set(f.id, Date.now());
     tourSpokenIds.add(f.id);
+    try { noteAlertRead(f); } catch (e) {}
     if (lastNarratedAt.size > 1500) {
       let oldestKey = null, oldestT = Infinity;
       for (const [k, t] of lastNarratedAt) { if (t < oldestT) { oldestT = t; oldestKey = k; } }
@@ -4227,11 +4445,18 @@ function noteNarrated(f) {
   } catch (e) {}
 }
 let chatterIndex = 0;
-/* dueOnly (v3.9.38): the presenter's pull cascade calls with
-   dueOnly=true and takes only a genuinely DUE re-read (an alert not
-   narrated in 45 minutes, the QUIET_MS gate below). The 3-minute
-   interval calls with no argument and keeps the legacy behavior,
-   including the least-recently-narrated fallback pick. */
+/* dueOnly (v3.9.38, redefined v3.9.42): the presenter's pull
+   cascade calls with dueOnly=true; the 3-minute interval calls
+   with no argument. The parameter is retained for the call sites,
+   but since v3.9.42 both paths apply the SAME eligibility —
+   change-only (alertNarrationDue): an alert that has never been
+   read, or whose content changed since its read. The old
+   time-based rule (a re-read once an alert had been quiet for 45
+   minutes, plus the interval's least-recently-narrated fallback
+   re-read) is GONE: it re-queued unchanged alerts, which is
+   exactly what Justin ruled out. When nothing is new or changed,
+   chatter queues nothing — on either path — and the presenter
+   idles (with the check-in clock running) instead. */
 function chatterUpdate(dueOnly) {
   if (chatterMode() === "off") return;
   // v3.9.37: a due traffic roundup takes this filler slot instead of
@@ -4243,33 +4468,24 @@ function chatterUpdate(dueOnly) {
   const feats = [...currentFeatures].sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}));
   if (!feats.length) return;
   if (chatterMode() === "chatty") {
-    // Variety check-in: read the most severe alert not heard in the last
-    // 45 minutes, drawn from a wider pool than the top few — so check-ins
-    // surface different active threats over time instead of circling the
-    // same ones. A continuing top threat still comes back around hourly.
-    // Goes through the presenter so the radar flies there first.
-    const now = Date.now();
-    const QUIET_MS = 45 * 60 * 1000;
+    // Change-only check-in (v3.9.42): the most severe DUE alert in
+    // a wider pool than the top few — due meaning never read, or
+    // changed since its read. A changed alert is spoken in the
+    // condensed update form (buildShortAnnouncement, the app's
+    // existing "Update: " framing since v3.9.26); a first read is
+    // the full announcement. Goes through the presenter so the
+    // radar flies there first.
     const pool = feats.slice(0, 24);
-    let pick = null;
+    let pick = null, pickChanged = false;
     for (const f of pool) {
-      if (now - (lastNarratedAt.get(f.id) || 0) > QUIET_MS) { pick = f; break; }
+      const st = alertReadStatus(f);
+      if (st !== "read") { pick = f; pickChanged = st === "changed"; break; }
     }
-    if (!pick && dueOnly) return; // pull cascade: nothing due — stay idle
-    if (!pick) {
-      pick = pool[0];
-      for (const f of pool) {
-        if ((lastNarratedAt.get(f.id) || 0) < (lastNarratedAt.get(pick.id) || 0)) pick = f;
-      }
-    }
+    if (!pick) return; // nothing new or changed — silence is correct now
     chatterIndex++;
     const p = pick.properties || {};
-    // Repeat narration gets the short form (v3.9.26): if this alert was
-    // already read in full once, the check-in is a condensed update, not
-    // the whole warning again. Checked BEFORE noteNarrated marks it.
-    const isRepeat = lastNarratedAt.has(pick.id);
     noteNarrated(pick);
-    queueSpeech(isRepeat ? buildShortAnnouncement(p) : buildAnnouncement(p, pick), 60, alertMove(pick, 7), pick.id, p);
+    queueSpeech(pickChanged ? buildShortAnnouncement(p) : buildAnnouncement(p, pick), 60, alertMove(pick, 7), pick.id, p);
   }
 }
 function chatterMode() { return store.get("chatter", "chatty"); }
@@ -4492,9 +4708,10 @@ let lastTrafficRef = null;
    announcement is never instantly re-read by a survey — see
    trafficRoundupDue. */
 const trafficBreakingAt = new Map();
-/* Roundup cadence state: when the last roundup was queued, and the
-   eligible incident ids the picture held at that moment (the set-gain
-   half of the due rule compares against this snapshot). */
+/* Roundup state: when the last roundup was queued, and the
+   eligible incident ids the picture held at that moment (the
+   set-change due rule compares gains AND losses against this
+   snapshot). */
 let trafficRoundupLastAt = 0;
 const trafficRoundupLastIds = new Set();
 /* Seen incident ids persist across launches (same pattern as the SPC
@@ -4746,24 +4963,27 @@ async function pollTraffic() {
    It reads only data the existing 30-minute polls already fetched —
    no extra TomTom calls, same request shape, same box.
 
-   Due rule (the gate is 45 minutes, the same cadence as the chatter
-   re-read gate in chatterUpdate). A roundup is due when the
-   eligible set is non-empty AND either:
-   - TIME: at least TRAFFIC_ROUNDUP_GATE_MS since the last roundup
-     was queued (trafficRoundupLastAt starts at 0, so in real time
-     the first filler slot after the first successful poll is
-     always due), OR
-   - SET-GAIN: the eligible set has gained an incident since the
-     last roundup (an id outside trafficRoundupLastIds). A set that
-     only LOSES incidents never becomes due early.
+   Due rule (v3.9.42: SET CHANGE is the only trigger — the
+   45-minute time cadence is gone, the same change-only rule the
+   alerts got). A roundup is due when the eligible set differs
+   from the set as of the last roundup (trafficRoundupLastIds) in
+   either direction:
+   - SET-GAIN: an incident id the last roundup did not survey, OR
+   - SET-LOSS: an incident the last roundup surveyed that is gone
+     now — a cleared closure is news too, and it is reported by
+     its absence from the new survey's text.
+   (trafficRoundupLastIds starts empty, so the first filler slot
+   after the first successful poll still surveys the launch
+   picture, exactly as before.)
    Just-broke handling (a breaking incident must not be instantly
-   re-read by a roundup): an incident announced as breaking within
-   the gate window never counts as a set-gain, and while any
-   incident in the current set was announced breaking AFTER the
-   last roundup and is still inside the gate window, the roundup
-   is held off entirely — the listener just heard traffic news, so
-   a survey on its heels would re-read it. The roundup's CONTENT is
-   always the whole current picture (top 4, below): when a roundup
+   re-read by a roundup): while any incident in the current set
+   was announced breaking AFTER the last roundup and is still
+   inside the gate window (TRAFFIC_ROUNDUP_GATE_MS, which survives
+   ONLY as this suppression window), the roundup is held off
+   entirely — the listener just heard traffic news, so a survey
+   on its heels would re-read it. Once the window is waited out,
+   the pending set change fires and the roundup's CONTENT is the
+   whole current picture (top 4, below): when a roundup
    legitimately fires, it surveys everything out there, including
    an incident whose breaking announcement is what the gate was
    waited out on.
@@ -4783,6 +5003,9 @@ async function pollTraffic() {
    exactly like the summary and the WIS readout do (the v3.9.35
    rule) — a traffic roundup is not a weather threat and must not
    sit under one's name. */
+/* v3.9.42: no longer a cadence — this constant survives ONLY as
+   the just-broke suppression window in trafficRoundupDue (a
+   breaking announcement holds surveys off for this long). */
 const TRAFFIC_ROUNDUP_GATE_MS = 45 * 60 * 1000;
 
 /* The roundup's content pool: the whole current eligible set in the
@@ -4796,7 +5019,7 @@ function trafficRoundupItems() {
 
 function trafficRoundupDue() {
   if (!trafficEnabled()) return false;
-  if (!lastTrafficNear.length || !lastTrafficRef) return false;
+  if (!lastTrafficRef) return false; // no successful poll yet — nothing to compare
   const now = Date.now();
   // Just-broke suppression (see header): a breaking announcement
   // since the last roundup, still inside the gate window, holds
@@ -4806,15 +5029,15 @@ function trafficRoundupDue() {
     const brokeAt = trafficBreakingAt.get(trafficId(n.inc));
     if (brokeAt !== undefined && brokeAt > trafficRoundupLastAt && now - brokeAt < TRAFFIC_ROUNDUP_GATE_MS) return false;
   }
-  if (now - trafficRoundupLastAt >= TRAFFIC_ROUNDUP_GATE_MS) return true;
-  // Set-gain: a gainer that was itself just announced breaking does
-  // not count (it is the suppression case above when it postdates
-  // the last roundup; this also covers a pre-roundup breaking).
-  return lastTrafficNear.some(n => {
-    if (trafficRoundupLastIds.has(trafficId(n.inc))) return false;
-    const brokeAt = trafficBreakingAt.get(trafficId(n.inc));
-    return brokeAt === undefined || now - brokeAt >= TRAFFIC_ROUNDUP_GATE_MS;
-  });
+  // v3.9.42: set change is the only trigger. (A set that emptied
+  // completely is a pure loss: due() says so, and
+  // queueTrafficRoundupIfDue just records the new empty picture —
+  // there is nothing to survey.)
+  const curIds = new Set();
+  for (const n of lastTrafficNear) curIds.add(trafficId(n.inc));
+  for (const id of curIds) if (!trafficRoundupLastIds.has(id)) return true; // gain
+  for (const id of trafficRoundupLastIds) if (!curIds.has(id)) return true; // loss
+  return false;
 }
 
 /* "Traffic around you: " + the top incidents in the breaking path's
@@ -4874,7 +5097,14 @@ function warmTrafficTop() {
 function queueTrafficRoundupIfDue() {
   if (!trafficRoundupDue()) return false;
   const items = trafficRoundupItems().slice(0, 4);
-  if (!items.length) return false; // defensive: due() already required a non-empty set
+  if (!items.length) {
+    // v3.9.42: the set emptied completely (a pure set-loss) —
+    // nothing to survey, but record the new empty picture so the
+    // loss does not re-trigger on every later slot.
+    trafficRoundupLastAt = Date.now();
+    trafficRoundupLastIds.clear();
+    return false;
+  }
   trafficRoundupLastAt = Date.now();
   trafficRoundupLastIds.clear();
   for (const n of lastTrafficNear) trafficRoundupLastIds.add(trafficId(n.inc));
@@ -5262,9 +5492,16 @@ function processAlerts(features) {
   }
   firstAlertPollDone = true;
   // Forget expired alerts so a re-issued alert counts as new.
+  // v3.9.42: the read-state record is pruned with the rest — an
+  // alert that left the feed and is later re-issued reads fresh.
+  let readsPruned = false;
   for (const id of [...seenAlertIds]) {
-    if (!liveIds.has(id)) { seenAlertIds.delete(id); tourSpokenIds.delete(id); lastNarratedAt.delete(id); }
+    if (!liveIds.has(id)) {
+      seenAlertIds.delete(id); tourSpokenIds.delete(id); lastNarratedAt.delete(id);
+      if (alertReadState.delete(id)) readsPruned = true;
+    }
   }
+  if (readsPruned) saveAlertReads();
   if (!silentFirst && newOnes.length) {
     newOnes.sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}));
     for (const f of newOnes.slice(0, 5)) onNewAlert(f);
@@ -5806,11 +6043,15 @@ document.getElementById("tgl-music").addEventListener("click", () => {
   store.set("music", on ? "on" : "off");
   syncMusicToggle();
   if (on) {
-    ensureMusic();
-    musicDuck(false);
+    // v3.9.42: resume immediately only if the presenter is already
+    // waiting — otherwise the bed returns at the next drain, never
+    // under speech.
+    if (presenter.idleActive) bedSetAudible(true);
     queueSpeech("Background music on.", 999);
   } else {
-    musicDuck(false);
+    // Off stops the bed immediately, even mid-idle, and the saved
+    // "off" keeps it off across relaunch.
+    bedSetAudible(false);
     stopMusic();
   }
 });
