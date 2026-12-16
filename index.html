@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.38";
-const WRT_VERSION_CODE = 96;
+const WRT_VERSION = "3.9.39";
+const WRT_VERSION_CODE = 97;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1230,8 +1230,9 @@ const presenter = {
     if (item.parked) delete item.parked; // back in play — the flag's job is done
     this.currentItem = item;
     const myEpoch = this.epoch;
-    // v3.9.35: how this item's speak gate settled ("arrived",
-    // "faded", "tiles", "timeout") — set by the flight promise
+    // v3.9.35: how this item's speak gate settled ("arrived", the
+    // fade modes "fadedOk"/"fadedForced"/"fadedUnconfirmed" since
+    // v3.9.39, "tiles", "timeout") — set by the flight promise
     // callback below before speakNow runs. doSpeak consults it
     // before letting a banner payload name a place.
     let gateHow = null;
@@ -2617,8 +2618,9 @@ function smoothPan(lat, lon, zoom) {
    Duration: a constant cruise of ~300 miles per second, floored at
    1.2s so short hops glide instead of snapping. Beyond 1,200 miles
    the map instead fades out, jumps, and fades back in (0.5s of
-   timers — the fade's arrival is its timers completing, never a DOM
-   transition event).
+   timers — and since v3.9.39 the fade's last step VERIFIES the
+   landing, position and picture, before the flight may settle;
+   the timers alone settle nothing).
    ARRIVAL IS VERIFIED: the promise resolves "arrived" only when the
    map's real center sits on the target (within 2 miles and half a
    zoom level). A moveend fired by any OTHER animation — a drift
@@ -2629,7 +2631,8 @@ function smoothPan(lat, lon, zoom) {
    flight's own animation had been stopped mid-way.
    v3.9.34: arrival is now VISIBLE arrival. Position verification
    starts a tile wait (beginTileWait): the promise settles with the
-   positional mode ("arrived"/"faded") only once the target view's
+   positional mode ("arrived", or the fade modes since v3.9.39)
+   only once the target view's
    tiles have painted, or as "tiles" when TILE_WAIT_MS expires
    first (Reports says so). A hardTimer armed at creation bounds
    the whole flight — positional deadline plus the tile wait —
@@ -2697,11 +2700,29 @@ function presenterMoveMs(lat, lon, zoom) {
   return dist > FLIGHT_FADE_DIST ? FLIGHT_FADE_MS * 2
                                  : presenterFlightDuration(dist) * 1000;
 }
+function mapOnTarget(lat, lon, zoom) {
+  try {
+    const c = map.getCenter();
+    return distanceMiles(c.lat, c.lng, lat, lon) <= 2 && Math.abs(map.getZoom() - zoom) < 0.6;
+  } catch (e) { return false; }
+}
+/* Restore the map container after a fade (v3.9.39): opacity back
+   to full AND the fade's transition cleared, so the container is
+   left in its plain state — a transition left armed would animate
+   any later opacity write, and an opacity left at anything but
+   "1" is a dark map. verifyFadeLanding asserts the result by
+   reading the style back (mapOpacityRestored). */
 function restoreMapOpacity() {
   try {
     const el = document.getElementById("radar-map");
-    if (el) el.style.opacity = "1";
+    if (el) { el.style.transition = ""; el.style.opacity = "1"; }
   } catch (e) {}
+}
+function mapOpacityRestored() {
+  try {
+    const el = document.getElementById("radar-map");
+    return !!el && el.style.opacity === "1";
+  } catch (e) { return false; }
 }
 /* Settle a flight exactly once, whatever the reason: its deadline
    dies with it, its moveend listener comes off, and if it was the
@@ -2721,7 +2742,9 @@ function settleFlight(flight, how) {
   }
   if (currentFlight === flight) currentFlight = null;
   const settleModeWords = how === "arrived" ? "arrived"
-    : how === "faded" ? "faded"
+    : how === "fadedOk" ? "faded, picture confirmed"
+    : how === "fadedForced" ? "faded, forced"
+    : how === "fadedUnconfirmed" ? "faded, pictures unconfirmed"
     : how === "tiles" ? "arrived, pictures still loading"
     : how === "superseded" ? "superseded"
     : "timed out";
@@ -2737,12 +2760,14 @@ function settleFlight(flight, how) {
   // actually moves) does not log the same arrival twice.
   if (flight.preflight && !flight.gated && how !== "superseded") {
     try { addReport("Map: pre-flight settled on " + flight.lat.toFixed(1) + ", " + flight.lon.toFixed(1) + " (" + settleModeWords + ")."); } catch (e) {}
-    if (how === "arrived" || how === "faded") preflightSettledKey = flight.key;
+    if (how === "arrived" || how === "fadedOk" || how === "fadedForced") preflightSettledKey = flight.key;
   }
   // Flight settle modes in Reports (v3.9.34, item T5): for the
   // session's first five GATED flights, name where the map settled
-  // and how — arrived (position verified, pictures painted), faded
-  // (a fade-cut that painted), tiles (position arrived but the
+  // and how — arrived (position verified, pictures painted), faded,
+  // picture confirmed (a fade-cut whose landing was verified —
+  // v3.9.39; the forced and pictures-unconfirmed fade modes sit
+  // alongside it), tiles (position arrived but the
   // pictures were still loading at the bound), timed out (the
   // flight's own deadline forced it). One screenshot of Reports
   // now settles how any early-session move actually completed.
@@ -2774,15 +2799,66 @@ function cancelCurrentFlight() {
    target view's tiles have painted (viewTilesReady) or TILE_WAIT_MS
    passes — then settle as "tiles": the report starts anyway and
    Reports says the pictures were still loading. baseMode is the
-   positional settle mode the flight earned ("arrived" or "faded")
+   positional settle mode the flight earned ("arrived", or a fade
+   mode — "fadedOk"/"fadedForced" — since v3.9.39)
    and is preserved when the tiles paint in time. The positional
    deadline's work is done, so it is disarmed here; the flight's
    hardTimer (armed at creation) backstops this wait if the poll
    itself is throttled into silence (a hidden tab), so no state of
    the flight lacks a live exit timer. */
+/* Tile-wait expiry (v3.9.39: one path for both callers — the
+   wait's own poll and the flight's hard backstop timer each used
+   to carry a copy of this). A normal flight expires as "tiles",
+   exactly as since v3.9.34. A FADE flight expires as
+   "fadedUnconfirmed": its position was verified, but the picture
+   never confirmed inside the bound, and Reports says so in fade
+   words — a fade never falls back to a bare timer-flavoured
+   settle. */
+function expireTileWait(flight) {
+  if (!flight || flight.settled) return;
+  if (flight.tileBaseMode === "fadedOk" || flight.tileBaseMode === "fadedForced") {
+    try { addReport("Map: the pictures for a report location were still loading after a long-distance move, so the report started anyway."); } catch (e) {}
+    scheduleRadarRelease();
+    settleFlight(flight, "fadedUnconfirmed");
+    return;
+  }
+  try { addReport("Map: the pictures for a report location were still loading, so the report started anyway."); } catch (e) {}
+  scheduleRadarRelease();
+  settleFlight(flight, "tiles");
+}
+/* Fade truth (v3.9.39): a fade-cut's step timers completing used
+   to BE the arrival — position was never checked and the picture
+   never confirmed, so a fade whose jump silently failed settled
+   as a clean "(faded)" while the screen showed somewhere else
+   (Dec 16, 12:43 AM: the model and the picture diverged at the
+   Hawaii fade and the gate could not tell). The fade's last step
+   now VERIFIES the landing like any other flight: the container's
+   opacity is restored and read back, and the map's real center
+   must sit on the target. Verified → the tile wait runs under
+   "fadedOk" and settles "faded, picture confirmed". Not on
+   target (or the container still dark) → the view is forced with
+   a hard setView, Reports names it, and one re-check decides: on
+   target → the tile wait runs under "fadedForced"; still not
+   there → settle "fadedForced" anyway. Speech proceeds in every
+   case — the voice is never trapped — but no fade settles on
+   timers alone ever again. */
+function verifyFadeLanding(flight) {
+  if (!flight || flight.settled || flight.tileWait) return;
+  restoreMapOpacity();
+  if (mapOnTarget(flight.lat, flight.lon, flight.zoom) && mapOpacityRestored()) {
+    beginTileWait(flight, "fadedOk");
+    return;
+  }
+  try { map.setView([flight.lat, flight.lon], flight.zoom, { animate: false }); } catch (e) {}
+  restoreMapOpacity();
+  try { addReport("Map: a long-distance move did not take, so the view was forced to the report location."); } catch (e) {}
+  if (mapOnTarget(flight.lat, flight.lon, flight.zoom)) { beginTileWait(flight, "fadedForced"); return; }
+  settleFlight(flight, "fadedForced");
+}
 function beginTileWait(flight, baseMode) {
   if (!flight || flight.settled || flight.tileWait) return;
   flight.tileWait = true;
+  flight.tileBaseMode = baseMode;
   if (flight.deadlineTimer) { clearTimeout(flight.deadlineTimer); flight.deadlineTimer = null; }
   if (flight.moveEndHandler) {
     try { map.off("moveend", flight.moveEndHandler); } catch (e) {}
@@ -2797,9 +2873,7 @@ function beginTileWait(flight, baseMode) {
       return;
     }
     if (Date.now() - startedAt >= TILE_WAIT_MS) {
-      try { addReport("Map: the pictures for a report location were still loading, so the report started anyway."); } catch (e) {}
-      scheduleRadarRelease();
-      settleFlight(flight, "tiles");
+      expireTileWait(flight);
     }
   };
   flight.tileTimer = setInterval(poll, 150);
@@ -2831,12 +2905,7 @@ function startPresenterFlight(lat, lon, zoom) {
     alreadyThere: false // v3.9.35: settled via the on-target shortcut, no move made
   };
   currentFlight = flight;
-  const onTarget = () => {
-    try {
-      const c = map.getCenter();
-      return distanceMiles(c.lat, c.lng, lat, lon) <= 2 && Math.abs(map.getZoom() - targetZoom) < 0.6;
-    } catch (e) { return false; }
-  };
+  const onTarget = () => mapOnTarget(lat, lon, targetZoom);
   // The deadline: this flight's OWN bound, armed at creation — the
   // only timer that can force it, and the fade path finally has one
   // too (v3.9.32's fade had none). flyTo gets its duration + 2.5s of
@@ -2859,9 +2928,7 @@ function startPresenterFlight(lat, lon, zoom) {
   // presenter watchdog's 15s bound.
   flight.hardTimer = setTimeout(() => {
     if (flight.settled || !flight.tileWait) return;
-    try { addReport("Map: the pictures for a report location were still loading, so the report started anyway."); } catch (e) {}
-    scheduleRadarRelease();
-    settleFlight(flight, "tiles");
+    expireTileWait(flight);
   }, deadlineMs + TILE_WAIT_MS + 2000);
   // Already showing this stop (a head start landed it, or the tour
   // stayed put): no move needed — settle on a tick so callers always
@@ -2876,7 +2943,13 @@ function startPresenterFlight(lat, lon, zoom) {
   flight.deadlineTimer = setTimeout(() => {
     if (flight.settled) return;
     if (flight.tileWait) return; // positional phase already over; the tile wait owns the settle now
-    if (onTarget()) { beginTileWait(flight, "arrived"); return; }
+    if (onTarget()) {
+      // A fade whose verification step was lost but whose jump
+      // landed still verifies AS a fade — never as a plain
+      // "arrived" (v3.9.39).
+      if (dist > FLIGHT_FADE_DIST) { verifyFadeLanding(flight); return; }
+      beginTileWait(flight, "arrived"); return;
+    }
     if (dist > FLIGHT_FADE_DIST) {
       // A fade whose step timers died (a throttled background tab is
       // the known killer): do the jump now, visibly, rather than
@@ -2896,8 +2969,9 @@ function startPresenterFlight(lat, lon, zoom) {
     // the previous report was read (same templates, same zoom), so
     // the new view lands on loaded imagery; anything still loading
     // shows the earth-tone container background, never black. The
-    // fade's arrival is these two timers completing — never a DOM
-    // transition event — and the deadline above backstops them.
+    // fade's last step verifies the landing (verifyFadeLanding,
+    // v3.9.39) — position and picture, not just the timers — and
+    // the deadline above backstops the steps.
     const el = document.getElementById("radar-map");
     try {
       if (el) {
@@ -2911,7 +2985,7 @@ function startPresenterFlight(lat, lon, zoom) {
       try { if (el) el.style.opacity = "1"; } catch (e) {}
       flight.timers.push(setTimeout(() => {
         if (flight.settled) return;
-        beginTileWait(flight, "faded");
+        verifyFadeLanding(flight);
       }, FLIGHT_FADE_MS));
     }, FLIGHT_FADE_MS));
     // Fallback in case a fade step is ever lost: never park the radar.
@@ -5232,6 +5306,59 @@ function addReport(text) {
   } catch (e) {}
 }
 window.__onNativeReport = function (text) { addReport(text); };
+
+/* ============ Session record: unclean-reload detection (v3.9.39) ============
+   On Dec 16 at 12:43 AM the screen's renderer died under memory
+   pressure and the page reloaded mid-session: the tour restarted
+   from the top and nothing anywhere said so — the only trace was
+   a second pre-flight line in Reports, spotted by eye. This
+   marker makes a reload a recorded event. While the app runs it
+   stamps session_alive every 30 s and keeps session_clean_exit
+   at "0"; a genuine page exit (pagehide / beforeunload) flips
+   the flag to "1". At boot, a previous session that left a
+   recent alive stamp (within 10 minutes) WITHOUT the clean flag
+   means the last page did not leave on purpose — it was killed,
+   or its renderer died — so exactly one entry is written. The
+   hidden state is deliberately NOT an exit: this app narrates
+   for hours with the screen off, so hidden is a normal operating
+   state, and treating it as an exit would blind the detector to
+   precisely the deaths it exists to catch. The native side
+   records the same event from WebViewClient.onRenderProcessGone
+   with the same wording; both writers land in the same store,
+   and addReport's dedupe (same text among the last 3 entries,
+   within 10 minutes) keeps the pair to a single entry. */
+const SESSION_ALIVE_KEY = "session_alive";
+const SESSION_CLEAN_KEY = "session_clean_exit";
+const SESSION_COUNT_KEY = "session_boot_count";
+const SESSION_RELOAD_WINDOW_MS = 10 * 60 * 1000;
+function noteSessionBoot() {
+  let wrote = false;
+  try {
+    const now = Date.now();
+    const lastAlive = parseInt(store.get(SESSION_ALIVE_KEY, "0"), 10) || 0;
+    const cleanExit = store.get(SESSION_CLEAN_KEY, "") === "1";
+    const bootCount = parseInt(store.get(SESSION_COUNT_KEY, "0"), 10) || 0;
+    store.set(SESSION_COUNT_KEY, String(bootCount + 1));
+    store.set(SESSION_CLEAN_KEY, "0");
+    store.set(SESSION_ALIVE_KEY, String(now));
+    if (bootCount > 0 && !cleanExit && now - lastAlive < SESSION_RELOAD_WINDOW_MS) {
+      addReport("App: the screen reloaded and the tour restarted.");
+      wrote = true;
+    }
+  } catch (e) {}
+  try {
+    setInterval(() => {
+      try { store.set(SESSION_ALIVE_KEY, String(Date.now())); } catch (e) {}
+    }, 30000);
+  } catch (e) {}
+  return wrote;
+}
+function armSessionExitFlags() {
+  const mark = () => { try { store.set(SESSION_CLEAN_KEY, "1"); } catch (e) {} };
+  try { window.addEventListener("pagehide", mark); } catch (e) {}
+  try { window.addEventListener("beforeunload", mark); } catch (e) {}
+}
+try { armSessionExitFlags(); } catch (e) {}
 function formatReportTime(t) {
   try {
     return new Date(t).toLocaleString("en-US",
@@ -5734,6 +5861,9 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
     } catch (e) {}
   }, 3000);
 }
+  // v3.9.39: record an unclean reload (a killed page, a dead
+  // renderer) before anything else writes to Reports this session.
+  try { noteSessionBoot(); } catch (e) {}
   // If anything went wrong last run, say so out loud (one short line) before
   // the normal startup — native crashes come from getLastCrash(), script
   // errors from the last_js_error key.
