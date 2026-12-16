@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.39";
-const WRT_VERSION_CODE = 97;
+const WRT_VERSION = "3.9.40";
+const WRT_VERSION_CODE = 98;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -952,7 +952,8 @@ const voice = {
   timer: null,
   currentScore: -1,
   lastSpoken: "",
-  lastSpokenScore: 0
+  lastSpokenScore: 0,
+  lastMove: null
 };
 
 
@@ -1256,6 +1257,12 @@ const presenter = {
         this.next(); return;
       }
       this.currentId = id;
+      // v3.9.40: remember where this item flew, so Repeat replays
+      // the report at its own location instead of over whatever
+      // the map happens to be showing by then (see repeatLast).
+      // Set here, beside lastSpoken (set inside ttsSpeak), so the
+      // two always describe the same utterance.
+      voice.lastMove = item.move || null;
       // The LIVE banner switches NOW — at speech start, never
       // earlier (v3.9.34, item T1). It used to switch when the item
       // was QUEUED (scheduleTourNext / onNewAlert), which is a full
@@ -1922,7 +1929,10 @@ function fetchWithTimeout(url, ms) {
 function repeatLast() {
   if (voice.lastSpoken) {
     presenter.clear();
-    presenter.add(voice.lastSpoken, null, 999);
+    // v3.9.40: the replay carries the original item's move — a
+    // repeated report is still a located report, and the map
+    // belongs at its location while it is read again.
+    presenter.add(voice.lastSpoken, voice.lastMove || null, 999);
   } else {
     queueSpeech("Nothing has been announced yet.", 999);
   }
@@ -2534,7 +2544,10 @@ function tileUrlFromTemplate(tpl, z, x, y) {
 function prefetchTilesFor(lat, lon, zoom) {
   if (!map || lat == null || lon == null || typeof L === "undefined") return;
   try {
-    const z = Math.max(2, Math.min(12, Math.round(zoom || 7)));
+    // v3.9.40: the clamp rises to 14 — traffic stops fly at street
+    // level (zoom 14), and warming capped at 12 cached the wrong
+    // pyramid level, useless to the gate's paint check.
+    const z = Math.max(2, Math.min(14, Math.round(zoom || 7)));
     const size = map.getSize();
     const c = map.project(L.latLng(lat, lon), z);
     const cx = Math.floor(c.x / 256), cy = Math.floor(c.y / 256);
@@ -2666,6 +2679,16 @@ let currentFlight = null;      // the one unsettled flight, if any (settling cle
    whose pictures are still loading after that settles anyway, with
    a Reports entry — the gate never wedges on tiles. */
 const TILE_WAIT_MS = 4000; // max wait for the target view's tiles after positional arrival
+/* v3.9.40: the paint bound scales with the target zoom. Touring
+   zooms reuse tiles the app has been showing all session, but a
+   street-level stop (zoom 13+) sits on a cold pyramid level:
+   the same screen area needs 4x the tiles of zoom 12 in every
+   watched layer, all of them unique cold fetches — and the
+   Dec 16 traffic stop demonstrably needed more than 4 s to
+   paint. Street stops get 8 s. An expiry still settles with a
+   Reports entry, so the voice is never trapped either way. */
+const TILE_WAIT_STREET_MS = 8000;
+function tileWaitMs(zoom) { return (zoom && zoom >= 13) ? TILE_WAIT_STREET_MS : TILE_WAIT_MS; }
 let flightLogCount = 0;    // "Map: settled on …" entries: the session's first five gated flights
 let preflightSettledKey = null; // v3.9.35: flight key whose arrival the pre-flight line already logged
 function layerTilesReady(layer) {
@@ -2865,6 +2888,7 @@ function beginTileWait(flight, baseMode) {
     flight.moveEndHandler = null;
   }
   const startedAt = Date.now();
+  const waitMs = tileWaitMs(flight.zoom); // v3.9.40: street-level stops get the longer paint bound
   const poll = () => {
     if (flight.settled) return;
     if (viewTilesReady()) {
@@ -2872,7 +2896,7 @@ function beginTileWait(flight, baseMode) {
       settleFlight(flight, baseMode);
       return;
     }
-    if (Date.now() - startedAt >= TILE_WAIT_MS) {
+    if (Date.now() - startedAt >= waitMs) {
       expireTileWait(flight);
     }
   };
@@ -2923,13 +2947,16 @@ function startPresenterFlight(lat, lon, zoom) {
   // silence (a hidden tab starves intervals), this timer — which
   // fires on thaw like every timer — applies the wait's bound
   // directly. In the flying phase it is inert: the positional
-  // deadline above governs there. Worst case for a whole gate is
-  // therefore deadline + TILE_WAIT_MS + 2s ≈ 13.5s, inside the
-  // presenter watchdog's 15s bound.
+  // deadline above governs there. Worst case for a whole gate at
+  // touring zooms is deadline + TILE_WAIT_MS + 2s ≈ 13.5s, inside
+  // the presenter watchdog's 15s bound; a street-level gate
+  // (v3.9.40) waits up to TILE_WAIT_STREET_MS for paint instead,
+  // and its normal worst case — a 5s flight plus the 8s paint
+  // bound — is 13s, still inside the bound.
   flight.hardTimer = setTimeout(() => {
     if (flight.settled || !flight.tileWait) return;
     expireTileWait(flight);
-  }, deadlineMs + TILE_WAIT_MS + 2000);
+  }, deadlineMs + tileWaitMs(targetZoom) + 2000);
   // Already showing this stop (a head start landed it, or the tour
   // stayed put): no move needed — settle on a tick so callers always
   // receive a still-pending promise. (v3.9.34: even here the settle
@@ -3150,14 +3177,14 @@ function scheduleTourNext() {
     tourSpokenIds.add(f.id);
     noteNarrated(f);
     const tp = f.properties || {};
-    const c = alertCentroid(f);
+    const move = alertMove(f, zoom);
     // The LIVE banner follows the tour — like YallBot's stream
     // title — but it switches when this item STARTS SPEAKING
     // (doSpeak), not here at queue time (v3.9.34, item T1): the
     // item carries its banner payload along. (The banner is also
     // an aria-live region, so TalkBack announces it — at queue time
     // it announced the next stop a full report early.)
-    presenter.add(intro + buildAnnouncement(tp), c ? { lat: c.lat, lon: c.lon, zoom } : null, 60, f.id, tp);
+    presenter.add(intro + buildAnnouncement(tp), move, 60, f.id, tp);
     // Warm the likely next stop's tiles while this one is read (item 2c).
     const nxtF = feats.find(g => g !== f);
     if (nxtF) { const nc = alertCentroid(nxtF); if (nc) prefetchTilesFor(nc.lat, nc.lon, 7); }
@@ -3221,6 +3248,38 @@ function alertCentroid(feature) {
     }
   }
   return stateCentroidFromArea(p.areaDesc);
+}
+
+/* v3.9.40: THE move builder for alert items — every producer that
+   speaks about an alert builds its move here, so a breaking
+   alert's flight is indistinguishable from a tour stop's. The
+   Dec 16, 1:03 AM session proved the need: the flood, freeze and
+   winter-storm items that followed the Arkansas report never
+   gated at all — they spoke over the Arkansas map. Their shared
+   cause: they are zone-based products (geometry null), and for
+   them alertCentroid's only fallback reads a state code out of
+   areaDesc — but a zone product's areaDesc is a county list with
+   no state code in it, so the centroid came back null and the
+   items were built move-less. The state IS in the alert, in its
+   UGC zone codes (ARZ032, MEZ001, …): when the centroid is null,
+   fall back to the first UGC code's state prefix and resolve it
+   through STATE_CENTERS — the same state-level resolution the
+   areaDesc fallback already used. Marine zones (PKZ, ANZ, …)
+   are not states and stay location-free, honestly. */
+function alertMove(f, zoom) {
+  let c = alertCentroid(f);
+  if (!c) {
+    try {
+      const p = (f && f.properties) || {};
+      const ugc = p.geocode && p.geocode.UGC;
+      if (ugc && ugc.length) {
+        const st = String(ugc[0]).slice(0, 2).toUpperCase();
+        const sc = STATE_CENTERS[st];
+        if (sc) c = { lat: sc[0], lon: sc[1] };
+      }
+    } catch (e) {}
+  }
+  return c ? { lat: c.lat, lon: c.lon, zoom: zoom || 7 } : null;
 }
 
 /* Texas boundary (simplified, lon/lat) — Justin only wants storm distances
@@ -4023,8 +4082,7 @@ function recapAlerts() {
   let text = "Recap. " + feats.length + " active alerts in the United States. The most severe: ";
   text += top.map((f, i) => (i + 1) + ". " + (recapShort.has(f.id) ? buildShortAnnouncement(f.properties || {}, true) : buildAnnouncement(f.properties || {}, f))).join(" ");
   if (feats.length > 5) text += " Plus " + (feats.length - 5) + " more alerts in the list.";
-  const c0 = alertCentroid(feats[0]);
-  queueSpeech(text, 999, c0 ? { lat: c0.lat, lon: c0.lon, zoom: 7 } : null);
+  queueSpeech(text, 999, alertMove(feats[0], 7));
 }
 
 const nextStartupClear = cycler([
@@ -4103,13 +4161,12 @@ function chatterUpdate(dueOnly) {
     }
     chatterIndex++;
     const p = pick.properties || {};
-    const c = alertCentroid(pick);
     // Repeat narration gets the short form (v3.9.26): if this alert was
     // already read in full once, the check-in is a condensed update, not
     // the whole warning again. Checked BEFORE noteNarrated marks it.
     const isRepeat = lastNarratedAt.has(pick.id);
     noteNarrated(pick);
-    queueSpeech(isRepeat ? buildShortAnnouncement(p) : buildAnnouncement(p, pick), 60, c ? { lat: c.lat, lon: c.lon, zoom: 7 } : null, pick.id, p);
+    queueSpeech(isRepeat ? buildShortAnnouncement(p) : buildAnnouncement(p, pick), 60, alertMove(pick, 7), pick.id, p);
   }
 }
 function chatterMode() { return store.get("chatter", "chatty"); }
@@ -4520,6 +4577,11 @@ async function pollTraffic() {
     // mark as already-known.
     lastTrafficNear = near;
     lastTrafficRef = ref;
+    // v3.9.40: warm the top incident's street-level tiles now,
+    // while there is nothing to announce — by the time the
+    // roundup or a breaking item flies there, the paint is
+    // already in the cache (see the pre-warm block below).
+    warmTrafficTop();
     // New-incident detection. The first poll of a launch only seeds the
     // seen set — the same live-start rule the alerts got in v3.9.28 — so
     // opening the app never replays the existing traffic picture.
@@ -4556,6 +4618,10 @@ async function pollTraffic() {
       // trafficRoundupDue). Stale entries are pruned here, on the
       // poll cadence that creates them.
       trafficBreakingAt.set(trafficId(n.inc), now);
+      // v3.9.40: this incident flies at zoom 14 the moment it is
+      // queued — warm its street-level tiles now too, in case it
+      // is not the poll's top incident.
+      warmTrafficIncident(n);
       for (const [bid, bt] of [...trafficBreakingAt]) {
         if (now - bt > 6 * 60 * 60 * 1000) trafficBreakingAt.delete(bid);
       }
@@ -4657,6 +4723,43 @@ function trafficRoundupText(items, ref) {
     return t.charAt(0).toUpperCase() + t.slice(1);
   });
   return "Traffic around you: " + lines.join(" ");
+}
+
+/* ============ Street-level paint pre-warm (v3.9.40) ============
+   A traffic stop flies at zoom 14, a pyramid level the app never
+   tours at — every tile the gate's paint check watches (base,
+   transport, labels, and the radar frame when one is live) is a
+   cold fetch there, and on Dec 16 the roundup spoke over a dark
+   map because that cold set outlasted the paint bound. So when
+   a poll completes, the top incident's zoom-14 viewport tiles
+   are fetched ahead of time through plain image loads into the
+   WebView HTTP cache — the same cache the map's own tile layers
+   read (prefetchTilesFor). No map movement, no layer creation:
+   the v3.9.34 lesson is pre-warm tiles, never the camera. Caps:
+   one incident at a time (the current top), that incident's
+   viewport only, prefetchTilesFor's own per-layer cap; a later
+   poll whose top differs warms the new one. A breaking incident
+   that is not the top warms itself when it is queued (above).
+   During a memory-pressure window (v3.9.38) warming is skipped
+   entirely — the device asked for its memory back, so the app
+   does not go loading pictures — and the warmed marker is left
+   unset, so the next poll after the window warms normally. */
+let trafficWarmedId = null;
+function warmTrafficIncident(n) {
+  try {
+    if (!n || !n.pt) return;
+    if (memoryPressureActive()) return; // checked before marking, so a post-window poll re-warms
+    const id = trafficId(n.inc);
+    if (id === trafficWarmedId) return;
+    trafficWarmedId = id;
+    prefetchTilesFor(n.pt.lat, n.pt.lon, 14);
+  } catch (e) {}
+}
+function warmTrafficTop() {
+  try {
+    const items = trafficRoundupItems();
+    if (items.length) warmTrafficIncident(items[0]);
+  } catch (e) {}
 }
 
 /* Called from chatterUpdate (chatty branch only). Returns true when
@@ -5019,7 +5122,6 @@ function onNewStormReport(f) {
   if (roadLine) text += " " + roadLine;
   if (text.length > 450) text = text.slice(0, 450) + ".";
   // The presenter flies the radar to the report first, then tells the story.
-  const c = alertCentroid(f);
   // v3.9.35: storm reports carry a banner payload too, in the
   // shape setThreatBanner/formatArea read (an event name plus a
   // "County, ST" area). Until now they carried none, so the
@@ -5027,7 +5129,7 @@ function onNewStormReport(f) {
   // the Dec 15, 9:27 PM frame (a Virginia storm report over a
   // settled Virginia map, banner still reading Indiana).
   const bannerP = { event: "Storm report: " + type, areaDesc: county ? county + ", " + (p.state || "") : (city ? city + ", " + (p.state || "") : "") };
-  queueSpeech(text, 75, c ? { lat: c.lat, lon: c.lon, zoom: 8 } : null, null, bannerP);
+  queueSpeech(text, 75, alertMove(f, 8), null, bannerP);
 }
 
 /* First poll: learn what's already out there silently (no 400-announcement
@@ -5087,8 +5189,10 @@ function onNewAlert(f) {
   // score-queued alert, a whole report or more — before the voice
   // reached it. The alert's properties ride along as the item's
   // banner payload and the banner switches when the item speaks.
-  const c = alertCentroid(f);
-  const move = c ? { lat: c.lat, lon: c.lon, zoom: 8 } : null;
+  // v3.9.40: the move comes from the shared builder — a breaking
+  // alert flies exactly like a tour stop, zone-based products
+  // included (their state resolves from the UGC codes).
+  const move = alertMove(f, 8);
   const why = whyThisAirs(p);
   const text = (why ? why + " " : "") + buildAnnouncement(p, f);
   const evLow = (p.event || "").toLowerCase();
@@ -5121,7 +5225,7 @@ function renderMarkers() {
     }).addTo(map);
     m.bindTooltip(p.event || "Alert", { permanent: false });
     m.on("click", () => {
-      presenter.urgent(buildAnnouncement(p, f), { lat: c.lat, lon: c.lon, zoom: 8 }, f.id, p);
+      presenter.urgent(buildAnnouncement(p, f), alertMove(f, 8), f.id, p);
     });
     alertMarkers[f.id] = m;
   }
@@ -5146,8 +5250,7 @@ function renderAlertsList() {
       "<small>" + escapeHtml(p.areaDesc || "") + "</small>" +
       "<small>" + escapeHtml(p.headline || "") + "</small>";
     b.addEventListener("click", () => {
-      const c = alertCentroid(f);
-      presenter.urgent(buildAnnouncement(p, f), c ? { lat: c.lat, lon: c.lon, zoom: 8 } : null, f.id, p);
+      presenter.urgent(buildAnnouncement(p, f), alertMove(f, 8), f.id, p);
       const desc = p.description || "";
       const instr = p.instruction || "";
       if (desc || instr) queueSpeech("Details. " + (desc + " " + instr).slice(0, 900), 998);
@@ -5166,8 +5269,7 @@ function escapeHtml(s) {
    grouped like the old weather app's national section. */
 function speakAlertItem(f) {
   const p = f.properties || {};
-  const c = alertCentroid(f);
-  presenter.urgent(buildAnnouncement(p, f), c ? { lat: c.lat, lon: c.lon, zoom: 8 } : null, f.id, p);
+  presenter.urgent(buildAnnouncement(p, f), alertMove(f, 8), f.id, p);
   const desc = p.description || "";
   const instr = p.instruction || "";
   if (desc || instr) queueSpeech("Details. " + (desc + " " + instr).slice(0, 900), 998);
@@ -5254,8 +5356,11 @@ function renderNational() {
       "<small>" + escapeHtml(where || "Location unknown") + "</small>" +
       "<small>Reported by " + escapeHtml(p.source || "a spotter") + "</small>";
     b.addEventListener("click", () => {
+      // v3.9.40: a tapped storm report flies to the report's own
+      // location like every other located item — it used to speak
+      // over whatever the map happened to be showing.
       queueSpeech("Storm report. " + type + mag + (where ? ", " + where : "") +
-        ". Reported by " + (p.source || "a spotter") + ".", 999);
+        ". Reported by " + (p.source || "a spotter") + ".", 999, alertMove(f, 8));
       if (p.remark) queueSpeech("Remark. " + p.remark, 998);
       showPanel(null);
     });
@@ -5906,10 +6011,9 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
       .slice(0, 3);
     for (const f of topFeats) {
       const p = f.properties || {};
-      const c = alertCentroid(f);
       tourSpokenIds.add(f.id);
       noteNarrated(f);
-      queueSpeech(buildAnnouncement(p, f), 800, c ? { lat: c.lat, lon: c.lon, zoom: 7 } : null, f.id, p);
+      queueSpeech(buildAnnouncement(p, f), 800, alertMove(f, 7), f.id, p);
     }
     // v3.9.33: start the first warning's flight NOW, while the
     // opening summary is still being read — the map is already
