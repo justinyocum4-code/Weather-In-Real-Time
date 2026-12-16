@@ -422,6 +422,67 @@ jobs:
                           try { return tts != null && tts.isSpeaking(); }
                           catch (Exception ignored) { return false; }
                       }
+                      /* v3.9.33: the page's resync tool — the hard
+                         reconciliation between the page presenter and
+                         this native layer. Drops every native record
+                         of the utterance(s) speaking for presenter id
+                         pid (alias + stand-in, plus the warm-up stash
+                         and a pending start-retry), stops the engine,
+                         and deliberately does NOT fire the done
+                         callback: the page is driving this advance
+                         itself and has already accounted for the item.
+                         A late terminal callback for an abandoned
+                         utterance finds no alias and resolves nothing
+                         (the page's stale-id guard ignores the raw id),
+                         so one lost finish callback now heals in one
+                         step instead of desyncing the session — the
+                         Dec 15 v3.9.32 session never recovered from its
+                         first page-side advance against a still-live
+                         native utterance. An empty pid abandons
+                         EVERYTHING (the presenter watchdog's reset).
+                         Returns true when anything was dropped. */
+                      @JavascriptInterface
+                      public boolean abandonUtterance(String pid) {
+                          boolean found = false;
+                          try {
+                              if (pid == null) pid = "";
+                              final boolean all = pid.length() == 0;
+                              if (all || pid.equals(pendingSpeakPid)) {
+                                  if (pendingTts != null) { pendingTts = null; pendingTtsScore = -1; pendingSpeakPid = null; found = true; }
+                              }
+                              java.util.List<String> drop = new java.util.ArrayList<String>();
+                              synchronized (voiceStandIns) {
+                                  for (java.util.Map.Entry<String, String[]> e : voiceStandIns.entrySet()) {
+                                      String[] st = e.getValue();
+                                      if (all || (st != null && pid.equals(st[2]))) drop.add(e.getKey());
+                                  }
+                                  for (String k : drop) voiceStandIns.remove(k);
+                              }
+                              synchronized (utteranceAliases) {
+                                  if (all) {
+                                      if (!utteranceAliases.isEmpty()) found = true;
+                                      utteranceAliases.clear();
+                                  } else {
+                                      java.util.List<String> dk = new java.util.ArrayList<String>();
+                                      for (java.util.Map.Entry<String, String> e : utteranceAliases.entrySet()) {
+                                          if (pid.equals(e.getValue())) dk.add(e.getKey());
+                                      }
+                                      for (String k : dk) utteranceAliases.remove(k);
+                                      if (!dk.isEmpty()) found = true;
+                                  }
+                              }
+                              if (!drop.isEmpty()) found = true;
+                              if (found || all) {
+                                  if (voiceStartRetry != null) {
+                                      try { voiceHandler.removeCallbacks(voiceStartRetry); } catch (Exception ignored) {}
+                                      voiceStartRetry = null;
+                                  }
+                                  try { if (tts != null) tts.stop(); } catch (Exception ignored) {}
+                                  if (all || pid.equals(voicePendingPid)) voicePendingPid = null;
+                              }
+                          } catch (Exception ignored) {}
+                          return found;
+                      }
                       // Last utterance outcome in plain words, for Settings.
                       @JavascriptInterface
                       public String getLastSpeakInfo() {
@@ -601,7 +662,8 @@ jobs:
                                       tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                                           @Override public void onStart(String utteranceId) {}
                                           @Override public void onDone(String utteranceId) { voiceOnDone(utteranceId); }
-                                          @Override public void onError(String utteranceId) { ttsErrorCallback(utteranceId); }
+                                          @Override public void onError(String utteranceId) { ttsErrorCallback(utteranceId, -1); }
+                                          @Override public void onError(String utteranceId, int errorCode) { ttsErrorCallback(utteranceId, errorCode); }
                                           @Override public void onStop(String utteranceId, boolean interrupted) { ttsDoneCallback(utteranceId); }
                                       });
                                   } catch (Exception ignored) {}
@@ -933,8 +995,9 @@ jobs:
                   ttsDoneCallback(pid);
               }
               /* v3.9.31 (item 3): a device utterance finished. The first
-                 three full completions of a session are written to
-                 Reports, so a healthy run is provable from the log —
+                 five full completions of a session are written to
+                 Reports (three until v3.9.32; five since v3.9.33), so
+                 a healthy run is provable from the log —
                  after that, normal completions stay silent and only
                  abnormal endings are written. Resolution itself goes
                  through the single funnel, ttsDoneCallback. */
@@ -943,7 +1006,7 @@ jobs:
                   synchronized (voiceStandIns) { stand = voiceStandIns.get(utteranceId); }
                   if (stand != null) {
                       boolean logIt;
-                      synchronized (voiceStandIns) { voiceDoneCount++; logIt = voiceDoneCount <= 3; }
+                      synchronized (voiceStandIns) { voiceDoneCount++; logIt = voiceDoneCount <= 5; }
                       if (logIt) reportProblem("Voice: \"" + firstWords(stand[0]) + "\u2026\" finished in full.");
                   }
                   ttsDoneCallback(utteranceId);
@@ -955,8 +1018,25 @@ jobs:
                  A second failure resolves it exactly once, with the
                  reason in Reports. Deliberate stops (onStop) never come
                  here — they resolve through ttsDoneCallback directly,
-                 and the presenter's park/resume owns re-speaking those. */
-              private void ttsErrorCallback(final String utteranceId) {
+                 and the presenter's park/resume owns re-speaking those.
+                 v3.9.33: the engine's error CODE is carried through
+                 (the two-arg onError) and named in plain words in the
+                 final entry — until now every error looked identical,
+                 so a network timeout and a synthesis failure were
+                 indistinguishable in Reports. */
+              private static String ttsErrorWords(int code) {
+                  switch (code) {
+                      case TextToSpeech.ERROR_NETWORK: return "the voice service lost its network connection";
+                      case TextToSpeech.ERROR_NETWORK_TIMEOUT: return "the voice service took too long to answer";
+                      case TextToSpeech.ERROR_SYNTHESIS: return "the voice could not form the words";
+                      case TextToSpeech.ERROR_INVALID_REQUEST: return "the voice rejected that report as unreadable";
+                      case TextToSpeech.ERROR_SERVICE: return "the voice service itself errored";
+                      case TextToSpeech.ERROR_OUTPUT: return "the sound output failed";
+                      case TextToSpeech.ERROR_NOT_INSTALLED_YET: return "the voice data is not installed yet";
+                      default: return "the voice reported error code " + code;
+                  }
+              }
+              private void ttsErrorCallback(final String utteranceId, final int errorCode) {
                   String[] stand = null;
                   synchronized (voiceStandIns) { stand = voiceStandIns.get(utteranceId); }
                   if (stand != null && "0".equals(stand[3])) {
@@ -974,9 +1054,9 @@ jobs:
                           }
                           return;
                       }
-                      reportProblem("Voice: the voice stopped mid-report (\"" + firstWords(stand[0]) + "\u2026\") and could not finish that report.");
+                      reportProblem("Voice: the voice stopped mid-report (\"" + firstWords(stand[0]) + "\u2026\") and could not finish that report (" + ttsErrorWords(errorCode) + ").");
                   } else if (stand != null) {
-                      reportProblem("Voice: the voice stopped mid-report (\"" + firstWords(stand[0]) + "\u2026\") and could not finish that report.");
+                      reportProblem("Voice: the voice stopped mid-report (\"" + firstWords(stand[0]) + "\u2026\") and could not finish that report (" + ttsErrorWords(errorCode) + ").");
                   }
                   ttsDoneCallback(utteranceId);
               }
