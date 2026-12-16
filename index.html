@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.34";
-const WRT_VERSION_CODE = 92;
+const WRT_VERSION = "3.9.35";
+const WRT_VERSION_CODE = 93;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1039,6 +1039,8 @@ const presenter = {
   currentId: null,
   currentItem: null,
   fallbackTimer: null,
+  softEntryTimer: null, // v3.9.35: one-time "still waiting" entry timer (doSpeak)
+  settleQuietSamples: 0, // v3.9.35: consecutive quiet watchdog samples in settle
   epoch: 0, // bumped by clear(): a stale fly-to arrival stays silent
   settleSeq: 0, // bumped by settleThenNext()/clear(): a stale settle wait stays silent
   headStartTimer: null, // v3.9.32: poll that starts the next stop's flight early
@@ -1065,6 +1067,12 @@ const presenter = {
   add(text, move, score, alertId, bannerProps) {
     if (!voice.enabled || !text) return;
     score = score || 50;
+    // v3.9.35 (banner by construction): a banner payload is only
+    // meaningful for an item the map flies to. An item with no move
+    // is never shown on the map, so its payload is dropped HERE, at
+    // the single entry point — a banner can never name a place the
+    // map is not going (deep-dive #3, Path 2, closed at the source).
+    if (!move) bannerProps = null;
     if (score >= 900) {
       // Park whatever was playing and let it finish right after the urgent
       // news — a warning jumping in no longer kills a report mid-sentence.
@@ -1118,6 +1126,7 @@ const presenter = {
     cancelCurrentFlight();
     musicDuck(false);
     if (this.fallbackTimer) { clearTimeout(this.fallbackTimer); this.fallbackTimer = null; }
+    if (this.softEntryTimer) { clearTimeout(this.softEntryTimer); this.softEntryTimer = null; }
     try { ttsStop(); } catch (e) {}
   },
 
@@ -1150,6 +1159,11 @@ const presenter = {
     if (item.parked) delete item.parked; // back in play — the flag's job is done
     this.currentItem = item;
     const myEpoch = this.epoch;
+    // v3.9.35: how this item's speak gate settled ("arrived",
+    // "faded", "tiles", "timeout") — set by the flight promise
+    // callback below before speakNow runs. doSpeak consults it
+    // before letting a banner payload name a place.
+    let gateHow = null;
     const doSpeak = () => {
       if (myEpoch !== this.epoch) return; // cleared mid-flight: stay silent
       ensureMusic();
@@ -1178,9 +1192,35 @@ const presenter = {
       // already named Kentucky while the map and the voice were
       // still on the Northeast stop, and the banner is also the
       // aria-live region, so TalkBack announced Kentucky early too.
-      // An item carries its banner payload from its producer; the
-      // banner changes only when that item's voice actually starts.
-      if (item.bannerProps) { try { setThreatBanner(item.bannerProps); } catch (e) {} }
+      // v3.9.35 (banner by construction, deep-dive #3): the banner
+      // names the item that is ACTUALLY speaking, and only that
+      // item. A located item's payload switches it — but only when
+      // this item's own speak gate settled on this item's own
+      // target (gateHow, captured in pump). Every other item —
+      // the summary, WIS, SPC, traffic, UI confirmations — CLEARS
+      // the banner to its neutral (hidden) state instead of leaving
+      // the previous alert's name up: on Dec 15 at 9:27 PM a
+      // Virginia storm report spoke over a correctly settled
+      // Virginia map while the banner still named Indiana, because
+      // storm reports (and chatter, and the opening warnings) never
+      // owned the banner at all, so nothing ever replaced the last
+      // tour stop's name.
+      if (item.bannerProps) {
+        if (item.move && gateHow && gateHow !== "superseded") {
+          try { setThreatBanner(item.bannerProps); } catch (e) {}
+        } else {
+          // A banner-carrying item reached speech without its own
+          // gate settling on its location. The construction says
+          // this cannot happen (payloads are dropped for move-less
+          // items in add(); gated items speak only from their own
+          // flight's settle) — if it ever does, Reports names it
+          // and the banner stays honest (cleared) instead of lying.
+          try { addReport("App: a report with a banner started before the map settled on its location, so the banner was left blank for it."); } catch (e) {}
+          try { clearThreatBanner(); } catch (e) {}
+        }
+      } else {
+        try { clearThreatBanner(); } catch (e) {}
+      }
       this.currentPid = pidForPageId(id);
       this.currentSpokeAt = Date.now();
       this.phase = "speaking";
@@ -1213,6 +1253,21 @@ const presenter = {
       const bound = Math.min(300000, Math.max(30000, len * 100 + 15000));
       if (this.fallbackTimer) clearTimeout(this.fallbackTimer);
       this.fallbackTimer = setTimeout(() => this.reconcileUtterance(item, id), bound);
+      // v3.9.35: a freeze gets named WHILE it is happening. If the
+      // finish signal still has not arrived 30 s past the reconcile
+      // bound, write one soft entry — until now a lost or stuck
+      // utterance was logged only when it finally resolved, so a
+      // minutes-long freeze left no trace in Reports while it was
+      // happening (deep-dive #3, A6 gap 1). One-time per item: the
+      // timer is armed once here and cleared by every resolution
+      // path (settle, reconcile, next, clear).
+      if (this.softEntryTimer) { clearTimeout(this.softEntryTimer); this.softEntryTimer = null; }
+      const softId = id;
+      this.softEntryTimer = setTimeout(() => {
+        this.softEntryTimer = null;
+        if (!this.busy || this.currentId !== softId || this.currentItem !== item) return;
+        try { addReport("Voice: still waiting for the finish signal on \"" + reportFirstWords(item.text) + "…\" — the report may have finished without the app hearing the end of it."); } catch (e) {}
+      }, bound + 30000);
     };
     const speakNow = () => {
       try { doSpeak(); }
@@ -1251,9 +1306,10 @@ const presenter = {
       if (!flight) flight = startPresenterFlight(item.move.lat, item.move.lon, item.move.zoom || 7);
       if (flight) flight.gated = true; // its settle mode is one of the session's logged flights (v3.9.34)
       if (!flight || !flight.promise) { speakNow(); return; }
-      flight.promise.then(() => {
+      flight.promise.then((how) => {
         if (token.cancelled) return; // discarded while gated: stay silent, forever
         if (myEpoch !== this.epoch) return; // cleared mid-flight: stay silent
+        gateHow = how || null;
         speakNow();
       });
     } else {
@@ -1286,25 +1342,37 @@ const presenter = {
      consecutive silent polls, ~800ms of real quiet), or a generous timeout,
      before advancing.
      v3.9.33: a silence FLOOR comes first. An utterance cannot physically
-     finish faster than ~55ms per character — the app's fastest delivery
-     preset (0.95 rate) still runs ~84ms/char, so a callback arriving
-     before the floor is early BY CONSTRUCTION, and quiet polls before
-     the floor are ignored: an inter-sentence lull in the engine's
-     isSpeaking signal (the Dec 15 Colorado cutoff: an early callback
-     plus an ~800ms lull resolved the item while the voice was still
-     reading) can no longer resolve the item. After the floor, two
-     consecutive silent polls confirm the audio really ended. */
+     finish faster than the floor, so a callback arriving before the
+     floor is early BY CONSTRUCTION, and quiet polls before the floor
+     are ignored: an inter-sentence lull in the engine's isSpeaking
+     signal (the Dec 15 Colorado cutoff: an early callback plus an
+     ~800ms lull resolved the item while the voice was still reading)
+     can no longer resolve the item.
+     v3.9.35: the floor was 55ms/char — only ~60% of the app's real
+     delivery (~84-94ms/char at its own presets) — and two quiet
+     polls ~800ms apart confirmed the end. Deep-dive #3 proved that
+     arithmetic is exactly how a report gets resolved at half to
+     two-thirds of its length when the finish signal fires early
+     and a lull follows (and the native log then wrote "finished in
+     full" for it). The floor is now 80ms/char (~95% of the fastest
+     preset's 84ms/char), and resolution additionally needs at
+     least 1.5 seconds of CONTINUOUS silence — four-plus
+     consecutive quiet polls spanning that window — so no brief
+     lull can ever stand in for the end of a report again. */
   settleThenNext() {
     if (this.fallbackTimer) { clearTimeout(this.fallbackTimer); this.fallbackTimer = null; }
+    if (this.softEntryTimer) { clearTimeout(this.softEntryTimer); this.softEntryTimer = null; }
+    this.settleQuietSamples = 0;
     const mySeq = ++this.settleSeq;
     this.phase = "settle";
     this.phaseSince = Date.now();
     const textLen = this.currentItem ? this.currentItem.text.length : 0;
     const maxWait = Math.min(600000, Math.max(45000, textLen * 800));
-    const floorMs = Math.max(3000, textLen * 55);
+    const floorMs = Math.max(3000, textLen * 80);
     const spokeAt = this.currentSpokeAt || 0;
     const started = Date.now();
     let quietPolls = 0;
+    let quietSince = 0;
     const check = () => {
       if (mySeq !== this.settleSeq) return; // superseded (cleared / urgent cut-in)
       if (Date.now() - spokeAt < floorMs) { setTimeout(check, 400); return; } // too early to be truly done
@@ -1313,9 +1381,10 @@ const presenter = {
         speaking = (typeof LynxosTts !== "undefined" && LynxosTts.isSpeaking) ?
           !!LynxosTts.isSpeaking() : false;
       } catch (e) { speaking = false; }
-      if (!speaking) quietPolls++;
-      else quietPolls = 0;
-      if (quietPolls >= 2 || Date.now() - started > maxWait) { this.next(); return; }
+      if (!speaking) { if (!quietSince) quietSince = Date.now(); quietPolls++; }
+      else { quietPolls = 0; quietSince = 0; }
+      if ((quietPolls >= 4 && quietSince && Date.now() - quietSince >= 1500) ||
+          Date.now() - started > maxWait) { this.next(); return; }
       setTimeout(check, 400);
     };
     check();
@@ -1356,6 +1425,9 @@ const presenter = {
       this.fallbackTimer = setTimeout(() => this.reconcileUtterance(item, id), againMs);
       return;
     }
+    // Resolving now: the soft "still waiting" entry (doSpeak) has
+    // either fired or never will — this item is done waiting.
+    if (this.softEntryTimer) { clearTimeout(this.softEntryTimer); this.softEntryTimer = null; }
     const pid = this.currentPid || pidForPageId(id);
     try {
       if (typeof LynxosTts !== "undefined" && LynxosTts.abandonUtterance) LynxosTts.abandonUtterance(pid || "");
@@ -1421,19 +1493,40 @@ const presenter = {
           speakingNow = (typeof LynxosTts !== "undefined" && LynxosTts.isSpeaking) ?
             !!LynxosTts.isSpeaking() : false;
         } catch (e) { speakingNow = false; }
-        if (speakingNow) { this.phaseSince = now; return; }
+        if (speakingNow) { this.phaseSince = now; this.settleQuietSamples = 0; return; }
+        // v3.9.35: ONE quiet sample no longer cuts a report. The
+        // old watchdog recovered on the first false sample after
+        // 15 s — and a settle older than 15 s is NORMAL for any
+        // report over ~270 chars (the settle floor alone exceeds
+        // it), so a single inter-sentence lull sampled at the
+        // wrong second could abandon a report that was still
+        // being read (deep-dive #3, mechanism 3). Recovery now
+        // needs THREE consecutive quiet samples (three 1 s ticks)
+        // on top of the age bound, and any true sample re-stamps
+        // the phase and resets the count.
+        this.settleQuietSamples = (this.settleQuietSamples || 0) + 1;
+        if (this.settleQuietSamples < 3) return;
       }
       const item = this.currentItem;
       const words = item ? reportFirstWords(item.text) : "";
-      const phaseWords = this.phase === "gate" ? "waiting for the map to reach a report location"
-        : this.phase === "settle" ? "waiting for the voice to go quiet"
-        : "between reports";
       let detail = "";
       if (this.phase === "gate" && currentFlight) {
         detail = " The map move was headed for " + currentFlight.lat.toFixed(1) + ", " + currentFlight.lon.toFixed(1) + ".";
       }
-      addReport("App: the narration got stuck " + phaseWords + (words ? " on \"" + words + "…\"" : "") +
-        " — nothing had happened for " + Math.round(age / 1000) + " seconds, so the app recovered on its own." + detail);
+      // The entry names what was actually observed (v3.9.35): a
+      // settle recovery means the finish signal HAD arrived, the
+      // voice still seemed to be speaking for a while, and then it
+      // went quiet several seconds in a row — the old wording
+      // ("waiting for the voice to go quiet") described a different
+      // state and could mislead the next diagnosis.
+      if (this.phase === "settle") {
+        addReport("App: the narration got stuck after a report" + (words ? " (\"" + words + "…\")" : "") +
+          " — its finish signal had arrived, the voice still seemed to be speaking for a while, then it was quiet several seconds in a row, so the app recovered on its own." + detail);
+      } else {
+        const phaseWords = this.phase === "gate" ? "waiting for the map to reach a report location" : "between reports";
+        addReport("App: the narration got stuck " + phaseWords + (words ? " on \"" + words + "…\"" : "") +
+          " — nothing had happened for " + Math.round(age / 1000) + " seconds, so the app recovered on its own." + detail);
+      }
       if (this.gateToken) { this.gateToken.cancelled = true; this.gateToken = null; }
       try {
         if (typeof LynxosTts !== "undefined" && LynxosTts.abandonUtterance) LynxosTts.abandonUtterance("");
@@ -1496,6 +1589,7 @@ const presenter = {
   next() {
     this.disarmHeadStart();
     if (this.fallbackTimer) { clearTimeout(this.fallbackTimer); this.fallbackTimer = null; }
+    if (this.softEntryTimer) { clearTimeout(this.softEntryTimer); this.softEntryTimer = null; }
     // v3.9.33: a gate item discarded here can never speak later —
     // its token is cancelled and its promise callback checks it.
     if (this.gateToken) { this.gateToken.cancelled = true; this.gateToken = null; }
@@ -1525,6 +1619,17 @@ window.addEventListener("error", (e) => {
     if (!last || last.text !== repText) addReport(repText);
   } catch (err) {}
 });
+
+/* Memory pressure (v3.9.35): the native side calls this from
+   Activity.onTrimMemory when the device asks the app to free
+   memory. Park the radar on its newest frame (its cheapest
+   useful state) and let the normal release path restart the
+   loop shortly after. The native side clears the WebView cache
+   and writes the Reports entry itself. */
+window.__onMemoryPressure = function () {
+  try { holdRadarForMove(); } catch (e) {}
+  try { scheduleRadarRelease(); } catch (e) {}
+};
 
 /* Native TTS finished-callback target. The id arriving here is the native
    utterance id — map it back to our speaker id before handing it over. */
@@ -1655,6 +1760,17 @@ function stopMusic() {
    speaking, never when it is queued (v3.9.34, item T1). */
 function queueSpeech(text, score, move, alertId, bannerProps) {
   presenter.add(text, move || null, score || 50, alertId, bannerProps);
+}
+
+/* fetch with a hard ceiling (v3.9.35): the poll fetches used to
+   have no timeout at all, so a hung connection left the promise
+   pending forever and later polls could pile up behind it
+   (deep-dive #3, A2). 15 s, then the AbortController cuts it and
+   the caller's catch treats it like any other failed poll. */
+function fetchWithTimeout(url, ms) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => { try { ctl.abort(); } catch (e) {} }, ms || 15000);
+  return fetch(url, { signal: ctl.signal }).finally(() => clearTimeout(to));
 }
 
 function repeatLast() {
@@ -1895,8 +2011,16 @@ async function loadStormCells() {
           let tvsLine = nextTvsLine();
           const where = describeTvsLocation(lat, lon);
           if (where) tvsLine += " This rotation is " + where + ".";
-          queueSpeech(tvsLine, 90);
-          smoothPan(lat, lon, 8);
+          // v3.9.35: the camera move goes through the presenter,
+          // like every other located report — the TVS item
+          // carries its location and the speak gate flies there
+          // before the line is read. The old code panned directly,
+          // outside the presenter entirely: the move was not
+          // gated, was not logged, could fire mid-report (shoving
+          // the map off the location being described), and its
+          // deferred zoom step could land inside another item's
+          // flight and break that flight's zoom check.
+          queueSpeech(tvsLine, 90, { lat: lat, lon: lon, zoom: 8 });
         }
       } else if (meso) {
         // Rotating storm — orange marker.
@@ -1944,7 +2068,23 @@ function smoothRadar() { return store.get("smooth_radar", "1") === "1"; }
 function radarFrameCount() { return smoothRadar() ? 16 : 8; }
 function radarTickMs() { return smoothRadar() ? 550 : 900; }
 
+/* v3.9.35: single-flight guard. loadRadar is triggered by the
+   5-minute interval, by initMap, and by the Smooth-radar toggle,
+   and until now nothing stopped two generations from loading at
+   once: each swap removed whatever radarLayers then pointed to,
+   so an overlapped generation could wait out its preload timer
+   and swap a STALE frame set in over the fresh one. One load at
+   a time now; a trigger that arrives mid-load is simply dropped
+   (the next 5-minute tick, or the in-flight load's own fresh
+   frames, cover it). */
+let radarLoadInFlight = false;
 async function loadRadar() {
+  if (radarLoadInFlight) return;
+  radarLoadInFlight = true;
+  try { await loadRadarNow(); }
+  finally { radarLoadInFlight = false; }
+}
+async function loadRadarNow() {
   if (!map) return;
   // Build the new frame set FIRST, hidden. The old animation keeps playing
   // underneath until the new frames are loaded — the radar never gaps.
@@ -1993,7 +2133,7 @@ async function loadRadar() {
   } else {
     // Fallback: RainViewer, if the IEM tiles are unreachable.
     try {
-      const r = await fetch("https://api.rainviewer.com/public/weather-maps.json");
+      const r = await fetchWithTimeout("https://api.rainviewer.com/public/weather-maps.json", 15000);
       const data = await r.json();
       const past = data.radar && data.radar.past;
       if (!past || !past.length) return;
@@ -2013,11 +2153,13 @@ async function loadRadar() {
   }
   if (!newLayers.length) return;
   // Preload: put every frame on the map at opacity 0 so its tiles fetch
-  // now. Wait until they're loaded (25s cap) before starting the loop.
+  // now. Wait until they're loaded (10s cap, v3.9.35 — the preload
+  // overlap doubles the radar's tile load while it runs, so its
+  // window is kept short) before starting the loop.
   for (const l of newLayers) l.addTo(map);
   await new Promise((resolve) => {
     let n = 0;
-    const timer = setTimeout(resolve, 25000);
+    const timer = setTimeout(resolve, 10000);
     for (const l of newLayers) {
       l.on("load", () => { if (++n >= newLayers.length) { clearTimeout(timer); resolve(); } });
     }
@@ -2249,6 +2391,7 @@ let currentFlight = null;      // the one unsettled flight, if any (settling cle
    a Reports entry — the gate never wedges on tiles. */
 const TILE_WAIT_MS = 4000; // max wait for the target view's tiles after positional arrival
 let flightLogCount = 0;    // "Map: settled on …" entries: the session's first five gated flights
+let preflightSettledKey = null; // v3.9.35: flight key whose arrival the pre-flight line already logged
 function layerTilesReady(layer) {
   if (!layer) return true;
   try {
@@ -2304,6 +2447,25 @@ function settleFlight(flight, how) {
     flight.moveEndHandler = null;
   }
   if (currentFlight === flight) currentFlight = null;
+  const settleModeWords = how === "arrived" ? "arrived"
+    : how === "faded" ? "faded"
+    : how === "tiles" ? "arrived, pictures still loading"
+    : how === "superseded" ? "superseded"
+    : "timed out";
+  // v3.9.35 (settle logging completeness): the boot pre-flight's
+  // settle gets its OWN line. Until now a pre-flight that settled
+  // before the speak gate attached to it (the normal case — the
+  // summary outlasts the flight) settled unlogged, and the first
+  // warning's arrival was only ever recorded by the redundant
+  // second flight the gate then made. A superseded pre-flight is
+  // not logged here: the flight that replaced it logs its own
+  // settle. When the pre-flight did land the arrival, remember
+  // its key so the gate's already-there re-flight (which never
+  // actually moves) does not log the same arrival twice.
+  if (flight.preflight && !flight.gated && how !== "superseded") {
+    try { addReport("Map: pre-flight settled on " + flight.lat.toFixed(1) + ", " + flight.lon.toFixed(1) + " (" + settleModeWords + ")."); } catch (e) {}
+    if (how === "arrived" || how === "faded") preflightSettledKey = flight.key;
+  }
   // Flight settle modes in Reports (v3.9.34, item T5): for the
   // session's first five GATED flights, name where the map settled
   // and how — arrived (position verified, pictures painted), faded
@@ -2311,13 +2473,17 @@ function settleFlight(flight, how) {
   // pictures were still loading at the bound), timed out (the
   // flight's own deadline forced it). One screenshot of Reports
   // now settles how any early-session move actually completed.
-  if (flight.gated && how !== "superseded" && flightLogCount < 5) {
-    flightLogCount++;
-    const modeWords = how === "arrived" ? "arrived"
-      : how === "faded" ? "faded"
-      : how === "tiles" ? "arrived, pictures still loading"
-      : "timed out";
-    try { addReport("Map: settled on " + flight.lat.toFixed(1) + ", " + flight.lon.toFixed(1) + " (" + modeWords + ")."); } catch (e) {}
+  // v3.9.35: "superseded" settles of gated flights are logged
+  // too (still within the first five) — a supersede was the one
+  // settle mode that left no trace, so a screenshot could not
+  // distinguish "the flight never happened" from "it was replaced".
+  if (flight.gated && flightLogCount < 5) {
+    if (flight.alreadyThere && preflightSettledKey === flight.key) {
+      preflightSettledKey = null; // the pre-flight line already told this arrival
+    } else {
+      flightLogCount++;
+      try { addReport("Map: settled on " + flight.lat.toFixed(1) + ", " + flight.lon.toFixed(1) + " (" + settleModeWords + ")."); } catch (e) {}
+    }
   }
   try { flight.resolve(how); } catch (e) {}
 }
@@ -2387,7 +2553,9 @@ function startPresenterFlight(lat, lon, zoom) {
     key: flightKey(lat, lon, targetZoom), lat: lat, lon: lon, zoom: targetZoom,
     dist: dist, settled: false, how: null, resolve: resolveFn, promise: promise,
     deadlineTimer: null, hardTimer: null, timers: [], moveEndHandler: null,
-    tileTimer: null, tileWait: false, gated: false, startedAt: Date.now()
+    tileTimer: null, tileWait: false, gated: false, startedAt: Date.now(),
+    preflight: false, // v3.9.35: the boot pre-flight marks itself (init block)
+    alreadyThere: false // v3.9.35: settled via the on-target shortcut, no move made
   };
   currentFlight = flight;
   const onTarget = () => {
@@ -2428,6 +2596,7 @@ function startPresenterFlight(lat, lon, zoom) {
   // goes through the tile wait — being centered on a place whose
   // pictures have not painted is not arrival.)
   if (onTarget()) {
+    flight.alreadyThere = true;
     flight.timers.push(setTimeout(() => { beginTileWait(flight, "arrived"); }, 0));
     return flight;
   }
@@ -2572,12 +2741,22 @@ function startDriftLeg() {
   if (driftLegTimer) clearTimeout(driftLegTimer);
   driftLegTimer = setTimeout(() => { driftLegActive = false; }, 20000);
 }
+let driftListenersArmed = false;
 function startIdleDrift() {
   if (driftTimer || !map) return;
-  try {
-    map.on("dragstart", () => pauseDrift(5));
-    map.on("zoomstart", () => pauseDrift(5));
-  } catch (e) {}
+  // v3.9.35: the drag/zoom listeners are registered ONCE. Every
+  // hide→show cycle re-runs startIdleDrift (the visibility
+  // handler), and the old code re-registered both listeners every
+  // time — two more map listeners per cycle, unbounded across a
+  // long session (deep-dive #3, A2). Their effect was idempotent
+  // (pause the drift), so it was a slow leak, not a behavior bug.
+  if (!driftListenersArmed) {
+    driftListenersArmed = true;
+    try {
+      map.on("dragstart", () => pauseDrift(5));
+      map.on("zoomstart", () => pauseDrift(5));
+    } catch (e) {}
+  }
   driftTimer = setInterval(() => {
     try {
       if (!driftGatesOpen() || driftLegActive) return;
@@ -2641,6 +2820,20 @@ function scheduleTourNext() {
     // Warm the likely next stop's tiles while this one is read (item 2c).
     const nxtF = feats.find(g => g !== f);
     if (nxtF) { const nc = alertCentroid(nxtF); if (nc) prefetchTilesFor(nc.lat, nc.lon, 7); }
+  } catch (e) {}
+}
+
+/* The banner's neutral state (v3.9.35): hidden and empty —
+   exactly what it shows at boot, before any alert. Location-free
+   reports clear the banner when they start speaking, so it can
+   never keep naming a place the voice has moved on from. */
+function clearThreatBanner() {
+  try {
+    const banner = document.getElementById("threat-banner");
+    if (banner) {
+      banner.textContent = "";
+      banner.style.display = "none";
+    }
   } catch (e) {}
 }
 
@@ -3546,7 +3739,7 @@ function chatterUpdate() {
     // the whole warning again. Checked BEFORE noteNarrated marks it.
     const isRepeat = lastNarratedAt.has(pick.id);
     noteNarrated(pick);
-    queueSpeech(isRepeat ? buildShortAnnouncement(p) : buildAnnouncement(p, pick), 60, c ? { lat: c.lat, lon: c.lon, zoom: 7 } : null, pick.id);
+    queueSpeech(isRepeat ? buildShortAnnouncement(p) : buildAnnouncement(p, pick), 60, c ? { lat: c.lat, lon: c.lon, zoom: 7 } : null, pick.id, p);
   }
 }
 function chatterMode() { return store.get("chatter", "chatty"); }
@@ -3585,7 +3778,7 @@ let pollRenderChanged = true;    // set by processAlerts; gates polygons too
 
 async function pollAlerts() {
   try {
-    const r = await fetch("https://api.weather.gov/alerts/active?status=actual");
+    const r = await fetchWithTimeout("https://api.weather.gov/alerts/active?status=actual", 15000);
     if (!r.ok) throw new Error("bad status");
     const data = await r.json();
     const features = data.features || [];
@@ -3679,7 +3872,7 @@ function drawStormReportIcons(feats) {
 
 async function pollStormReports() {
   try {
-    const r = await fetch("https://mesonet.agron.iastate.edu/geojson/lsr.py");
+    const r = await fetchWithTimeout("https://mesonet.agron.iastate.edu/geojson/lsr.py", 15000);
     if (!r.ok) return;
     const data = await r.json();
     const feats = data.features || [];
@@ -4015,7 +4208,7 @@ function chunkText(text, max) {
 
 async function fetchMesoscaleDiscussions() {
   try {
-    const r = await fetch("https://www.spc.noaa.gov/products/md/");
+    const r = await fetchWithTimeout("https://www.spc.noaa.gov/products/md/", 15000);
     if (!r.ok) return;
     const html = await r.text();
     const nums = new Set();
@@ -4030,7 +4223,7 @@ async function fetchMesoscaleDiscussions() {
       seenMdIds.add(id);
       saveMdIds();
       try {
-        const pr = await fetch("https://www.spc.noaa.gov/products/md/md" + num + ".html");
+        const pr = await fetchWithTimeout("https://www.spc.noaa.gov/products/md/md" + num + ".html", 15000);
         if (!pr.ok) continue;
         const page = await pr.text();
         if (!/MESOSCALE DISCUSSION/i.test(page)) continue;
@@ -4285,7 +4478,14 @@ function onNewStormReport(f) {
   if (text.length > 450) text = text.slice(0, 450) + ".";
   // The presenter flies the radar to the report first, then tells the story.
   const c = alertCentroid(f);
-  queueSpeech(text, 75, c ? { lat: c.lat, lon: c.lon, zoom: 8 } : null);
+  // v3.9.35: storm reports carry a banner payload too, in the
+  // shape setThreatBanner/formatArea read (an event name plus a
+  // "County, ST" area). Until now they carried none, so the
+  // banner kept naming whatever alert had spoken before them —
+  // the Dec 15, 9:27 PM frame (a Virginia storm report over a
+  // settled Virginia map, banner still reading Indiana).
+  const bannerP = { event: "Storm report: " + type, areaDesc: county ? county + ", " + (p.state || "") : (city ? city + ", " + (p.state || "") : "") };
+  queueSpeech(text, 75, c ? { lat: c.lat, lon: c.lon, zoom: 8 } : null, null, bannerP);
 }
 
 /* First poll: learn what's already out there silently (no 400-announcement
@@ -5111,7 +5311,7 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
       const c = alertCentroid(f);
       tourSpokenIds.add(f.id);
       noteNarrated(f);
-      queueSpeech(buildAnnouncement(p, f), 800, c ? { lat: c.lat, lon: c.lon, zoom: 7 } : null);
+      queueSpeech(buildAnnouncement(p, f), 800, c ? { lat: c.lat, lon: c.lon, zoom: 7 } : null, f.id, p);
     }
     // v3.9.33: start the first warning's flight NOW, while the
     // opening summary is still being read — the map is already
@@ -5122,7 +5322,10 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
     // reached the first location before the map did.
     try {
       const firstMove = presenter.queue.find(q => q.move);
-      if (firstMove && map) startPresenterFlight(firstMove.move.lat, firstMove.move.lon, firstMove.move.zoom || 7);
+      if (firstMove && map) {
+        const pf = startPresenterFlight(firstMove.move.lat, firstMove.move.lon, firstMove.move.zoom || 7);
+        if (pf) pf.preflight = true; // its settle is logged under its own line (v3.9.35)
+      }
     } catch (e) {}
     const wis = wisText();
     if (wis) queueSpeech(wis, 800);
