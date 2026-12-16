@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.42";
-const WRT_VERSION_CODE = 100;
+const WRT_VERSION = "3.9.43";
+const WRT_VERSION_CODE = 101;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -2454,14 +2454,16 @@ function iemReachable() {
 
 /* Smooth radar (v3.9.26, extended v3.9.29): a longer, faster loop —
    16 frames (an 80-minute loop) stepping every ~550ms instead of
-   8 frames every 900ms, with an opacity crossfade between frames so
-   the loop flows instead of stepping (see radarAnimTick). The old
-   tuning dated from the Fire TV Stick; the Onn 4K Pro and the Galaxy
-   A17 handle the bigger loop fine. Settings toggle, default on;
-   turning it off restores exactly the old values (8 frames, 900ms —
-   the crossfade and the idle drift are not the toggle's to govern).
-   Read fresh at every radar load and animation start, so a toggle
-   applies on the next load with no rebuild. */
+   8 frames every 900ms, with a full-interval dissolve between
+   frames so the loop flows instead of stepping or flashing (see
+   radarAnimTick; the dissolve replaced the crossfade in v3.9.43).
+   The old tuning dated from the Fire TV Stick; the Onn 4K Pro and
+   the Galaxy A17 handle the bigger loop fine. Settings toggle,
+   default on; turning it off restores exactly the old values
+   (8 frames, 900ms — the dissolve and the idle drift are not the
+   toggle's to govern). Read fresh at every radar load and
+   animation start, so a toggle applies on the next load with no
+   rebuild. */
 function smoothRadar() { return store.get("smooth_radar", "1") === "1"; }
 function radarFrameCount() { return smoothRadar() ? 16 : 8; }
 function radarTickMs() {
@@ -2595,19 +2597,44 @@ async function loadRadarNow() {
 
 /* Radar animation helpers. Named functions so camera moves can pause the
    loop while panning and resume it after. */
-/* Frame crossfade (v3.9.29): the tick used to snap the outgoing frame
-   to 0 and the incoming frame to full in the same instant, so the loop
-   stepped. Now both opacities ramp over ~45% of the tick (about 250ms
-   at the smooth 550ms tick, 400ms at the classic 900ms tick), and the
-   loop flows. Both radar sources share this tick, so the IEM and
-   RainViewer loops crossfade identically. A fade is snapped to its end
-   state before anything else touches opacities (the next tick, a
-   camera-move hold, a hidden tab), so layers never sit half-blended. */
+/* Frame dissolve (v3.9.43, replacing the v3.9.29 crossfade): the
+   crossfade ramped BOTH frames at once — the outgoing down while
+   the incoming rose, over ~45% of the tick — so the composite
+   picture dipped and pulsed once per frame: the flashing Justin
+   reported on Dec 16 ("instead of the flashing colors of the
+   radar can you change it to where it's moving"). Radar frames
+   are still snapshots ~5 minutes apart, so true motion cannot
+   be invented — but the strobing can: now the outgoing frame
+   stays at FULL opacity for the whole interval while the
+   incoming frame fades in ON TOP of it across the ENTIRE frame
+   interval, and only when the fade completes does the outgoing
+   frame hide. At every instant the visible stack is one frame
+   at full opacity, or a dissolving pair whose summed opacity
+   never dips — the picture only ever gains the new frame, so
+   the precipitation reads as slow movement instead of blinking.
+   Both radar sources and both modes (smooth and classic) share
+   this tick, so the dissolve applies to all of them. The
+   incoming frame is lifted to zIndex 11 for the fade — frames
+   share zIndex 10, and DOM order alone would leave a wrapping
+   frame 0 BENEATH the last frame it must cover — and the lift
+   ends when the fade does. A fade is snapped to its end state
+   before anything else touches opacities (the next tick, a
+   camera-move hold, a hidden tab), so layers never sit
+   half-blended. The paint predicate's radar frame stays
+   radarLayers[0]: every flight path parks the animation on
+   frame 0 (holdRadarForMove) before any tile wait begins, so
+   frame 0 is the fully opaque visible frame throughout every
+   gate — a dissolve is never in progress while the predicate
+   is consulted. */
 let radarFadeTimer = null, radarFadeOut = null, radarFadeIn = null;
 function finishRadarFade() {
   if (radarFadeTimer) { clearInterval(radarFadeTimer); radarFadeTimer = null; }
   if (radarFadeOut) { try { radarFadeOut.setOpacity(0); } catch (e) {} radarFadeOut = null; }
-  if (radarFadeIn) { try { radarFadeIn.setOpacity(0.85); } catch (e) {} radarFadeIn = null; }
+  if (radarFadeIn) {
+    try { radarFadeIn.setOpacity(0.85); } catch (e) {}
+    try { radarFadeIn.setZIndex(10); } catch (e) {} // the dissolve's stacking lift ends with the fade
+    radarFadeIn = null;
+  }
 }
 function radarAnimTick() {
   if (!radarLayers.length) return;
@@ -2628,12 +2655,18 @@ function radarAnimTick() {
   radarFadeOut = radarLayers[radarFrameIndex];
   radarFrameIndex = (radarFrameIndex + 1) % span;
   radarFadeIn = radarLayers[radarFrameIndex];
-  const out = radarFadeOut, inn = radarFadeIn;
-  const dur = Math.max(120, Math.floor(radarTickMs() * 0.45));
+  const inn = radarFadeIn;
+  // v3.9.43 dissolve: the outgoing frame is NOT touched — it
+  // holds full opacity beneath for the entire interval — while
+  // the incoming frame, lifted above it, fades in across the
+  // whole tick. finishRadarFade (at p = 1, or snapped by the
+  // next tick / a hold) hides the outgoing and drops the lift.
+  try { inn.setZIndex(11); } catch (e) {}
+  const dur = radarTickMs();
   const t0 = Date.now();
   radarFadeTimer = setInterval(() => {
     const p = Math.min(1, (Date.now() - t0) / dur);
-    try { out.setOpacity(0.85 * (1 - p)); inn.setOpacity(0.85 * p); } catch (e) {}
+    try { inn.setOpacity(0.85 * p); } catch (e) {}
     if (p >= 1) finishRadarFade();
   }, 40);
 }
@@ -4679,7 +4712,10 @@ async function pollStormReports() {
    cover at most 10,000 km2 (a bigger box answers 400), so the app polls
    ONE 0.9 x 0.9 degree box (~9,000 km2) centered on the user, or on the
    map center when no location is known yet. Free allowance is 2,500
-   calls/month; the 30-minute cadence below uses ~1,440. The key is
+   calls/month; the 30-minute cadence below uses ~1,440 for the local
+   box, and v3.9.43 adds a storm-targeted nationwide box on alternate
+   polls (~720 more) under a persisted monthly counter — see the
+   nationwide block below pollTraffic. The key is
    injected at build time from the TOMTOM_KEY repo secret; without it
    the layer never polls. Categories kept: accidents (1), fog (2),
    dangerous conditions (3), rain (4), ice (5), road closures (8),
@@ -4691,6 +4727,7 @@ const TRAFFIC_CATS = {
 };
 let trafficLive = false;
 let trafficFirstPoll = true;
+let trafficPollSeq = 0; // v3.9.43: issued local polls this launch (the storm box rides every second one)
 let trafficLayer = null;
 let trafficLastPollAt = 0;
 let trafficBackoffUntil = 0;
@@ -4780,8 +4817,9 @@ function trafficHeadline(inc) {
 
 /* Full announcement: what it is, which road, from where to where, how
    far from the listener (or from the map center when no location is
-   known), and the delay when TomTom reports one of a minute or more.
-   The delay field arrives in seconds. */
+   known), WHY when a reason is known (v3.9.43, see
+   trafficReasonSentence), and the delay when TomTom reports one of a
+   minute or more. The delay field arrives in seconds. */
 function trafficAnnounceText(n, ref) {
   const p = n.inc.properties || {};
   let text = "Traffic hazard: " + trafficHeadline(n.inc);
@@ -4792,10 +4830,116 @@ function trafficAnnounceText(n, ref) {
   text += ", about " + Math.max(1, Math.round(n.mi)) + " miles " +
     compassDir(ref.lat, ref.lon, n.pt.lat, n.pt.lon) +
     (ref.isUser ? " of you" : " of the map center");
+  const reason = trafficReasonSentence(n.inc, n.pt, null);
+  if (reason) text += ". " + reason;
   if (p.delay && p.delay >= 60) {
     text += ". Expect about " + Math.round(p.delay / 60) + " minutes of delay";
   }
   return text + ".";
+}
+
+/* ============ Traffic reasons (v3.9.43) ============
+   Justin, Dec 16: the traffic reports "just say the roads are
+   closed but don't give a reason why." A reason is spoken only
+   when one is actually known, in strict priority order:
+   1. FEED REASON — TomTom's events carry {code, description}.
+      The headline (trafficHeadline) already speaks events[0]'s
+      description when it says more than the category label, so a
+      cause riding there is never repeated. A cause-bearing LATER
+      event (events[0] generic, a later one specific — real feeds
+      do this) is appended verbatim as its own sentence. A
+      description is cause-bearing ("informative") when it is not
+      merely the generic state word for the category: the bare
+      state words below, and the category label itself, add
+      nothing beyond what the headline already said. The feed's
+      own wording is spoken as-is; nothing is paraphrased into
+      new facts.
+   2. WEATHER CONTEXT — no feed reason, but the incident point
+      falls inside an active road-relevant WARNING the app holds:
+      an association sentence ("That area is under a flood
+      warning right now"), never phrased as the proven cause.
+      Containment is the real point-in-polygon test when the
+      alert has geometry. When the caller supplies the alert that
+      discovered the incident (the nationwide storm path) and that
+      alert has no geometry, the sentence stays honest at state
+      resolution ("That part of Colorado is under a winter storm
+      warning right now"). The local path passes no discovering
+      alert, so local incidents get polygon context only.
+   3. NEITHER — the text stays exactly as plain as before. No
+      reason is ever invented. */
+const TRAFFIC_GENERIC_DESCS = new Set([
+  "closed", "open", "road closed", "closed road", "slow traffic",
+  "queuing traffic", "stationary traffic", "traffic flowing freely"
+]);
+function trafficDescInformative(desc, cat) {
+  const d = String(desc || "").trim().toLowerCase();
+  if (!d) return false;
+  if (TRAFFIC_GENERIC_DESCS.has(d)) return false;
+  if (d === (TRAFFIC_CATS[cat] || "")) return false;
+  return true;
+}
+/* Road-relevant warning classes for the context sentence — the
+   same family the storm-box ranking prefers. */
+const TRAFFIC_CONTEXT_EVENT = /flash flood|flood|winter storm|ice storm|blizzard|snow squall|high wind|tornado|hurricane|tropical storm|winter weather|freezing rain|dust storm/i;
+function trafficReasonSentence(inc, pt, ctxAlert) {
+  try {
+    const p = (inc && inc.properties) || {};
+    const cat = p.iconCategory;
+    const evs = Array.isArray(p.events) ? p.events : [];
+    // 1) feed reason. events[0] informative => the headline is
+    // already speaking it; never say the same cause twice.
+    if (evs.length && trafficDescInformative((evs[0] || {}).description, cat)) return "";
+    for (let i = 1; i < evs.length; i++) {
+      const d = String((evs[i] || {}).description || "").trim();
+      if (trafficDescInformative(d, cat)) return d.charAt(0).toUpperCase() + d.slice(1);
+    }
+    // 2) weather context: polygon containment first (any caller),
+    // then the discovering alert at state resolution (nationwide).
+    if (pt && typeof currentFeatures !== "undefined" && currentFeatures) {
+      let best = null;
+      for (const f of currentFeatures) {
+        const fp = (f && f.properties) || {};
+        const ev = String(fp.event || "");
+        if (!/warning/i.test(ev) || !TRAFFIC_CONTEXT_EVENT.test(ev)) continue;
+        if (f.geometry && typeof pointInGeom === "function" && pointInGeom(pt.lon, pt.lat, f.geometry)) {
+          const s = scoreAlert(fp);
+          if (!best || s > best.score) best = { score: s, event: ev };
+        }
+      }
+      if (best) return "That area is under a " + best.event.toLowerCase() + " right now";
+    }
+    if (ctxAlert) {
+      const cp = (ctxAlert && ctxAlert.properties) || {};
+      const ev = String(cp.event || "");
+      if (/warning/i.test(ev) && TRAFFIC_CONTEXT_EVENT.test(ev)) {
+        const name = alertStateName(ctxAlert);
+        if (name) return "That part of " + name + " is under a " + ev.toLowerCase() + " right now";
+      }
+    }
+  } catch (e) {}
+  return "";
+}
+
+/* The alert's state, resolved the way alertMove resolves its
+   center: the first UGC zone's state prefix, else a state code in
+   areaDesc — and the full state name for spoken/banner text.
+   Null when neither resolves (marine zones stay nameless). */
+function alertStateCode(f) {
+  try {
+    const p = (f && f.properties) || {};
+    const ugc = p.geocode && p.geocode.UGC;
+    if (ugc && ugc.length) {
+      const st = String(ugc[0]).slice(0, 2).toUpperCase();
+      if (STATE_CENTERS[st]) return st;
+    }
+    const m = String(p.areaDesc || "").match(/\b([A-Z]{2})\b/);
+    if (m && STATE_CENTERS[m[1]]) return m[1];
+  } catch (e) {}
+  return null;
+}
+function alertStateName(f) {
+  const c = alertStateCode(f);
+  return c ? (STATE_NAMES[c] || null) : null;
 }
 
 function trafficId(inc) {
@@ -4847,6 +4991,7 @@ async function pollTraffic() {
   else if (map) { const c = map.getCenter(); ref = { lat: c.lat, lon: c.lng, isUser: false }; }
   if (!ref) return;
   trafficLastPollAt = now;
+  trafficPollSeq++; // v3.9.43: issued-poll count — the storm box rides every second one
   // ONE 0.9 x 0.9 degree box (~9,000 km2) — TomTom's per-request cap is
   // 10,000 km2. No style/zoom params: they draw a 403 (see block header).
   const bbox = trafficBbox(ref.lat, ref.lon, 0.45);
@@ -4856,6 +5001,7 @@ async function pollTraffic() {
     "&language=en-US&timeValidityFilter=present" +
     "&key=" + encodeURIComponent(TOMTOM_KEY);
   try {
+    noteTrafficCall(); // v3.9.43: every issued incidentDetails call counts against the month
     const r = await fetch(url);
     if (r.status === 429) {
       // Free-allowance limit: back off to an hourly rhythm until a poll
@@ -4920,35 +5066,310 @@ async function pollTraffic() {
       if (!liveIds.has(id)) seenTrafficIds.delete(id);
     }
     saveTrafficIds();
-    if (isQuietHours()) return;
-    fresh.sort((a, b) => trafficRank(a) - trafficRank(b) ||
-      (((b.inc.properties || {}).delay) || 0) - (((a.inc.properties || {}).delay) || 0) ||
-      a.mi - b.mi);
-    // Score 45: below every weather warning (scoreAlert starts warnings
-    // at 50 on severity alone, before bonuses) and below the tour (60),
-    // storm reports (75) and the national readout (55) — traffic fills
-    // gaps in the stream, it never jumps the weather queue.
-    for (const n of fresh.slice(0, 4)) {
-      // v3.9.38: street-level zoom (14), like the roundup — Justin:
-      // a traffic report should land on the street it names, not a
-      // regional view (the breaking move used zoom 9 until now).
-      queueSpeech(trafficAnnounceText(n, ref), 45, { lat: n.pt.lat, lon: n.pt.lon, zoom: 14 });
-      // v3.9.37: remember when this incident was announced breaking,
-      // so the roundup's due rule can hold off on its heels (see
-      // trafficRoundupDue). Stale entries are pruned here, on the
-      // poll cadence that creates them.
-      trafficBreakingAt.set(trafficId(n.inc), now);
-      // v3.9.40: this incident flies at zoom 14 the moment it is
-      // queued — warm its street-level tiles now too, in case it
-      // is not the poll's top incident.
-      warmTrafficIncident(n);
-      for (const [bid, bt] of [...trafficBreakingAt]) {
-        if (now - bt > 6 * 60 * 60 * 1000) trafficBreakingAt.delete(bid);
+    // v3.9.43: the quiet-hours rule still mutes ONLY the breaking
+    // announcements — it is a wrap now, not a return, because the
+    // nationwide storm poll below is not quiet-hours business
+    // (its items are tour-level, like the roundup).
+    if (!isQuietHours()) {
+      fresh.sort((a, b) => trafficRank(a) - trafficRank(b) ||
+        (((b.inc.properties || {}).delay) || 0) - (((a.inc.properties || {}).delay) || 0) ||
+        a.mi - b.mi);
+      // Score 45: below every weather warning (scoreAlert starts warnings
+      // at 50 on severity alone, before bonuses) and below the tour (60),
+      // storm reports (75) and the national readout (55) — traffic fills
+      // gaps in the stream, it never jumps the weather queue.
+      for (const n of fresh.slice(0, 4)) {
+        // v3.9.38: street-level zoom (14), like the roundup — Justin:
+        // a traffic report should land on the street it names, not a
+        // regional view (the breaking move used zoom 9 until now).
+        queueSpeech(trafficAnnounceText(n, ref), 45, { lat: n.pt.lat, lon: n.pt.lon, zoom: 14 });
+        // v3.9.37: remember when this incident was announced breaking,
+        // so the roundup's due rule can hold off on its heels (see
+        // trafficRoundupDue). Stale entries are pruned here, on the
+        // poll cadence that creates them.
+        trafficBreakingAt.set(trafficId(n.inc), now);
+        // v3.9.40: this incident flies at zoom 14 the moment it is
+        // queued — warm its street-level tiles now too, in case it
+        // is not the poll's top incident.
+        warmTrafficIncident(n);
+        for (const [bid, bt] of [...trafficBreakingAt]) {
+          if (now - bt > 6 * 60 * 60 * 1000) trafficBreakingAt.delete(bid);
+        }
       }
     }
+    // v3.9.43: on every second issued poll, one storm box checks
+    // the worst weather area in the country (see pollStormTraffic).
+    // It has its own error handling and never throws into this
+    // poll's catch.
+    if (trafficPollSeq % 2 === 0) await pollStormTraffic();
   } catch (e) {
     addTrafficReport("Traffic: the traffic check failed — no connection.");
   }
+}
+
+/* ============ Nationwide storm traffic (v3.9.43) ============
+   Justin, Dec 16: "not just traffic alerts for my area but
+   around the United States especially if it's due to weather."
+   Blanket nationwide coverage is not possible on the free
+   allowance — one incidentDetails box covers at most ~9,000 km2
+   and the allowance is 2,500 calls a month — so the checks AIM
+   at the weather: on every second issued local poll, ONE extra
+   box (same size, same request discipline) is centered on the
+   most severe active weather area in the country, chosen from
+   the alerts the app already holds. Weather-caused road chaos
+   happens where the bad weather is; that is where the box goes.
+
+   AREA RANKING (stormAreaCandidates): tier first — warnings (2)
+   above watches (1) above advisories/statements (0); within a
+   tier, road-weather classes first (winter storm, ice storm,
+   blizzard, snow squall, flood/flash flood, high wind, tornado,
+   severe thunderstorm, hurricane/tropical storm, dust storm,
+   dense fog, winter weather, freezing rain); scoreAlert breaks
+   the remaining ties. Only alerts with a resolvable center
+   (alertMove) are candidates, and if the top candidate is
+   neither a watch-or-better nor a road-weather product, there
+   is nothing storm-worthy and the box is skipped. ROTATION: the
+   last box's center persists (traffic_storm_box); each storm
+   poll takes the highest-ranked area MORE than 50 miles from
+   the previous box when one exists, so consecutive storm polls
+   alternate between the country's two worst areas instead of
+   re-checking one — otherwise it takes the top area.
+
+   QUOTA: every issued incidentDetails call (local and storm)
+   increments a persisted month-stamped counter
+   (traffic_calls). Steady state is local 48/day + storm 24/day
+   ≈ 2,160/month, inside the 2,500 allowance; the storm box —
+   never the local box — is skipped once the month's count
+   passes 2,300, keeping headroom for boot-poll anomalies.
+
+   ANNOUNCEMENTS: significant incidents only — closures (8),
+   the weather categories (2, 3, 4, 5, 10, 11), and accidents
+   (1) with a delay of 15 minutes or more. Each is an individual
+   located item at score 60 (tour level: it interleaves with
+   the weather, never jumps it; not breaking, and NOT muted by
+   quiet hours — the roundup's treatment), with a street-level
+   move built exactly like the breaking path's, a banner naming
+   the road and state, the presenter's dedupe key, and the same
+   tile pre-warm. The spoken frame names the STATE (from the
+   discovering alert), never "miles from you" — see
+   trafficNationText. At most 2 announcements per storm poll:
+   when the box rotates onto a fresh area, its pre-existing
+   picture is news, but it is not a backlog blast.
+
+   DEDUPE / CHANGE: announced and seeded ids join the shared
+   persisted seen set (traffic_seen), and a persisted
+   per-incident fingerprint map (traffic_storm_fp: category +
+   event descriptions + delay band + from/to) is the storm
+   path's memory: an incident speaks when it has no record or
+   its fingerprint has materially changed — exactly once per
+   change, the v3.9.42 change-only rule. The first storm poll
+   of every launch seeds silently (the local path's live-start
+   rule), so opening the app never replays a nationwide backlog.
+   Storm incidents never touch the local picture (lastTrafficNear,
+   the icons, the roundup) and never mark trafficBreakingAt —
+   they are not breaking news and must not hold the roundup off. */
+let trafficStormFirstPoll = true;
+const TRAFFIC_MONTHLY_STORM_CEILING = 2300;
+const trafficStormSeen = new Map(); // incident id -> spoken-content fingerprint
+try {
+  const savedStorm = JSON.parse(store.get("traffic_storm_fp", "{}") || "{}");
+  if (savedStorm && typeof savedStorm === "object") {
+    for (const id of Object.keys(savedStorm)) {
+      if (typeof savedStorm[id] === "string") trafficStormSeen.set(id, savedStorm[id]);
+    }
+  }
+} catch (e) {}
+function saveTrafficStormSeen() {
+  try {
+    while (trafficStormSeen.size > 300) {
+      const oldest = trafficStormSeen.keys().next().value;
+      if (oldest === undefined) break;
+      trafficStormSeen.delete(oldest);
+    }
+    const obj = {};
+    for (const [id, fp] of trafficStormSeen) obj[id] = fp;
+    store.set("traffic_storm_fp", JSON.stringify(obj));
+  } catch (e) {}
+}
+function trafficMonthKey() {
+  // "YYYY-MM" from the ISO stamp — one code path everywhere.
+  try { return new Date().toISOString().slice(0, 7); } catch (e) { return ""; }
+}
+function trafficCallCount() {
+  try {
+    const raw = JSON.parse(store.get("traffic_calls", "{}") || "{}");
+    if (raw && raw.month === trafficMonthKey() && typeof raw.count === "number") return raw.count;
+  } catch (e) {}
+  return 0;
+}
+function noteTrafficCall() {
+  try {
+    store.set("traffic_calls", JSON.stringify({ month: trafficMonthKey(), count: trafficCallCount() + 1 }));
+  } catch (e) {}
+}
+function lastStormBox() {
+  try {
+    const raw = JSON.parse(store.get("traffic_storm_box", "null") || "null");
+    if (raw && isFinite(raw.lat) && isFinite(raw.lon)) return { lat: raw.lat, lon: raw.lon };
+  } catch (e) {}
+  return null;
+}
+function saveStormBox(lat, lon) {
+  try { store.set("traffic_storm_box", JSON.stringify({ lat: lat, lon: lon, at: Date.now() })); } catch (e) {}
+}
+
+const STORM_ROAD_EVENT = /winter storm|ice storm|blizzard|snow squall|flash flood|flood|high wind|tornado|severe thunderstorm|hurricane|tropical storm|dust storm|dense fog|winter weather|freezing rain/i;
+function stormAreaCandidates() {
+  const out = [];
+  if (typeof currentFeatures === "undefined" || !currentFeatures) return out;
+  for (const f of currentFeatures) {
+    const mv = alertMove(f, 7);
+    if (!mv) continue;
+    const p = (f && f.properties) || {};
+    const ev = String(p.event || "");
+    const tier = /warning/i.test(ev) ? 2 : /watch/i.test(ev) ? 1 : 0;
+    out.push({ f: f, lat: mv.lat, lon: mv.lon, tier: tier,
+               road: STORM_ROAD_EVENT.test(ev) ? 1 : 0, score: scoreAlert(p) });
+  }
+  out.sort((a, b) => (b.tier - a.tier) || (b.road - a.road) || (b.score - a.score));
+  return out;
+}
+
+const TRAFFIC_STORM_WEATHER_CATS = { 2: 1, 3: 1, 4: 1, 5: 1, 10: 1, 11: 1 };
+function trafficStormSignificant(inc) {
+  const p = (inc && inc.properties) || {};
+  const cat = p.iconCategory;
+  if (cat === 8) return true; // closures
+  if (TRAFFIC_STORM_WEATHER_CATS[cat]) return true; // weather categories
+  if (cat === 1 && p.delay && p.delay >= 900) return true; // accidents, 15+ minutes of delay
+  return false;
+}
+
+/* The storm path's change fingerprint: category + the feed's
+   event descriptions + a coarse delay band + the from/to span.
+   Bookkeeping churn (report counts, timestamps) is excluded —
+   the same discipline as the alert fingerprints. */
+function trafficIncidentFingerprint(inc) {
+  const p = (inc && inc.properties) || {};
+  const descs = (Array.isArray(p.events) ? p.events : [])
+    .map(e => String((e && e.description) || "").trim()).filter(Boolean).sort().join("~");
+  const d = p.delay;
+  const band = (d == null || !isFinite(d)) ? "n" : d < 300 ? "a" : d < 900 ? "b" : d < 1800 ? "c" : "d";
+  return fnvHash([p.iconCategory || "", descs, band, p.from || "", p.to || ""].join("\u0001")).toString(16);
+}
+
+/* The nationwide spoken frame: what it is, which road, from
+   where to where, and IN WHICH STATE — never a distance from
+   the listener (the incident may be two thousand miles away).
+   The reason machinery is shared with the local text; the
+   discovering alert rides along for the state-level context
+   sentence. */
+function trafficNationText(n, stateName, ctxAlert) {
+  const p = n.inc.properties || {};
+  let text = "Traffic hazard: " + trafficHeadline(n.inc);
+  const roads = ((p.roadNumbers || []).filter(Boolean)).slice(0, 2);
+  if (roads.length) text += " on " + roads.join(" and ");
+  if (p.from && p.to) text += ", from " + p.from + " to " + p.to;
+  else if (p.from) text += ", near " + p.from;
+  if (stateName) text += ", in " + stateName;
+  const reason = trafficReasonSentence(n.inc, n.pt, ctxAlert || null);
+  if (reason) text += ". " + reason;
+  if (p.delay && p.delay >= 60) {
+    text += ". Expect about " + Math.round(p.delay / 60) + " minutes of delay";
+  }
+  return text + ".";
+}
+
+/* The banner label for a nationwide item: category, road, state
+   ("Road closure on I-70 in Colorado") — carried as the banner
+   payload's event, the shape setThreatBanner speaks. */
+function trafficBannerLabel(inc, stateName) {
+  const p = (inc && inc.properties) || {};
+  const label = TRAFFIC_CATS[p.iconCategory] || "hazard";
+  let s = label.charAt(0).toUpperCase() + label.slice(1);
+  const roads = ((p.roadNumbers || []).filter(Boolean)).slice(0, 2);
+  if (roads.length) s += " on " + roads.join(" and ");
+  if (stateName) s += " in " + stateName;
+  return s;
+}
+
+async function pollStormTraffic() {
+  try {
+    // Quota guard: the storm box yields first — the local box
+    // always runs, and 2,300 leaves headroom under the 2,500
+    // free allowance for boot-poll anomalies.
+    if (trafficCallCount() > TRAFFIC_MONTHLY_STORM_CEILING) return;
+    const cands = stormAreaCandidates();
+    if (!cands.length) return;
+    const top = cands[0];
+    if (top.tier < 1 && !top.road) return; // nothing storm-worthy on top — skip the box
+    let pick = top;
+    const last = lastStormBox();
+    if (last) {
+      const alt = cands.find(c => distanceMiles(last.lat, last.lon, c.lat, c.lon) > 50);
+      if (alt) pick = alt;
+    }
+    saveStormBox(pick.lat, pick.lon);
+    const bbox = trafficBbox(pick.lat, pick.lon, 0.45);
+    const fields = "{incidents{type,geometry{type,coordinates},properties{id,iconCategory,magnitudeOfDelay,events{description,code,iconCategory},startTime,endTime,from,to,length,delay,roadNumbers,timeValidity,probabilityOfOccurrence,numberOfReports,lastReportTime}}}";
+    const url = "https://api.tomtom.com/traffic/services/5/incidentDetails?bbox=" + bbox +
+      "&fields=" + encodeURIComponent(fields) +
+      "&language=en-US&timeValidityFilter=present" +
+      "&key=" + encodeURIComponent(TOMTOM_KEY);
+    noteTrafficCall();
+    const r = await fetch(url);
+    if (r.status === 429) {
+      // The month's allowance is straining: back every traffic
+      // check off for an hour, exactly as a local 429 does.
+      trafficBackoffUntil = Date.now() + 60 * 60 * 1000;
+      addTrafficReport("Traffic: TomTom asked the app to slow down (rate limit). Traffic checks pause for an hour.");
+      return;
+    }
+    if (!r.ok) return;
+    const data = await r.json();
+    const incidents = (data.incidents || []).filter(function (i) {
+      return TRAFFIC_CATS[(i.properties || {}).iconCategory] !== undefined;
+    });
+    const stateName = alertStateName(pick.f);
+    const sig = [];
+    for (const inc of incidents) {
+      if (!trafficStormSignificant(inc)) continue;
+      const pt = trafficPoint(inc);
+      if (!pt) continue;
+      sig.push({ inc: inc, pt: pt, mi: 0 });
+    }
+    sig.sort((a, b) => trafficRank(a) - trafficRank(b) ||
+      (((b.inc.properties || {}).delay) || 0) - (((a.inc.properties || {}).delay) || 0));
+    if (trafficStormFirstPoll) {
+      // Live-start rule, mirrored: the first storm poll of a
+      // launch only records the picture — fingerprints and the
+      // shared seen set — and announces nothing.
+      trafficStormFirstPoll = false;
+      for (const n of sig) {
+        const id = trafficId(n.inc);
+        if (!trafficStormSeen.has(id)) trafficStormSeen.set(id, trafficIncidentFingerprint(n.inc));
+        seenTrafficIds.add(id);
+      }
+      saveTrafficStormSeen();
+      saveTrafficIds();
+      return;
+    }
+    let announced = 0;
+    for (const n of sig) {
+      if (announced >= 2) break; // per-poll cap: a rotated-to area is news, not a blast
+      const id = trafficId(n.inc);
+      const fp = trafficIncidentFingerprint(n.inc);
+      if (trafficStormSeen.get(id) === fp) continue; // spoken already, unchanged
+      trafficStormSeen.set(id, fp);
+      seenTrafficIds.add(id);
+      queueSpeech(trafficNationText(n, stateName, pick.f), 60,
+        { lat: n.pt.lat, lon: n.pt.lon, zoom: 14 }, null,
+        { event: trafficBannerLabel(n.inc, stateName) }, "nation-traffic:" + id);
+      warmTrafficIncident(n); // the street-level pre-warm, same as the breaking path
+      announced++;
+    }
+    if (announced) { saveTrafficStormSeen(); saveTrafficIds(); }
+  } catch (e) {}
 }
 
 /* ============ Traffic roundup (v3.9.37) ============
@@ -6382,7 +6803,7 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
   pollTraffic();
   setTimeout(pollTraffic, 30000); // location may arrive late
 setInterval(pollAlerts, 60000);
-setInterval(pollTraffic, 30 * 60 * 1000); // TomTom traffic: 30-min cadence ≈ 1,440 calls/month, inside the 2,500 free allowance
+setInterval(pollTraffic, 30 * 60 * 1000); // TomTom traffic: 30-min cadence ≈ 1,440 local calls/month, plus the v3.9.43 storm box on alternate polls — ~2,160 total, inside the 2,500 free allowance
 setInterval(chatterUpdate, 180000);
 setInterval(fetchMesoscaleDiscussions, 10 * 60 * 1000); // SPC forecaster discussions
 setTimeout(fetchMesoscaleDiscussions, 90000); // MD check after startup settles
