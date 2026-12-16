@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.33";
-const WRT_VERSION_CODE = 91;
+const WRT_VERSION = "3.9.34";
+const WRT_VERSION_CODE = 92;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1062,7 +1062,7 @@ const presenter = {
      alertId (optional): the NWS alert this narration belongs to — the
      pump drops the item silently if that alert has left the active
      feed by the time it reaches the front (live edge, v3.9.28). */
-  add(text, move, score, alertId) {
+  add(text, move, score, alertId, bannerProps) {
     if (!voice.enabled || !text) return;
     score = score || 50;
     if (score >= 900) {
@@ -1070,7 +1070,7 @@ const presenter = {
       // news — a warning jumping in no longer kills a report mid-sentence.
       const resume = this.currentItem;
       this.clear();
-      this.queue.unshift({ text, move: move || null, score, alertId: alertId || null });
+      this.queue.unshift({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null });
       // v3.9.30 (item 5): a parked item is a report that was cut off
       // mid-sentence and is owed a full restart — flag it so the queue
       // truncation below can never silently drop it (as the lowest
@@ -1080,7 +1080,7 @@ const presenter = {
       this.pump();
       return;
     }
-    this.queue.push({ text, move: move || null, score, alertId: alertId || null });
+    this.queue.push({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null });
     this.queue.sort((a, b) => b.score - a.score);
     // Don't go stale: cap the queue at 8, dropping the lowest-scored
     // ordinary items first — parked items are exempt (see above).
@@ -1095,8 +1095,8 @@ const presenter = {
     this.pump();
   },
 
-  urgent(text, move, alertId) {
-    this.add(text, move, 950, alertId);
+  urgent(text, move, alertId, bannerProps) {
+    this.add(text, move, 950, alertId, bannerProps);
   },
 
   clear() {
@@ -1170,6 +1170,17 @@ const presenter = {
         this.next(); return;
       }
       this.currentId = id;
+      // The LIVE banner switches NOW — at speech start, never
+      // earlier (v3.9.34, item T1). It used to switch when the item
+      // was QUEUED (scheduleTourNext / onNewAlert), which is a full
+      // gate — or, for a queued breaking alert, a whole report —
+      // before the voice reached it: on Dec 15 at 9:03 PM the banner
+      // already named Kentucky while the map and the voice were
+      // still on the Northeast stop, and the banner is also the
+      // aria-live region, so TalkBack announced Kentucky early too.
+      // An item carries its banner payload from its producer; the
+      // banner changes only when that item's voice actually starts.
+      if (item.bannerProps) { try { setThreatBanner(item.bannerProps); } catch (e) {} }
       this.currentPid = pidForPageId(id);
       this.currentSpokeAt = Date.now();
       this.phase = "speaking";
@@ -1179,9 +1190,10 @@ const presenter = {
       // so its flight lands on loaded imagery (v3.9.28, item 2c).
       const nxtStop = this.queue[0];
       if (nxtStop && nxtStop.move) prefetchTilesFor(nxtStop.move.lat, nxtStop.move.lon, nxtStop.move.zoom || 7);
-      // Head-start watcher (v3.9.32, item 3): while this report is
-      // still being read, begin the next stop's flight early so the
-      // map has arrived by the time this report ends.
+      // Head-start tile warming (v3.9.32, camera removed v3.9.34):
+      // while this report is read, warm the next stop's tiles so
+      // its flight lands on loaded imagery. The camera itself never
+      // leaves this report's location early — see armHeadStart.
       this.armHeadStart(item);
       // Lost-callback safeguard (v3.9.33, reconciled): the native
       // side reports real utterance completion, so this timer should
@@ -1212,11 +1224,13 @@ const presenter = {
       }
     };
     if (item.move && map) {
-      // Speak gate (v3.9.33): the voice starts when the map has
-      // VERIFIABLY arrived — the flight promise resolves "arrived"
-      // only when the map's real center sits on this report's
-      // location (see startPresenterFlight), or "timeout" when the
-      // flight's own deadline forced it (Reports says so). The gate
+      // Speak gate (v3.9.33, visible arrival v3.9.34): the voice
+      // starts when the map has VERIFIABLY arrived — the flight
+      // promise resolves "arrived" only when the map's real center
+      // sits on this report's location AND that view's tiles have
+      // painted (see startPresenterFlight / beginTileWait), or
+      // "timeout"/"tiles" when a bound forced it (Reports says so).
+      // The gate
       // holds a token: next()/clear() cancel it, and a cancelled
       // gate NEVER speaks — in v3.9.32 a gate item discarded by a
       // stray utterance callback could still speak later when its
@@ -1226,13 +1240,16 @@ const presenter = {
       this.phaseSince = Date.now();
       const token = { cancelled: false };
       this.gateToken = token;
-      // Head start: a flight for this exact stop may already be in
-      // the air, begun while the previous report was being read.
-      // Ride it instead of starting over; a flight for a different
-      // (superseded) stop is replaced inside startPresenterFlight.
+      // A flight for this exact stop may already be in the air —
+      // since v3.9.34 the only pre-started flight is the boot
+      // pre-flight (the head-start camera move is gone; tiles are
+      // warmed instead). Ride it instead of starting over; a flight
+      // for a different (superseded) stop is replaced inside
+      // startPresenterFlight.
       const key = flightKey(item.move.lat, item.move.lon, item.move.zoom || 7);
       let flight = (currentFlight && currentFlight.key === key) ? currentFlight : null;
       if (!flight) flight = startPresenterFlight(item.move.lat, item.move.lon, item.move.zoom || 7);
+      if (flight) flight.gated = true; // its settle mode is one of the session's logged flights (v3.9.34)
       if (!flight || !flight.promise) { speakNow(); return; }
       flight.promise.then(() => {
         if (token.cancelled) return; // discarded while gated: stay silent, forever
@@ -1427,18 +1444,32 @@ const presenter = {
     } catch (e) {}
   },
 
-  /* Head-start flights (v3.9.32, item 3): while the current report is
-     still being read, start the NEXT stop's flight early enough that
-     the map lands as the report ends — the pause between reports no
-     longer includes the travel time. The trigger uses the speech-rate
-     figure the settle logic is built on: real speech runs ~80ms per
-     character (settleThenNext's maxWait uses 800ms/char, documented
-     there as ~10x real duration). The estimate only decides WHEN to
-     start the camera; it can never start, delay, or cut speech —
-     pump() still gates the next report on the flight's real arrival
-     (item 1), so a wrong estimate costs a few seconds of early or
-     late camera, never a mistimed report. The 4s margin absorbs
-     estimate error and the 2s poll granularity. */
+  /* Head-start TILE warming (v3.9.32, item 3 — camera removed in
+     v3.9.34, item T3): while the current report is still being read,
+     warm the NEXT stop's tiles so its flight, when it comes, lands
+     on loaded imagery. v3.9.32 also started the next stop's FLIGHT
+     early (when estimated remaining speech fell below the flight
+     time + 4s): the camera then left the current report's location
+     up to ~9s before that report ended — and because the estimate
+     runs at 80ms/char while the app's real delivery runs
+     ~84–94ms/char, the error grew with report length (~10s early on
+     a 1,000-char report, the map parked on the NEXT place for the
+     whole tail of the current one). A camera that departs early and
+     a camera that arrives late are the same complaint from the
+     viewer's seat — the map disagrees with the voice — so the
+     camera now NEVER leaves a location before its report ends.
+     What is kept is the part that was free: tile warming on the
+     same trigger (estimated remaining speech vs the move's
+     duration + 4s), which is also what makes the v3.9.34 tile wait
+     at the next gate usually measure zero. The one deliberate
+     exception is the boot pre-flight in the init block: it starts
+     the first warning's flight while the OPENING SUMMARY is read —
+     the summary has no location of its own, so no located report
+     is ever abandoned mid-read. The trade-off, stated plainly:
+     between two located reports the listener now hears the travel
+     time (flight + tile wait, typically ~1–3s with warmed tiles,
+     bounded by the flight deadline + TILE_WAIT_MS) instead of the
+     map sneaking away early. */
   armHeadStart(item) {
     this.disarmHeadStart();
     if (!item || !item.text) return;
@@ -1448,15 +1479,10 @@ const presenter = {
       try {
         if (!this.busy || this.currentItem !== item) { this.disarmHeadStart(); return; }
         const nxt = this.queue[0];
-        if (!nxt || !nxt.move || !map) return; // nothing to fly to yet — keep watching
-        const key = flightKey(nxt.move.lat, nxt.move.lon, nxt.move.zoom || 7);
-        if (currentFlight) {
-          if (currentFlight.key === key) { this.disarmHeadStart(); return; } // already coming, or landed
-          return; // another move is in the air — never fight it
-        }
+        if (!nxt || !nxt.move || !map) return; // nothing to warm yet — keep watching
         const remainingMs = estMs - (Date.now() - startedAt);
         if (remainingMs <= presenterMoveMs(nxt.move.lat, nxt.move.lon, nxt.move.zoom || 7) + 4000) {
-          startPresenterFlight(nxt.move.lat, nxt.move.lon, nxt.move.zoom || 7);
+          prefetchTilesFor(nxt.move.lat, nxt.move.lon, nxt.move.zoom || 7);
           this.disarmHeadStart();
         }
       } catch (e) { this.disarmHeadStart(); }
@@ -1623,9 +1649,12 @@ function stopMusic() {
 }
 
 /* Queue speech. Higher score = sooner. 900+ interrupts what's playing.
-   move is optional {lat, lon, zoom} — the radar flies there first. */
-function queueSpeech(text, score, move, alertId) {
-  presenter.add(text, move || null, score || 50, alertId);
+   move is optional {lat, lon, zoom} — the radar flies there first.
+   bannerProps (optional) is the alert properties object the LIVE
+   banner should name — it is shown when this item actually starts
+   speaking, never when it is queued (v3.9.34, item T1). */
+function queueSpeech(text, score, move, alertId, bannerProps) {
+  presenter.add(text, move || null, score || 50, alertId, bannerProps);
 }
 
 function repeatLast() {
@@ -1729,6 +1758,10 @@ const BASE_TILE_TEMPLATE = "https://server.arcgisonline.com/ArcGIS/rest/services
 const LABEL_TILE_TEMPLATE = "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}";
 const TRANSPORT_TILE_TEMPLATE = "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}";
 let radarTileTemplate = ""; // set by loadRadar() for the current frame set
+/* The three always-on tile layers, kept as references so the speak
+   gate can ask whether the target view's tiles have actually painted
+   (visible arrival, v3.9.34 — see viewTilesReady). */
+let baseTileLayer = null, transportTileLayer = null, labelTileLayer = null;
 
 function initMap() {
   if (typeof L === "undefined") {
@@ -1744,15 +1777,15 @@ function initMap() {
   document.getElementById("radar-map").setAttribute("tabindex", "-1");
   // Satellite imagery base (the TV-weather look) with city labels on top,
   // so the map looks like real earth instead of a cartoon.
-  L.tileLayer(BASE_TILE_TEMPLATE, {
+  baseTileLayer = L.tileLayer(BASE_TILE_TEMPLATE, {
     maxZoom: 12, attribution: "Imagery: Esri World Imagery",
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
-  L.tileLayer(TRANSPORT_TILE_TEMPLATE, {
+  transportTileLayer = L.tileLayer(TRANSPORT_TILE_TEMPLATE, {
     maxZoom: 12, zIndex: 19, attribution: "Roads: Esri World Transportation",
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
-  L.tileLayer(LABEL_TILE_TEMPLATE, {
+  labelTileLayer = L.tileLayer(LABEL_TILE_TEMPLATE, {
     maxZoom: 12, zIndex: 20, attribution: "Labels: Esri World Boundaries and Places",
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
@@ -2178,10 +2211,59 @@ function smoothPan(lat, lon, zoom) {
    complete a flight early: Leaflet stops a flyTo without firing
    its moveend, so the v3.9.32 once("moveend") handler could be
    satisfied by a later, unrelated animation's moveend while this
-   flight's own animation had been stopped mid-way. */
+   flight's own animation had been stopped mid-way.
+   v3.9.34: arrival is now VISIBLE arrival. Position verification
+   starts a tile wait (beginTileWait): the promise settles with the
+   positional mode ("arrived"/"faded") only once the target view's
+   tiles have painted, or as "tiles" when TILE_WAIT_MS expires
+   first (Reports says so). A hardTimer armed at creation bounds
+   the whole flight — positional deadline plus the tile wait —
+   so no flight state lacks a live exit timer. */
 const FLIGHT_FADE_DIST = 1200; // miles: beyond this, fade-cut instead of flying
 const FLIGHT_FADE_MS = 250;    // fade-out (and fade-in) time for a cut
 let currentFlight = null;      // the one unsettled flight, if any (settling clears this)
+
+/* Visible arrival (v3.9.34): the v3.9.33 gate verified ARRIVAL BY
+   POSITION — the map's center on the target, zoom close. That says
+   nothing about what is actually PAINTED there. Leaflet positions
+   tiles geographically and leaves a spot blank (the earth-tone
+   container background) until that spot's tile arrives, so a
+   position-verified arrival could still show background, missing
+   roads and place labels, and a transparent radar over the new
+   location for seconds while the voice was already describing it —
+   Justin's "the map is falling behind" on v3.9.33 (Dec 15, 9:03 PM:
+   the Kentucky report's frame showed crisp Northeast geography —
+   that frame was the banner's fault, see setThreatBanner's new
+   call site — but the tile lag is real and was the remaining half
+   of the mismatch). A flight now settles only when the target
+   view's tiles have PAINTED: base imagery, roads, place labels and
+   the visible (parked) radar frame all report no tiles
+   outstanding. The probe reads the vendored Leaflet's own
+   bookkeeping: a GridLayer fires "loading" only when it queues new
+   tiles and "load" from _tileReady once _noTilesToLoad() holds, so
+   the event stream alone cannot answer "already loaded" for a
+   fully cached view (no events fire at all) — _loading and
+   _noTilesToLoad() can, and this Leaflet copy is vendored and
+   pinned, so reading them is safe. Bounded by TILE_WAIT_MS: a view
+   whose pictures are still loading after that settles anyway, with
+   a Reports entry — the gate never wedges on tiles. */
+const TILE_WAIT_MS = 4000; // max wait for the target view's tiles after positional arrival
+let flightLogCount = 0;    // "Map: settled on …" entries: the session's first five gated flights
+function layerTilesReady(layer) {
+  if (!layer) return true;
+  try {
+    if (typeof layer._noTilesToLoad === "function") return !layer._loading && layer._noTilesToLoad();
+    return !layer._loading;
+  } catch (e) { return true; }
+}
+function viewTilesReady() {
+  if (!map || typeof L === "undefined") return true;
+  if (!layerTilesReady(baseTileLayer)) return false;
+  if (!layerTilesReady(transportTileLayer)) return false;
+  if (!layerTilesReady(labelTileLayer)) return false;
+  if (radarLayers && radarLayers.length && !layerTilesReady(radarLayers[0])) return false;
+  return true;
+}
 
 function flightKey(lat, lon, zoom) {
   return lat.toFixed(3) + "," + lon.toFixed(3) + "@" + (zoom || 7);
@@ -2213,6 +2295,8 @@ function settleFlight(flight, how) {
   flight.settled = true;
   flight.how = how;
   if (flight.deadlineTimer) { clearTimeout(flight.deadlineTimer); flight.deadlineTimer = null; }
+  if (flight.hardTimer) { clearTimeout(flight.hardTimer); flight.hardTimer = null; }
+  if (flight.tileTimer) { clearInterval(flight.tileTimer); flight.tileTimer = null; }
   for (const t of flight.timers) clearTimeout(t);
   flight.timers = [];
   if (flight.moveEndHandler) {
@@ -2220,6 +2304,21 @@ function settleFlight(flight, how) {
     flight.moveEndHandler = null;
   }
   if (currentFlight === flight) currentFlight = null;
+  // Flight settle modes in Reports (v3.9.34, item T5): for the
+  // session's first five GATED flights, name where the map settled
+  // and how — arrived (position verified, pictures painted), faded
+  // (a fade-cut that painted), tiles (position arrived but the
+  // pictures were still loading at the bound), timed out (the
+  // flight's own deadline forced it). One screenshot of Reports
+  // now settles how any early-session move actually completed.
+  if (flight.gated && how !== "superseded" && flightLogCount < 5) {
+    flightLogCount++;
+    const modeWords = how === "arrived" ? "arrived"
+      : how === "faded" ? "faded"
+      : how === "tiles" ? "arrived, pictures still loading"
+      : "timed out";
+    try { addReport("Map: settled on " + flight.lat.toFixed(1) + ", " + flight.lon.toFixed(1) + " (" + modeWords + ")."); } catch (e) {}
+  }
   try { flight.resolve(how); } catch (e) {}
 }
 /* Supersede the tracked flight (presenter cleared / a replacement
@@ -2230,6 +2329,42 @@ function cancelCurrentFlight() {
   if (!currentFlight) return;
   restoreMapOpacity();
   settleFlight(currentFlight, "superseded");
+}
+/* Positional arrival is only half of arrival (v3.9.34): once the
+   map's center is verifiably on target, hold the settle until the
+   target view's tiles have painted (viewTilesReady) or TILE_WAIT_MS
+   passes — then settle as "tiles": the report starts anyway and
+   Reports says the pictures were still loading. baseMode is the
+   positional settle mode the flight earned ("arrived" or "faded")
+   and is preserved when the tiles paint in time. The positional
+   deadline's work is done, so it is disarmed here; the flight's
+   hardTimer (armed at creation) backstops this wait if the poll
+   itself is throttled into silence (a hidden tab), so no state of
+   the flight lacks a live exit timer. */
+function beginTileWait(flight, baseMode) {
+  if (!flight || flight.settled || flight.tileWait) return;
+  flight.tileWait = true;
+  if (flight.deadlineTimer) { clearTimeout(flight.deadlineTimer); flight.deadlineTimer = null; }
+  if (flight.moveEndHandler) {
+    try { map.off("moveend", flight.moveEndHandler); } catch (e) {}
+    flight.moveEndHandler = null;
+  }
+  const startedAt = Date.now();
+  const poll = () => {
+    if (flight.settled) return;
+    if (viewTilesReady()) {
+      scheduleRadarRelease();
+      settleFlight(flight, baseMode);
+      return;
+    }
+    if (Date.now() - startedAt >= TILE_WAIT_MS) {
+      try { addReport("Map: the pictures for a report location were still loading, so the report started anyway."); } catch (e) {}
+      scheduleRadarRelease();
+      settleFlight(flight, "tiles");
+    }
+  };
+  flight.tileTimer = setInterval(poll, 150);
+  poll();
 }
 function scheduleRadarRelease() {
   if (radarMoveResumeTimer) clearTimeout(radarMoveResumeTimer);
@@ -2251,7 +2386,8 @@ function startPresenterFlight(lat, lon, zoom) {
   const flight = {
     key: flightKey(lat, lon, targetZoom), lat: lat, lon: lon, zoom: targetZoom,
     dist: dist, settled: false, how: null, resolve: resolveFn, promise: promise,
-    deadlineTimer: null, timers: [], moveEndHandler: null, startedAt: Date.now()
+    deadlineTimer: null, hardTimer: null, timers: [], moveEndHandler: null,
+    tileTimer: null, tileWait: false, gated: false, startedAt: Date.now()
   };
   currentFlight = flight;
   const onTarget = () => {
@@ -2260,13 +2396,6 @@ function startPresenterFlight(lat, lon, zoom) {
       return distanceMiles(c.lat, c.lng, lat, lon) <= 2 && Math.abs(map.getZoom() - targetZoom) < 0.6;
     } catch (e) { return false; }
   };
-  // Already showing this stop (a head start landed it, or the tour
-  // stayed put): no move needed — settle on a tick so callers always
-  // receive a still-pending promise.
-  if (onTarget()) {
-    flight.timers.push(setTimeout(() => { scheduleRadarRelease(); settleFlight(flight, "arrived"); }, 0));
-    return flight;
-  }
   // The deadline: this flight's OWN bound, armed at creation — the
   // only timer that can force it, and the fade path finally has one
   // too (v3.9.32's fade had none). flyTo gets its duration + 2.5s of
@@ -2279,9 +2408,33 @@ function startPresenterFlight(lat, lon, zoom) {
   // the timeout and the gate proceeds — bounded, never wedged.
   const deadlineMs = dist > FLIGHT_FADE_DIST ? FLIGHT_FADE_MS * 2 + 2000
                                               : presenterFlightDuration(dist) * 1000 + 2500;
+  // The hard backstop (v3.9.34): covers the tile wait that follows
+  // positional arrival. If the wait's own poll is throttled into
+  // silence (a hidden tab starves intervals), this timer — which
+  // fires on thaw like every timer — applies the wait's bound
+  // directly. In the flying phase it is inert: the positional
+  // deadline above governs there. Worst case for a whole gate is
+  // therefore deadline + TILE_WAIT_MS + 2s ≈ 13.5s, inside the
+  // presenter watchdog's 15s bound.
+  flight.hardTimer = setTimeout(() => {
+    if (flight.settled || !flight.tileWait) return;
+    try { addReport("Map: the pictures for a report location were still loading, so the report started anyway."); } catch (e) {}
+    scheduleRadarRelease();
+    settleFlight(flight, "tiles");
+  }, deadlineMs + TILE_WAIT_MS + 2000);
+  // Already showing this stop (a head start landed it, or the tour
+  // stayed put): no move needed — settle on a tick so callers always
+  // receive a still-pending promise. (v3.9.34: even here the settle
+  // goes through the tile wait — being centered on a place whose
+  // pictures have not painted is not arrival.)
+  if (onTarget()) {
+    flight.timers.push(setTimeout(() => { beginTileWait(flight, "arrived"); }, 0));
+    return flight;
+  }
   flight.deadlineTimer = setTimeout(() => {
     if (flight.settled) return;
-    if (onTarget()) { scheduleRadarRelease(); settleFlight(flight, "arrived"); return; }
+    if (flight.tileWait) return; // positional phase already over; the tile wait owns the settle now
+    if (onTarget()) { beginTileWait(flight, "arrived"); return; }
     if (dist > FLIGHT_FADE_DIST) {
       // A fade whose step timers died (a throttled background tab is
       // the known killer): do the jump now, visibly, rather than
@@ -2316,8 +2469,7 @@ function startPresenterFlight(lat, lon, zoom) {
       try { if (el) el.style.opacity = "1"; } catch (e) {}
       flight.timers.push(setTimeout(() => {
         if (flight.settled) return;
-        scheduleRadarRelease();
-        settleFlight(flight, "arrived");
+        beginTileWait(flight, "faded");
       }, FLIGHT_FADE_MS));
     }, FLIGHT_FADE_MS));
     // Fallback in case a fade step is ever lost: never park the radar.
@@ -2329,8 +2481,7 @@ function startPresenterFlight(lat, lon, zoom) {
     map.flyTo([lat, lon], targetZoom, { animate: true, duration: dur });
   } catch (e) {
     try { map.setView([lat, lon], targetZoom, { animate: false }); } catch (e2) {}
-    scheduleRadarRelease();
-    settleFlight(flight, "arrived");
+    beginTileWait(flight, "arrived");
     return flight;
   }
   // Arrival, verified: this handler hears EVERY moveend — including
@@ -2340,10 +2491,7 @@ function startPresenterFlight(lat, lon, zoom) {
   // its own landing or its deadline.
   flight.moveEndHandler = () => {
     if (flight.settled) return;
-    if (onTarget()) {
-      scheduleRadarRelease();
-      settleFlight(flight, "arrived");
-    }
+    if (onTarget()) beginTileWait(flight, "arrived");
   };
   try { map.on("moveend", flight.moveEndHandler); } catch (e) {}
   // Hard fallback in case moveend never fires: never leave the loop parked.
@@ -2483,10 +2631,13 @@ function scheduleTourNext() {
     noteNarrated(f);
     const tp = f.properties || {};
     const c = alertCentroid(f);
-    // Threat banner follows the tour — like YallBot's stream title.
-    // (The banner is also an aria-live region, so TalkBack announces it.)
-    setThreatBanner(tp);
-    presenter.add(intro + buildAnnouncement(tp), c ? { lat: c.lat, lon: c.lon, zoom } : null, 60, f.id);
+    // The LIVE banner follows the tour — like YallBot's stream
+    // title — but it switches when this item STARTS SPEAKING
+    // (doSpeak), not here at queue time (v3.9.34, item T1): the
+    // item carries its banner payload along. (The banner is also
+    // an aria-live region, so TalkBack announces it — at queue time
+    // it announced the next stop a full report early.)
+    presenter.add(intro + buildAnnouncement(tp), c ? { lat: c.lat, lon: c.lon, zoom } : null, 60, f.id, tp);
     // Warm the likely next stop's tiles while this one is read (item 2c).
     const nxtF = feats.find(g => g !== f);
     if (nxtF) { const nc = alertCentroid(nxtF); if (nc) prefetchTilesFor(nc.lat, nc.lon, 7); }
@@ -4189,7 +4340,11 @@ function onNewAlert(f) {
   const p = f.properties || {};
   const score = scoreAlert(p);
   if (isQuietHours() && score < 70) return; // logged in the list, not spoken
-  setThreatBanner(p); // banner + TalkBack announcement for the breaking alert
+  // The banner is NOT set here (v3.9.34, item T1): it used to switch
+  // the moment a breaking alert arrived, a full gate — or, for a
+  // score-queued alert, a whole report or more — before the voice
+  // reached it. The alert's properties ride along as the item's
+  // banner payload and the banner switches when the item speaks.
   const c = alertCentroid(f);
   const move = c ? { lat: c.lat, lon: c.lon, zoom: 8 } : null;
   const why = whyThisAirs(p);
@@ -4202,9 +4357,9 @@ function onNewAlert(f) {
   if (isEmergency) {
     // Tornadoes and weather-service-flagged emergencies interrupt everything:
     // map moves first, then it speaks.
-    presenter.urgent(text, move, f.id);
+    presenter.urgent(text, move, f.id, p);
   } else {
-    queueSpeech(text, score, move, f.id);
+    queueSpeech(text, score, move, f.id, p);
   }
 }
 
@@ -4224,7 +4379,7 @@ function renderMarkers() {
     }).addTo(map);
     m.bindTooltip(p.event || "Alert", { permanent: false });
     m.on("click", () => {
-      presenter.urgent(buildAnnouncement(p, f), { lat: c.lat, lon: c.lon, zoom: 8 });
+      presenter.urgent(buildAnnouncement(p, f), { lat: c.lat, lon: c.lon, zoom: 8 }, f.id, p);
     });
     alertMarkers[f.id] = m;
   }
@@ -4250,7 +4405,7 @@ function renderAlertsList() {
       "<small>" + escapeHtml(p.headline || "") + "</small>";
     b.addEventListener("click", () => {
       const c = alertCentroid(f);
-      presenter.urgent(buildAnnouncement(p, f), c ? { lat: c.lat, lon: c.lon, zoom: 8 } : null);
+      presenter.urgent(buildAnnouncement(p, f), c ? { lat: c.lat, lon: c.lon, zoom: 8 } : null, f.id, p);
       const desc = p.description || "";
       const instr = p.instruction || "";
       if (desc || instr) queueSpeech("Details. " + (desc + " " + instr).slice(0, 900), 998);
@@ -4270,7 +4425,7 @@ function escapeHtml(s) {
 function speakAlertItem(f) {
   const p = f.properties || {};
   const c = alertCentroid(f);
-  presenter.urgent(buildAnnouncement(p, f), c ? { lat: c.lat, lon: c.lon, zoom: 8 } : null);
+  presenter.urgent(buildAnnouncement(p, f), c ? { lat: c.lat, lon: c.lon, zoom: 8 } : null, f.id, p);
   const desc = p.description || "";
   const instr = p.instruction || "";
   if (desc || instr) queueSpeech("Details. " + (desc + " " + instr).slice(0, 900), 998);
@@ -4395,6 +4550,17 @@ function addReport(text) {
     }
     a.unshift({ t: now, text: s });
     store.set("reports", JSON.stringify(a.slice(0, REPORTS_CAP)));
+    // v3.9.34: keep an OPEN Reports panel live. Entries used to land
+    // in the store invisibly until the panel was closed and reopened
+    // (renderReports ran only from showPanel), so a screenshot of an
+    // open panel could look exactly like the log had gone silent
+    // when it had not — Dec 15, 9:03 PM vs 9:10 PM, same session,
+    // pixel-identical list. Now the panel re-renders on every write
+    // while it is open.
+    try {
+      const panel = document.getElementById("reports-panel");
+      if (panel && !panel.hidden) renderReports();
+    } catch (e) {}
   } catch (e) {}
 }
 window.__onNativeReport = function (text) { addReport(text); };
