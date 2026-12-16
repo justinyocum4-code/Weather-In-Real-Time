@@ -855,8 +855,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
       <button type="button" class="toggle" id="tgl-quiet" aria-pressed="true">On</button>
     </div>
     <div class="setting-row">
-      <span>Traffic hazard announcements (waiting for access)</span>
-      <button type="button" class="toggle" id="tgl-traffic" aria-pressed="false">Off</button>
+      <span>Traffic hazard announcements</span>
+      <button type="button" class="toggle" id="tgl-traffic" aria-pressed="true">On</button>
     </div>
     <div class="setting-row">
       <span>Voice chatter (regular updates)</span>
@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.28";
-const WRT_VERSION_CODE = 86;
+const WRT_VERSION = "3.9.29";
+const WRT_VERSION_CODE = 87;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1365,6 +1365,10 @@ function updateLocStatus() {
 function requestLocation(done) {
   const finish = (ok, approx) => {
     if (!ok) addReport("Location could not be set \u2014 GPS and the internet lookup both failed.");
+    // A fresh fix is the best traffic-poll trigger there is: check the
+    // roads around the new location shortly after it lands (the poll's
+    // own 10-minute gap guard collapses this with any boot poll).
+    if (ok) { try { setTimeout(() => { try { pollTraffic(); } catch (e) {} }, 4000); } catch (e) {} }
     if (done) done(ok, approx);
   };
   const ipFallback = () => {
@@ -1585,14 +1589,18 @@ function iemReachable() {
   return iemOkPromise;
 }
 
-/* Smooth radar (v3.9.26): a longer, faster loop — 12 frames (a 60-minute
-   loop) stepping every ~550ms instead of 8 frames every 900ms. The old
-   tuning dated from the Fire TV Stick; the Onn 4K Pro and the Galaxy A17
-   handle the bigger loop fine. Settings toggle, default on; turning it
-   off restores exactly the old values. Read fresh at every radar load and
-   animation start, so a toggle applies on the next load with no rebuild. */
+/* Smooth radar (v3.9.26, extended v3.9.29): a longer, faster loop —
+   16 frames (an 80-minute loop) stepping every ~550ms instead of
+   8 frames every 900ms, with an opacity crossfade between frames so
+   the loop flows instead of stepping (see radarAnimTick). The old
+   tuning dated from the Fire TV Stick; the Onn 4K Pro and the Galaxy
+   A17 handle the bigger loop fine. Settings toggle, default on;
+   turning it off restores exactly the old values (8 frames, 900ms —
+   the crossfade and the idle drift are not the toggle's to govern).
+   Read fresh at every radar load and animation start, so a toggle
+   applies on the next load with no rebuild. */
 function smoothRadar() { return store.get("smooth_radar", "1") === "1"; }
-function radarFrameCount() { return smoothRadar() ? 12 : 8; }
+function radarFrameCount() { return smoothRadar() ? 16 : 8; }
 function radarTickMs() { return smoothRadar() ? 550 : 900; }
 
 async function loadRadar() {
@@ -1604,13 +1612,20 @@ async function loadRadar() {
   if (await iemReachable()) {
     // Iowa Environmental Mesonet: the real NWS NEXRAD Level-III base
     // reflectivity mosaic — the TV-news look. Frame count comes from the
-    // Smooth radar setting (12 frames = a 60-minute loop, 8 = 40 minutes).
-    // Every frame's tiles are fetched BEFORE the animation starts, so it
-    // never shows a half-loaded frame.
+    // Smooth radar setting (16 frames = an 80-minute loop, 8 = 40
+    // minutes). Every frame's tiles are fetched BEFORE the animation
+    // starts, so it never shows a half-loaded frame.
     const base = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913";
     radarTileTemplate = base + "/{z}/{x}/{y}.png?t=" + epochMin; // frame 0, for prefetch
+    // The tile cache only archives 12 frames (now back to -55m; -60m and
+    // older answer 404 at every tile — verified from the sandbox). The
+    // smooth loop's four older frames (-60m to -75m) come from IEM's WMS
+    // rendering of the SAME n0q mosaic with an explicit TIME parameter
+    // (verified live: GetMap returns the composite for 5-minute-aligned
+    // UTC times), so the loop reaches 80 minutes without changing data.
+    const tileFrames = Math.min(radarFrameCount(), 12);
     const steps = [""];
-    const maxMin = (radarFrameCount() - 1) * 5;
+    const maxMin = (tileFrames - 1) * 5;
     for (let m = 5; m <= maxMin; m += 5) steps.push("-m" + (m < 10 ? "0" : "") + m + "m");
     for (const s of steps) {
       newLayers.push(L.tileLayer(base + s + "/{z}/{x}/{y}.png?t=" + epochMin, {
@@ -1622,6 +1637,18 @@ async function loadRadar() {
         attribution: "Radar: Iowa Environmental Mesonet / NOAA NEXRAD"
       }));
     }
+    for (let m = 60; m <= (radarFrameCount() - 1) * 5; m += 5) {
+      const t = new Date(Date.now() - m * 60000);
+      t.setUTCSeconds(0, 0);
+      t.setUTCMinutes(Math.floor(t.getUTCMinutes() / 5) * 5);
+      newLayers.push(L.tileLayer.wms("https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q.cgi", {
+        layers: "nexrad-n0q-900913", format: "image/png", transparent: true,
+        time: t.toISOString().replace(/\.\d+Z$/, "Z"),
+        opacity: 0, zIndex: 10, className: "radar-frame",
+        keepBuffer: 5, updateWhenIdle: false,
+        attribution: "Radar: Iowa Environmental Mesonet / NOAA NEXRAD"
+      }));
+    }
   } else {
     // Fallback: RainViewer, if the IEM tiles are unreachable.
     try {
@@ -1629,7 +1656,11 @@ async function loadRadar() {
       const data = await r.json();
       const past = data.radar && data.radar.past;
       if (!past || !past.length) return;
-      const frames = past.slice(-8);
+      // RainViewer's feed currently returns no forecast/nowcast frames
+      // (checked Dec 15, 2026: radar.nowcast was empty), so the loop is
+      // past frames only — as many as the Smooth radar setting asks for
+      // (the feed carries ~13, ten minutes apart).
+      const frames = past.slice(-radarFrameCount());
       let firstUrl = "";
       for (const f of frames) {
         const url = "https://tilecache.rainviewer.com" + f.path + "/256/{z}/{x}/{y}/5/1_1.png"; // 5 = NEXRAD Level III palette
@@ -1664,11 +1695,38 @@ async function loadRadar() {
 
 /* Radar animation helpers. Named functions so camera moves can pause the
    loop while panning and resume it after. */
+/* Frame crossfade (v3.9.29): the tick used to snap the outgoing frame
+   to 0 and the incoming frame to full in the same instant, so the loop
+   stepped. Now both opacities ramp over ~45% of the tick (about 250ms
+   at the smooth 550ms tick, 400ms at the classic 900ms tick), and the
+   loop flows. Both radar sources share this tick, so the IEM and
+   RainViewer loops crossfade identically. A fade is snapped to its end
+   state before anything else touches opacities (the next tick, a
+   camera-move hold, a hidden tab), so layers never sit half-blended. */
+let radarFadeTimer = null, radarFadeOut = null, radarFadeIn = null;
+function finishRadarFade() {
+  if (radarFadeTimer) { clearInterval(radarFadeTimer); radarFadeTimer = null; }
+  if (radarFadeOut) { try { radarFadeOut.setOpacity(0); } catch (e) {} radarFadeOut = null; }
+  if (radarFadeIn) { try { radarFadeIn.setOpacity(0.85); } catch (e) {} radarFadeIn = null; }
+}
 function radarAnimTick() {
   if (!radarLayers.length) return;
-  try { radarLayers[radarFrameIndex].setOpacity(0); } catch (e) {}
+  finishRadarFade();
+  if (radarLayers.length === 1) {
+    try { radarLayers[0].setOpacity(0.85); } catch (e) {}
+    return;
+  }
+  radarFadeOut = radarLayers[radarFrameIndex];
   radarFrameIndex = (radarFrameIndex + 1) % radarLayers.length;
-  try { radarLayers[radarFrameIndex].setOpacity(0.85); } catch (e) {}
+  radarFadeIn = radarLayers[radarFrameIndex];
+  const out = radarFadeOut, inn = radarFadeIn;
+  const dur = Math.max(120, Math.floor(radarTickMs() * 0.45));
+  const t0 = Date.now();
+  radarFadeTimer = setInterval(() => {
+    const p = Math.min(1, (Date.now() - t0) / dur);
+    try { out.setOpacity(0.85 * (1 - p)); inn.setOpacity(0.85 * p); } catch (e) {}
+    if (p >= 1) finishRadarFade();
+  }, 40);
 }
 /* While the camera glides to a new tour stop, park the radar on the newest
    frame instead of animating all of them: that cuts tile traffic by the
@@ -1693,6 +1751,7 @@ function startRadarAnim() {
 }
 function stopRadarAnim() {
   if (radarAnimTimer) { clearInterval(radarAnimTimer); radarAnimTimer = null; }
+  finishRadarFade(); // never leave a half-blended frame parked or hidden
 }
 
 /* Buttery camera moves: the radar loop is paused and the radar dimmed while
@@ -1832,21 +1891,65 @@ function panToAlert(p, immediate) {
   smoothPan(c.lat, c.lon, 8);
 }
 
-/* Idle drift: when the radar has been quiet, the camera slowly wanders the
-   country like YallBot's stream — it never just sits still. Any real alert,
-   storm report or manual touch takes over instantly and pauses the
-   drift for a while. */
-let driftTimer = null, driftPausedUntil = 0, driftIndex = 0;
-const DRIFT_POINTS = [
-  [39.8, -98.5], [34.2, -101.5], [41.5, -93.0], [36.8, -96.5],
-  [33.5, -86.8], [38.2, -84.8], [42.2, -88.5], [35.5, -106.5],
-  [39.2, -105.0], [43.5, -110.5], [37.5, -95.0], [40.8, -99.0]
-];
+/* Idle drift (reworked in v3.9.29): the camera is always in slow
+   motion while nothing else needs it. The old drift hopped between
+   far-apart national points every 45s — a few seconds of motion, then
+   a long sit — and its storm-cell guard (the layer almost always has
+   a marker somewhere in the country) kept it from running at all, so
+   the map read as frozen whenever the presenter rested. The new drift
+   is a continuous gentle orbit around wherever the camera already is:
+   slow flight legs around a small circle over the current view,
+   chained back to back, with a slight push-in on alternate legs. It
+   never wanders away from the weather — the orbit stays within about
+   half a degree of the view it started from, and it re-anchors
+   whenever the camera has genuinely moved on.
+   Yielding: a presenter flight takes the camera instantly, by
+   construction — startPresenterFlight calls map.stop() and flies its
+   own course, and its pauseDrift holds new legs off; alert pans do
+   the same. A user drag interrupts any leg (Leaflet drags cancel
+   animations) and pauses the drift for five minutes, as before. An
+   open panel or a busy presenter simply means no NEW leg starts; a
+   leg already gliding finishes gently underneath. Hidden tabs stop
+   the drift entirely via the v3.9.27 visibility handler. */
+let driftTimer = null, driftPausedUntil = 0;
+let driftAnchor = null, driftLeg = 0, driftLegActive = false, driftLegTimer = null;
 function pauseDrift(minutes) {
   driftPausedUntil = Date.now() + minutes * 60 * 1000;
 }
 function stopIdleDrift() {
   if (driftTimer) { clearInterval(driftTimer); driftTimer = null; }
+  if (driftLegTimer) { clearTimeout(driftLegTimer); driftLegTimer = null; }
+  driftLegActive = false;
+}
+function driftGatesOpen() {
+  if (!map || document.hidden) return false;
+  if (Date.now() < driftPausedUntil) return false;
+  if (presenter.busy || presenter.queue.length) return false;
+  try { if (anyPanelOpen()) return false; } catch (e) {}
+  return true;
+}
+function startDriftLeg() {
+  const c = map.getCenter();
+  if (!driftAnchor || distanceMiles(driftAnchor.lat, driftAnchor.lon, c.lat, c.lng) > 90) {
+    driftAnchor = { lat: c.lat, lon: c.lng, zoom: map.getZoom() };
+    driftLeg = 0;
+  }
+  driftLeg++;
+  const ang = driftLeg * Math.PI / 4;
+  const rLat = 0.45;
+  const rLon = 0.45 / Math.max(0.3, Math.cos(driftAnchor.lat * Math.PI / 180));
+  const lat = driftAnchor.lat + rLat * Math.sin(ang);
+  const lon = driftAnchor.lon + rLon * Math.cos(ang);
+  const zoom = (driftLeg % 2 === 0) ? driftAnchor.zoom
+    : Math.min(10, driftAnchor.zoom + 0.5);
+  driftLegActive = true;
+  try {
+    map.flyTo([lat, lon], zoom, { animate: true, duration: 16, easeLinearity: 0.08 });
+    map.once("moveend", () => { driftLegActive = false; });
+  } catch (e) { driftLegActive = false; }
+  // moveend has other consumers; never let a swallowed one wedge the drift.
+  if (driftLegTimer) clearTimeout(driftLegTimer);
+  driftLegTimer = setTimeout(() => { driftLegActive = false; }, 20000);
 }
 function startIdleDrift() {
   if (driftTimer || !map) return;
@@ -1856,22 +1959,10 @@ function startIdleDrift() {
   } catch (e) {}
   driftTimer = setInterval(() => {
     try {
-      if (!map || Date.now() < driftPausedUntil) return;
-      if (document.hidden) return;
-      // Anything happening takes priority over the drift.
-      if (presenter.busy || presenter.queue.length) return;
-      // The drift also wanders while alerts are active, so the map keeps a
-      // gentle YallBot-style motion after the tour has read each alert once
-      // and rested. It never narrates — any new alert or report takes over
-      // instantly and pauses the drift. A nearby storm cell keeps the camera.
-      if (stormCellLayer && stormCellLayer.getLayers().length) return;
-      driftIndex = (driftIndex + 1) % DRIFT_POINTS.length;
-      const p = DRIFT_POINTS[driftIndex];
-      // Gentle wander: a long slow pan at the national view. The radar loop
-      // keeps playing through it — no dimming, no stutter.
-      map.panTo(p, { animate: true, duration: 8, easeLinearity: 0.25 });
+      if (!driftGatesOpen() || driftLegActive) return;
+      startDriftLeg();
     } catch (e) {}
-  }, 45000);
+  }, 1500);
 }
 
 /* Tour: when the presenter runs dry, feed it the next most important alert.
@@ -3007,28 +3098,62 @@ async function pollStormReports() {
   } catch (e) {}
 }
 
-/* ============ Traffic hazards (TomTom, weather-related only) ============
-   Wired in but stays silent until the TomTom key has traffic access: a
-   401/403 simply clears the layer and nothing is ever announced. Only
-   weather categories are kept: Fog(2), Dangerous Conditions(3), Rain(4),
-   Ice(5), Storm Damage(10), Wind(11), Flooding(12). The key is injected at
-   build time from the TOMTOM_KEY repo secret; without it the layer never
-   polls. */
+/* ============ Traffic hazards (TomTom) ============
+   LIVE since v3.9.29: the gate was never the app — the key's umbrella
+   "Traffic API" product was enabled in the TomTom portal on Dec 15,
+   2026, and incidentDetails has answered 200 ever since (verified from
+   the sandbox with this app's exact request: real incidents returned).
+   Request rules, both learned live: (1) the tile-style params style and
+   zoom make the gateway answer 403 — never send them; (2) one bbox may
+   cover at most 10,000 km2 (a bigger box answers 400), so the app polls
+   ONE 0.9 x 0.9 degree box (~9,000 km2) centered on the user, or on the
+   map center when no location is known yet. Free allowance is 2,500
+   calls/month; the 30-minute cadence below uses ~1,440. The key is
+   injected at build time from the TOMTOM_KEY repo secret; without it
+   the layer never polls. Categories kept: accidents (1), fog (2),
+   dangerous conditions (3), rain (4), ice (5), road closures (8),
+   wind (10), flooding (11). */
 const TOMTOM_KEY = "%%TOMTOM_KEY%%";
-const TRAFFIC_WEATHER_CATS = {
-  2: "fog", 3: "dangerous conditions", 4: "rain", 5: "ice",
-  10: "storm damage", 11: "wind", 12: "flooding"
+const TRAFFIC_CATS = {
+  1: "accident", 2: "fog", 3: "dangerous conditions", 4: "rain", 5: "ice",
+  8: "road closure", 10: "wind", 11: "flooding"
 };
 let trafficLive = false;
 let trafficFirstPoll = true;
 let trafficLayer = null;
+let trafficLastPollAt = 0;
+let trafficBackoffUntil = 0;
+/* Seen incident ids persist across launches (same pattern as the SPC
+   discussion ids), so a relaunch does not re-read old incidents. The
+   first poll of every launch still seeds silently — see pollTraffic. */
 const seenTrafficIds = new Set();
+try {
+  if (typeof LynxosStore !== "undefined" && LynxosStore.getItem) {
+    const raw = LynxosStore.getItem("traffic_seen");
+    if (raw) for (const id of JSON.parse(raw)) seenTrafficIds.add(id);
+  }
+} catch (e) {}
+function saveTrafficIds() {
+  try {
+    if (typeof LynxosStore !== "undefined" && LynxosStore.setItem) {
+      LynxosStore.setItem("traffic_seen", JSON.stringify([...seenTrafficIds].slice(-300)));
+    }
+  } catch (e) {}
+}
+/* Traffic failures land in Reports like every other problem — deduped
+   against the newest entry so a bad hour cannot flood the list. */
+function addTrafficReport(text) {
+  try {
+    const a = loadReports();
+    if (a.length && a[0].text === text) return;
+    addReport(text);
+  } catch (e) {}
+}
 
 function trafficEnabled() {
-  // v3.9.26: default OFF — the TomTom key still has no traffic access, so
-  // the feature stays quiet and labeled "waiting for access" in Settings
-  // instead of presenting as live. A saved choice is still respected.
-  return store.get("traffic", "0") === "1";
+  // v3.9.29: default ON now that the key has traffic access. A saved
+  // choice is still respected — an explicit Off stays off.
+  return store.get("traffic", "1") === "1";
 }
 
 function trafficBbox(lat, lon, halfDeg) {
@@ -3047,22 +3172,44 @@ function trafficPoint(inc) {
   } catch (e) { return null; }
 }
 
-function trafficDesc(inc) {
+/* The spoken headline for an incident: TomTom's own event wording when
+   it says more than the category label ("Backed up traffic"), the
+   category label otherwise. A bare "Closed" reads as "road closed".
+   Always a lowercase-leading fragment — it follows "Traffic hazard: ". */
+function trafficHeadline(inc) {
   const p = inc.properties || {};
-  let kind = TRAFFIC_WEATHER_CATS[p.iconCategory] || "hazard";
+  const label = TRAFFIC_CATS[p.iconCategory] || "hazard";
   const ev = (p.events && p.events[0]) || {};
-  const ed = String(ev.description || "").trim().toLowerCase();
-  if (ed && ed.length < 40) kind = ed;
+  const ed = String(ev.description || "").trim();
+  if (!ed) return label;
+  if (/^closed$/i.test(ed) && p.iconCategory === 8) return "road closed";
+  if (ed.toLowerCase() === label) return label;
+  return ed.charAt(0).toLowerCase() + ed.slice(1);
+}
+
+/* Full announcement: what it is, which road, from where to where, how
+   far from the listener (or from the map center when no location is
+   known), and the delay when TomTom reports one of a minute or more.
+   The delay field arrives in seconds. */
+function trafficAnnounceText(n, ref) {
+  const p = n.inc.properties || {};
+  let text = "Traffic hazard: " + trafficHeadline(n.inc);
   const roads = ((p.roadNumbers || []).filter(Boolean)).slice(0, 2);
-  let where = "";
-  if (roads.length) where = " on " + roads.join(" and ");
-  else if (p.from && p.to) where = " between " + p.from + " and " + p.to;
-  else if (p.from) where = " near " + p.from;
-  return kind + where;
+  if (roads.length) text += " on " + roads.join(" and ");
+  if (p.from && p.to) text += ", from " + p.from + " to " + p.to;
+  else if (p.from) text += ", near " + p.from;
+  text += ", about " + Math.max(1, Math.round(n.mi)) + " miles " +
+    compassDir(ref.lat, ref.lon, n.pt.lat, n.pt.lon) +
+    (ref.isUser ? " of you" : " of the map center");
+  if (p.delay && p.delay >= 60) {
+    text += ". Expect about " + Math.round(p.delay / 60) + " minutes of delay";
+  }
+  return text + ".";
 }
 
 function trafficId(inc) {
   const p = inc.properties || {};
+  if (p.id) return "tt:" + p.id; // TomTom's own incident id — the dedupe key
   const pt = trafficPoint(inc) || {};
   return (p.startTime || "") + "|" + (p.iconCategory || "") + "|" +
     (pt.lat !== undefined ? pt.lat.toFixed(3) : "") + "," +
@@ -3089,39 +3236,71 @@ function drawTrafficIcons(items) {
   } catch (e) {}
 }
 
+/* Announcement priority: closures and dangerous conditions first,
+   then the longest delay, then the nearest to the listener. */
+function trafficRank(n) {
+  const c = (n.inc.properties || {}).iconCategory;
+  return (c === 8 || c === 3) ? 0 : 1;
+}
+
 async function pollTraffic() {
-  if (!trafficEnabled() || !userLoc) return;
+  if (!trafficEnabled()) return;
   if (!TOMTOM_KEY || TOMTOM_KEY.indexOf("%%") === 0) return; // key never injected
-  const bbox = trafficBbox(userLoc.lat, userLoc.lon, 0.9);
+  const now = Date.now();
+  if (now < trafficBackoffUntil) return; // 429 backoff: resume after the hour
+  if (now - trafficLastPollAt < 10 * 60 * 1000) return; // collapse boot/location double-polls
+  // Poll center: the user when located, otherwise the map center,
+  // otherwise wait until one exists.
+  let ref = null;
+  if (userLoc) ref = { lat: userLoc.lat, lon: userLoc.lon, isUser: true };
+  else if (map) { const c = map.getCenter(); ref = { lat: c.lat, lon: c.lng, isUser: false }; }
+  if (!ref) return;
+  trafficLastPollAt = now;
+  // ONE 0.9 x 0.9 degree box (~9,000 km2) — TomTom's per-request cap is
+  // 10,000 km2. No style/zoom params: they draw a 403 (see block header).
+  const bbox = trafficBbox(ref.lat, ref.lon, 0.45);
   const fields = "{incidents{type,geometry{type,coordinates},properties{id,iconCategory,magnitudeOfDelay,events{description,code,iconCategory},startTime,endTime,from,to,length,delay,roadNumbers,timeValidity,probabilityOfOccurrence,numberOfReports,lastReportTime}}}";
   const url = "https://api.tomtom.com/traffic/services/5/incidentDetails?bbox=" + bbox +
     "&fields=" + encodeURIComponent(fields) +
-    "&language=en-US&timeValidityFilter=present&style=s3&zoom=10" +
+    "&language=en-US&timeValidityFilter=present" +
     "&key=" + encodeURIComponent(TOMTOM_KEY);
   try {
     const r = await fetch(url);
-    if (r.status === 401 || r.status === 403) {
-      // No traffic access on this key (yet): clear and stay silent.
-      trafficLive = false;
-      clearTrafficLayer();
+    if (r.status === 429) {
+      // Free-allowance limit: back off to an hourly rhythm until a poll
+      // succeeds again (the 30-minute timer simply skips while backed off).
+      trafficBackoffUntil = Date.now() + 60 * 60 * 1000;
+      addTrafficReport("Traffic: TomTom asked the app to slow down (rate limit). Traffic checks pause for an hour.");
       return;
     }
-    if (!r.ok) return;
+    if (r.status === 401 || r.status === 403) {
+      trafficLive = false;
+      clearTrafficLayer();
+      addTrafficReport("Traffic: TomTom refused the traffic request (HTTP " + r.status + "). Traffic announcements pause until the key accepts them again.");
+      return;
+    }
+    if (!r.ok) {
+      addTrafficReport("Traffic: the traffic check failed (HTTP " + r.status + ").");
+      return;
+    }
     const data = await r.json();
     const incidents = (data.incidents || []).filter(function (i) {
-      return TRAFFIC_WEATHER_CATS[(i.properties || {}).iconCategory] !== undefined;
+      return TRAFFIC_CATS[(i.properties || {}).iconCategory] !== undefined;
     });
     trafficLive = true;
+    trafficBackoffUntil = 0;
     const near = [];
     for (const inc of incidents) {
       const pt = trafficPoint(inc);
       if (!pt) continue;
-      const mi = distanceMiles(userLoc.lat, userLoc.lon, pt.lat, pt.lon);
+      const mi = distanceMiles(ref.lat, ref.lon, pt.lat, pt.lon);
       if (mi > 50) continue;
       near.push({ inc: inc, pt: pt, mi: mi });
     }
     drawTrafficIcons(near);
-    // New-incident detection with a silent first poll, same pattern as alerts.
+    // New-incident detection. The first poll of a launch only seeds the
+    // seen set — the same live-start rule the alerts got in v3.9.28 — so
+    // opening the app never replays the existing traffic picture.
     const liveIds = new Set();
     const fresh = [];
     for (const n of near) {
@@ -3136,14 +3315,21 @@ async function pollTraffic() {
     for (const id of [...seenTrafficIds]) {
       if (!liveIds.has(id)) seenTrafficIds.delete(id);
     }
+    saveTrafficIds();
     if (isQuietHours()) return;
-    for (const n of fresh.slice(0, 3)) {
-      const text = "Traffic hazard: " + trafficDesc(n.inc) + ", about " +
-        Math.round(n.mi) + " miles " +
-        compassDir(userLoc.lat, userLoc.lon, n.pt.lat, n.pt.lon) + " of you.";
-      queueSpeech(text, 45, { lat: n.pt.lat, lon: n.pt.lon, zoom: 9 });
+    fresh.sort((a, b) => trafficRank(a) - trafficRank(b) ||
+      (((b.inc.properties || {}).delay) || 0) - (((a.inc.properties || {}).delay) || 0) ||
+      a.mi - b.mi);
+    // Score 45: below every weather warning (scoreAlert starts warnings
+    // at 50 on severity alone, before bonuses) and below the tour (60),
+    // storm reports (75) and the national readout (55) — traffic fills
+    // gaps in the stream, it never jumps the weather queue.
+    for (const n of fresh.slice(0, 4)) {
+      queueSpeech(trafficAnnounceText(n, ref), 45, { lat: n.pt.lat, lon: n.pt.lon, zoom: 9 });
     }
-  } catch (e) { /* network hiccup: stay silent */ }
+  } catch (e) {
+    addTrafficReport("Traffic: the traffic check failed — no connection.");
+  }
 }
 
 /* ============ SPC mesoscale discussions (no key needed) ============
@@ -4071,17 +4257,18 @@ document.getElementById("tgl-quiet").addEventListener("click", () => {
 });
 
 function syncTrafficToggle() {
-  const on = store.get("traffic", "0") === "1";
+  const on = store.get("traffic", "1") === "1";
   const t = document.getElementById("tgl-traffic");
   if (!t) return;
   t.setAttribute("aria-pressed", String(on));
   t.textContent = on ? "On" : "Off";
 }
 document.getElementById("tgl-traffic").addEventListener("click", () => {
-  const on = store.get("traffic", "0") === "1";
+  const on = store.get("traffic", "1") === "1";
   store.set("traffic", on ? "0" : "1");
   syncTrafficToggle();
-  if (on) clearTrafficLayer();
+  if (on) clearTrafficLayer(); // was on, now off: no polling, no icons
+  else pollTraffic(); // was off, now on: check right away
 });
 
 document.getElementById("btn-relocate").addEventListener("click", () => {
@@ -4281,11 +4468,11 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
     const spc = await spcOutlookText();
     if (spc) queueSpeech(spc, 800);
   });
-  // Traffic hazards near you — silent until the TomTom key has traffic access.
+  // Traffic hazards near you — live since v3.9.29.
   pollTraffic();
   setTimeout(pollTraffic, 30000); // location may arrive late
 setInterval(pollAlerts, 60000);
-setInterval(pollTraffic, 5 * 60 * 1000); // TomTom traffic incidents
+setInterval(pollTraffic, 30 * 60 * 1000); // TomTom traffic: 30-min cadence ≈ 1,440 calls/month, inside the 2,500 free allowance
 setInterval(chatterUpdate, 180000);
 setInterval(fetchMesoscaleDiscussions, 10 * 60 * 1000); // SPC forecaster discussions
 setTimeout(fetchMesoscaleDiscussions, 90000); // MD check after startup settles
