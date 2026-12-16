@@ -953,8 +953,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.46";
-const WRT_VERSION_CODE = 104;
+const WRT_VERSION = "3.9.47";
+const WRT_VERSION_CODE = 105;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -997,18 +997,49 @@ const voice = {
 const STATE_NAMES = {
   AL: "Alabama", AK: "Alaska", AZ: "Arizona", AR: "Arkansas", CA: "California",
   CO: "Colorado", CT: "Connecticut", DE: "Delaware", DC: "District of Columbia",
-  FL: "Florida", GA: "Georgia", HI: "Hawaii", ID: "Idaho", IL: "Illinois",
+  FL: "Florida", GA: "Georgia", GU: "Guam", HI: "Hawaii", ID: "Idaho", IL: "Illinois",
   IN: "Indiana", IA: "Iowa", KS: "Kansas", KY: "Kentucky", LA: "Louisiana",
   ME: "Maine", MD: "Maryland", MA: "Massachusetts", MI: "Michigan", MN: "Minnesota",
   MS: "Mississippi", MO: "Missouri", MT: "Montana", NE: "Nebraska", NV: "Nevada",
   NH: "New Hampshire", NJ: "New Jersey", NM: "New Mexico", NY: "New York",
   NC: "North Carolina", ND: "North Dakota", OH: "Ohio", OK: "Oklahoma", OR: "Oregon",
-  PA: "Pennsylvania", RI: "Rhode Island", SC: "South Carolina", SD: "South Dakota",
+  PA: "Pennsylvania", PR: "Puerto Rico", RI: "Rhode Island", SC: "South Carolina", SD: "South Dakota",
   TN: "Tennessee", TX: "Texas", UT: "Utah", VT: "Vermont", VA: "Virginia",
   WA: "Washington", WV: "West Virginia", WI: "Wisconsin", WY: "Wyoming"
 };
 function expandStates(text) {
   return String(text).replace(/\b([A-Z]{2})\b/g, (m, abbr) => STATE_NAMES[abbr] || m);
+}
+
+/* Plain units at the speak boundary (v3.9.47, audit U-A): feed
+   prose the app quotes — SPC discussion text, marine warning
+   wording, spotter remarks — states wind in knots and distances
+   in kilometers, and the voice read "kt" out letter by letter.
+   Every utterance funnels through ttsSpeak, so the conversion
+   lives here beside expandStates: knots become miles an hour,
+   kilometers become miles, ranges convert at both ends. The
+   transform touches ONLY the spoken string: fingerprints and
+   dedupe keys are computed from feed fields, never from spoken
+   text (the v3.9.46 seal is unaffected), and it is idempotent —
+   repeat-last re-speaks the already-normalized text, and a
+   second pass finds no knot/km tokens left to change. */
+function normalizeSpokenUnits(text) {
+  let t = String(text);
+  const mphOf = (n) => Math.round(parseFloat(n) * 1.15078);
+  const milesOf = (n) => Math.round(parseFloat(n) * 0.621);
+  const mphWording = (v) => v + (v === 1 ? " mile an hour" : " miles an hour");
+  const milesWording = (v) => v + (v === 1 ? " mile" : " miles");
+  // Ranges first, so both ends convert as one phrase:
+  // "50-60 knots" -> "58 to 69 miles an hour", "0-6 km" -> "0 to 4 miles".
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*(knots?|kts?|kt)\b/gi,
+    (m, a, b) => mphOf(a) + " to " + mphWording(mphOf(b)));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*(kilometers?|kilometres?|km)\b/gi,
+    (m, a, b) => milesOf(a) + " to " + milesWording(milesOf(b)));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(knots?|kts?|kt)\b/gi,
+    (m, a) => mphWording(mphOf(a)));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(kilometers?|kilometres?|km)\b/gi,
+    (m, a) => milesWording(milesOf(a)));
+  return t;
 }
 
 /* The voice: the phone's own text-to-speech voice, served through the
@@ -1024,6 +1055,11 @@ function ttsSpeak(text, score) {
   // narration core never depends on it being present).
   try { noteBootSpeech(); } catch (e) {}
   text = expandStates(text);
+  // v3.9.47: plain units at the same boundary (audit U-A) —
+  // after expandStates so state codes are already words, and
+  // before lastSpoken is captured, so a repeat re-speaks this
+  // exact normalized string (the normalizer is idempotent).
+  text = normalizeSpokenUnits(text);
   voice.lastSpoken = text;
   const id = "s" + (++utteranceSeq);
   try {
@@ -2473,19 +2509,72 @@ function compassDir(lat1, lon1, lat2, lon2) {
   const dirs = ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"];
   return dirs[Math.round(((brng + 360) % 360) / 45) % 8];
 }
-/* Where is this tornado signature? Prefer the warned county/state, otherwise
-   distance and direction from the listener. Returns "" if unknown. */
+/* The state floor for a storm cell no warning polygon contains
+   (v3.9.47, audit L2). nexrad_attr carries no county, state, or
+   place fields at all, so the floor resolves the state from data
+   the app already holds: the nearest active alert whose centroid
+   and state both resolve, within 300 miles; failing that, the
+   nearest state center within 600 miles. Returns a state CODE
+   or null. It is a nearest-point heuristic: near a state border
+   it can name the neighboring state when no alert geography
+   resolved first (an El Paso cell sits closer to New Mexico's
+   center than to Texas's), and it never invents a county. */
+function tvsFloorStateCode(lat, lon) {
+  let best = null, bestD = 300;
+  for (const f of (currentFeatures || [])) {
+    try {
+      const st = alertStateCode(f);
+      if (!st) continue;
+      const c = alertCentroid(f);
+      if (!c) continue;
+      const d = distanceMiles(lat, lon, c.lat, c.lon);
+      if (isFinite(d) && d < bestD) { bestD = d; best = st; }
+    } catch (e) {}
+  }
+  if (best) return best;
+  let bestC = null, bestCD = 600;
+  for (const code in STATE_CENTERS) {
+    const c = STATE_CENTERS[code];
+    const d = distanceMiles(lat, lon, c[0], c[1]);
+    if (isFinite(d) && d < bestCD) { bestCD = d; bestC = code; }
+  }
+  return bestC;
+}
+
+/* Where is this tornado signature? (v3.9.47, audit L1/L2 + the
+   home-state distance rule.) Prefer the warned area, spoken
+   through formatArea — the pre-v3.9.47 code iterated a
+   variable that is never declared anywhere in the page, so
+   the polygon branch threw on every call and was swallowed:
+   every cell was located by distance alone, or not at all.
+   Failing a polygon, the state floor names at least the state.
+   The distance-from-you clause rides along ONLY for a cell in
+   the user's own state; for a far-away tornado the place name
+   carries the location. When no place resolves at all, returns
+   "" — a distance-only fallback would break the home-state
+   rule. The caller frames the phrase: "This rotation is ... ." */
 function describeTvsLocation(lat, lon) {
   try {
-    for (const f of alertFeatures) {
-      const p = f.properties || {};
-      if (p.areaDesc && pointInGeom(lon, lat, f.geometry)) return "in " + p.areaDesc;
+    let place = "", placeState = null;
+    for (const f of (currentFeatures || [])) {
+      const p = (f && f.properties) || {};
+      if (f && f.geometry && pointInGeom(lon, lat, f.geometry)) {
+        const area = formatArea(p);
+        if (area) { place = area; placeState = alertStateCode(f); break; }
+      }
     }
+    if (!place) {
+      const st = tvsFloorStateCode(lat, lon);
+      if (st && STATE_NAMES[st]) { place = STATE_NAMES[st]; placeState = st; }
+    }
+    if (!place) return "";
+    let out = "in " + place;
+    if (userLoc && userState && placeState && placeState === userState) {
+      const d = distanceMiles(userLoc.lat, userLoc.lon, lat, lon);
+      if (isFinite(d)) out += ", about " + Math.round(d) + " miles " + compassDir(userLoc.lat, userLoc.lon, lat, lon) + " of you";
+    }
+    return out;
   } catch (e) {}
-  if (userLoc) {
-    const d = Math.round(distanceMiles(userLoc.lat, userLoc.lon, lat, lon));
-    return "about " + d + " miles " + compassDir(userLoc.lat, userLoc.lon, lat, lon) + " of you";
-  }
   return "";
 }
 
@@ -2537,7 +2626,7 @@ async function loadStormCells() {
           tvsEpisodes.set(key, { first: now, last: now, absent: 0 });
           episodesDirty = true;
           let tvsLine = nextTvsLine();
-          const firstStr = formatClockTime(now);
+          const firstStr = formatClockTimeWithDay(now);
           if (firstStr) tvsLine += " This rotation was first picked up at " + firstStr + ".";
           const where = describeTvsLocation(lat, lon);
           if (where) tvsLine += " This rotation is " + where + ".";
@@ -3095,7 +3184,7 @@ let currentFlight = null;      // the one unsettled flight, if any (settling cle
    pinned, so reading them is safe. Bounded by TILE_WAIT_MS: a view
    whose pictures are still loading after that settles anyway, with
    a Reports entry — the gate never wedges on tiles. */
-const TILE_WAIT_MS = 4000; // max wait for the target view's tiles after positional arrival
+const TILE_WAIT_MS = 2500; // max wait for the target view's tiles after positional arrival (v3.9.47: trimmed from 4000 — timing audit S5; expiry still settles honestly)
 /* v3.9.40: the paint bound scales with the target zoom. Touring
    zooms reuse tiles the app has been showing all session, but a
    street-level stop (zoom 13+) sits on a cold pyramid level:
@@ -3737,6 +3826,20 @@ function scheduleTourNext() {
     // an aria-live region, so TalkBack announces it — at queue time
     // it announced the next stop a full report early.)
     presenter.add(intro + (changed ? buildShortAnnouncement(tp) : buildAnnouncement(tp)), move, 60, f.id, tp);
+    // v3.9.47 (timing audit S6): the second boot-timing entry —
+    // written once, when the first tour stop is queued after the
+    // opening. scheduleTourNext is called by the presenter when
+    // it runs dry, so this stamp lands within a breath of the
+    // first tour report actually starting.
+    try {
+      if (!tourStartLogged && bootOpeningQueuedAt) {
+        tourStartLogged = true;
+        const nowB = Date.now();
+        addReport("App: the weather tour began at " + bootSecs(nowB) + " seconds (feed ready " +
+          (bootFeedReadyAt ? bootSecs(bootFeedReadyAt) : "?") + " s, opening read " +
+          ((nowB - bootOpeningQueuedAt) / 1000).toFixed(1) + " s).");
+      }
+    } catch (e) {}
     // Warm the likely next stop's tiles while this one is read (item 2c).
     const nxtF = feats.find(g => g !== f);
     if (nxtF) { const nc = alertCentroid(nxtF); if (nc) prefetchTilesFor(nc.lat, nc.lon, 7); }
@@ -3770,7 +3873,7 @@ function setThreatBanner(p) {
 }
 
 /* ============ Alert geometry ============ */
-const STATE_CENTERS = { AL:[32.7,-86.9], AK:[61.4,-152.3], AZ:[33.7,-111.5], AR:[34.9,-92.3], CA:[36.1,-119.7], CO:[39,-105.5], CT:[41.6,-72.7], DE:[39.3,-75.5], FL:[27.8,-81.7], GA:[32.9,-83.4], HI:[21.1,-157.5], ID:[44.2,-114.5], IL:[40,-89.2], IN:[39.8,-86.1], IA:[42,-93.5], KS:[38.5,-98.4], KY:[37.5,-85.3], LA:[31,-92], ME:[45.3,-69.4], MD:[39.1,-76.6], MA:[42.2,-71.5], MI:[43.9,-84.9], MN:[46.3,-94.2], MS:[32.7,-89.6], MO:[38.4,-92.5], MT:[46.9,-110], NE:[41.1,-99.9], NV:[38.3,-116.4], NH:[43.4,-71.5], NJ:[40.3,-74.5], NM:[34.8,-106.2], NY:[42.1,-74.9], NC:[35.6,-79], ND:[47.4,-100.5], OH:[40.4,-82.9], OK:[35.5,-97.5], OR:[44,-120.5], PA:[41,-77.5], RI:[41.7,-71.5], SC:[33.8,-80.9], SD:[44.2,-99.4], TN:[35.7,-86.7], TX:[31,-100], UT:[39.5,-111.4], VT:[44.0,-72.7], VA:[37.9,-78.1], WA:[47.4,-120.5], WV:[38.6,-80.6], WI:[44.3,-89.5], WY:[42.8,-107.6], DC:[38.9,-77] };
+const STATE_CENTERS = { AL:[32.7,-86.9], AK:[61.4,-152.3], AZ:[33.7,-111.5], AR:[34.9,-92.3], CA:[36.1,-119.7], CO:[39,-105.5], CT:[41.6,-72.7], DE:[39.3,-75.5], FL:[27.8,-81.7], GA:[32.9,-83.4], GU:[13.4,144.7], HI:[21.1,-157.5], ID:[44.2,-114.5], IL:[40,-89.2], IN:[39.8,-86.1], IA:[42,-93.5], KS:[38.5,-98.4], KY:[37.5,-85.3], LA:[31,-92], ME:[45.3,-69.4], MD:[39.1,-76.6], MA:[42.2,-71.5], MI:[43.9,-84.9], MN:[46.3,-94.2], MS:[32.7,-89.6], MO:[38.4,-92.5], MT:[46.9,-110], NE:[41.1,-99.9], NV:[38.3,-116.4], NH:[43.4,-71.5], NJ:[40.3,-74.5], NM:[34.8,-106.2], NY:[42.1,-74.9], NC:[35.6,-79], ND:[47.4,-100.5], OH:[40.4,-82.9], OK:[35.5,-97.5], OR:[44,-120.5], PA:[41,-77.5], PR:[18.2,-66.3], RI:[41.7,-71.5], SC:[33.8,-80.9], SD:[44.2,-99.4], TN:[35.7,-86.7], TX:[31,-100], UT:[39.5,-111.4], VT:[44.0,-72.7], VA:[37.9,-78.1], WA:[47.4,-120.5], WV:[38.6,-80.6], WI:[44.3,-89.5], WY:[42.8,-107.6], DC:[38.9,-77] };
 
 function stateCentroidFromArea(areaDesc) {
   if (!areaDesc) return null;
@@ -4002,6 +4105,35 @@ function formatClockTime(ms) {
   } catch (e) { return ""; }
 }
 
+const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+/* formatClockTime with the day attached (v3.9.47, CC7): times
+   spoken for things that already happened — a spotter report's
+   valid time, a rotation's first-detection time — read bare
+   ("at 2:15 PM") could be mistaken for a future deadline. The
+   qualifier is part of the returned string so call sites do not
+   restructure: same day gets " this morning" before noon and
+   " today" from noon on; yesterday gets " yesterday"; two to
+   six days back gets the weekday name. Device-local frame, the
+   same frame formatClockTime already speaks. */
+function formatClockTimeWithDay(ms) {
+  const base = formatClockTime(ms);
+  if (!base) return "";
+  try {
+    const d = new Date(ms), nowD = new Date();
+    const dayStart = (x) => { const c = new Date(x.getTime()); c.setHours(0, 0, 0, 0); return c.getTime(); };
+    const diff = Math.round((dayStart(nowD) - dayStart(d)) / 86400000);
+    if (diff === 0) return base + (d.getHours() < 12 ? " this morning" : " today");
+    if (diff === 1) return base + " yesterday";
+    if (diff >= 2 && diff <= 6) return base + " " + WEEKDAY_NAMES[d.getDay()];
+    if (diff < 0) {
+      if (diff === -1) return base + " tomorrow";
+      if (diff >= -6) return base + " " + WEEKDAY_NAMES[d.getDay()];
+      return base;
+    }
+    return base;
+  } catch (e) { return base; }
+}
+
 /* YallBot-style personality: sassy, quick-witted, knowledgeable. Never robotic.
    The warning FACTS stay serious; the character lives in the openers, hooks,
    asides, check-ins, and calm-weather chatter around them. */
@@ -4058,44 +4190,87 @@ function articleFor(word) {
   return /^[aeiou]/i.test(word) ? "an" : "a";
 }
 
+/* The state an alert belongs to, for area phrasing (v3.9.47,
+   audit L3): the headline's NWS office state first, then the
+   first UGC zone's state prefix. formatArea used to trust the
+   headline alone, so a product whose headline lacked the office
+   state lost its state entirely — and zone-form area lists
+   (Hawaii's, most territories') were mislabeled "counties". */
+function formatAreaStateCode(p) {
+  try {
+    // The FIRST state code after the office's name words — a
+    // greedy match to the headline's end would capture the "DC"
+    // of "NWS Baltimore MD/Washington DC" instead of Maryland.
+    const hm = String((p && p.headline) || "").match(/NWS\s+(?:[A-Za-z][\w.]*\s+)*?([A-Z]{2})\b/);
+    if (hm && STATE_NAMES[hm[1]]) return hm[1];
+    const ugc = (p && p.geocode && p.geocode.UGC) || [];
+    for (const z of ugc) {
+      const st = String(z).slice(0, 2).toUpperCase();
+      if (STATE_NAMES[st]) return st;
+    }
+  } catch (e) {}
+  return null;
+}
+
+/* The right area-unit word for a state group (v3.9.47, audit
+   L6): Louisiana has parishes, Alaska has boroughs, and a group
+   whose parts arrived WITHOUT a ", ST" suffix is a zone list,
+   not a county list. */
+function areaUnitWord(st, zoneForm, count) {
+  if (zoneForm) return count > 1 ? "zones" : "zone";
+  if (st === "LA") return count > 1 ? "parishes" : "parish";
+  if (st === "AK") return count > 1 ? "boroughs" : "borough";
+  return count > 1 ? "counties" : "county";
+}
+
 /* Say the state once, then the counties: "Texas: Dallas, Tarrant, and Collin counties." */
 function formatArea(p) {
   const areaDesc = p.areaDesc || "";
-  const headline = p.headline || "";
-  // Marine/coastal zones don't follow the county pattern — just expand states.
+  const resolvedState = formatAreaStateCode(p);
+  // Marine/coastal zones don't follow the county pattern — expand
+  // states, and (v3.9.47, audit L4) append the resolved state when
+  // the zone text does not already name it, so a marine warning
+  // is never stateless either.
   if (/waters|coastal|harbor|bay|sound|strait|ocean|gulf/i.test(areaDesc)) {
-    return expandStates(areaDesc);
+    let out = expandStates(areaDesc);
+    if (resolvedState && STATE_NAMES[resolvedState] &&
+        !new RegExp(STATE_NAMES[resolvedState], "i").test(out) &&
+        !new RegExp("\\b" + resolvedState + "\\b").test(out)) {
+      out += ", " + STATE_NAMES[resolvedState];
+    }
+    return out;
   }
   const parts = areaDesc.split(";").map(s => s.trim()).filter(Boolean);
   if (!parts.length) return "";
-  let headlineState = null;
-  const hm = headline.match(/NWS\s+[\w\s\/.\-']+\b([A-Z]{2})\b/);
-  if (hm && STATE_NAMES[hm[1]]) headlineState = hm[1];
   const byState = {};
+  const groupForm = {};
   const noState = [];
   for (const part of parts) {
     const m = part.match(/^(.+?),\s*([A-Z]{2})$/);
     if (m && STATE_NAMES[m[2]]) {
-      if (!byState[m[2]]) byState[m[2]] = [];
+      if (!byState[m[2]]) { byState[m[2]] = []; groupForm[m[2]] = { county: 0, zone: 0 }; }
       byState[m[2]].push(m[1].trim());
+      groupForm[m[2]].county++;
     } else {
       noState.push(part);
     }
   }
   if (noState.length) {
-    const st = headlineState || "";
-    if (!byState[st]) byState[st] = [];
+    const st = resolvedState || "";
+    if (!byState[st]) { byState[st] = []; groupForm[st] = { county: 0, zone: 0 }; }
     byState[st].push(...noState);
+    groupForm[st].zone += noState.length;
   }
   const chunks = [];
   for (const [st, names] of Object.entries(byState)) {
     const uniq = [...new Set(names)];
-    const countyWord = uniq.length > 1 ? "counties" : "county";
+    const form = groupForm[st] || { county: 0, zone: 0 };
+    const unitWord = areaUnitWord(st, form.zone > 0 && form.county === 0, uniq.length);
     // Always name EVERY county — no truncation, no "N more counties".
     const list = uniq.length > 2
       ? uniq.slice(0, -1).join(", ") + ", and " + uniq[uniq.length - 1]
       : uniq.join(" and ");
-    chunks.push(st && STATE_NAMES[st] ? (STATE_NAMES[st] + ": " + list + " " + countyWord) : (list + " " + countyWord));
+    chunks.push(st && STATE_NAMES[st] ? (STATE_NAMES[st] + ": " + list + " " + unitWord) : (list + " " + unitWord));
   }
   return chunks.join(". ");
 }
@@ -4143,9 +4318,9 @@ function expiresSpoken(p) {
   try {
     const e = p.expires || p.ends;
     if (!e) return null;
-    const t = Date.parse(e);
+    const t = new Date(e).getTime();
     if (isNaN(t)) return null;
-    let h, m, mo, tz = "";
+    let h, m, mo, tz = "", dayWord = "";
     const om = String(e).match(/([+-])(\d{2}):?(\d{2})\s*$/);
     if (om) {
       const off = (om[1] === "-" ? -1 : 1) * (parseInt(om[2], 10) + parseInt(om[3], 10) / 60);
@@ -4160,13 +4335,30 @@ function expiresSpoken(p) {
       else if (base === -8) tz = " Pacific Time";
       else if (base === -9) tz = " Alaska Time";
       else if (base === -10) tz = " Hawaii Time";
+      // v3.9.47 (CC7): the day, computed in this same offset
+      // frame — a bare clock time left "until 12 PM" ambiguous
+      // between today and tomorrow. The day words derive from
+      // the same expires/ends timestamp the fingerprint already
+      // hashes raw, so no fingerprint input changes.
+      const nowLocal = new Date(Date.now() + off * 3600000);
+      const dayMs = 86400000;
+      const dDiff = Math.round((Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) -
+        Date.UTC(nowLocal.getUTCFullYear(), nowLocal.getUTCMonth(), nowLocal.getUTCDate())) / dayMs);
+      if (dDiff === 0) dayWord = " today";
+      else if (dDiff === 1) dayWord = " tomorrow";
+      else if (dDiff >= 2) dayWord = " " + WEEKDAY_NAMES[local.getUTCDay()];
     } else {
       const d = new Date(t);
       h = d.getHours(); m = d.getMinutes(); // no offset info — device zone, no label
+      const dayStart = (x) => { const c = new Date(x.getTime()); c.setHours(0, 0, 0, 0); return c.getTime(); };
+      const dDiff = Math.round((dayStart(d) - dayStart(new Date())) / 86400000);
+      if (dDiff === 0) dayWord = " today";
+      else if (dDiff === 1) dayWord = " tomorrow";
+      else if (dDiff >= 2) dayWord = " " + WEEKDAY_NAMES[d.getDay()];
     }
     const ap = h >= 12 ? "PM" : "AM";
     h = h % 12 || 12;
-    return "until " + h + (m ? ":" + String(m).padStart(2, "0") : "") + " " + ap + tz;
+    return "until " + h + (m ? ":" + String(m).padStart(2, "0") : "") + " " + ap + dayWord + tz;
   } catch (err) { return null; }
 }
 
@@ -4271,6 +4463,46 @@ function sentenceCut(s, max) {
   return cut.trimEnd() + ".";
 }
 
+/* The last whole-chunk boundary inside the AREA SPAN of an
+   over-cap announcement (formatArea joins state chunks with
+   ". "), as an absolute cut position, or -1 when no chunk
+   boundary fits inside the budget. The search is confined to
+   the area span: a sentence boundary in the opener or the
+   detail must never be mistaken for a chunk boundary. Used by
+   the announcement budget below (v3.9.47, L7). */
+function chunkBoundaryCut(text, at, max) {
+  const span = text.slice(at, max);
+  const lastEnd = Math.max(span.lastIndexOf(". "), span.lastIndexOf("! "), span.lastIndexOf("? "));
+  if (lastEnd > 20) return at + lastEnd + 1;
+  return -1;
+}
+
+/* The 900-char announcement cap, area-first (v3.9.47, audit L7).
+   The old flat sentenceCut spent the budget in reading order:
+   a 54-zone winter list kept only its first 29 zones, severed
+   mid-phrase, and a 100-county watch lost its last 12 counties.
+   Now the area description is budgeted FIRST: everything
+   through the end of the area survives whole, and only the
+   detail after it is cut. When the area ALONE busts the cap,
+   whole state chunks are kept while they fit; a single oversize
+   chunk is trimmed at a comma, so a county name is never split,
+   and the chunk's own unit word closes the list. */
+function budgetAnnouncement(text, area) {
+  if (text.length <= 900) return text;
+  if (!area) return sentenceCut(text, 900);
+  const at = text.indexOf(area);
+  if (at < 0) return sentenceCut(text, 900);
+  const head = text.slice(0, at + area.length);
+  const room = 900 - head.length;
+  if (room > 0) return head + sentenceCut(text.slice(at + area.length), room);
+  const chunkEnd = chunkBoundaryCut(text, at, 900);
+  if (chunkEnd > 0) return text.slice(0, chunkEnd);
+  const unitM = area.match(/(counties|county|parishes|parish|boroughs|borough|zones|zone)\s*$/);
+  const comma = text.lastIndexOf(", ", Math.min(900, at + area.length));
+  if (comma > at && unitM) return text.slice(0, comma) + " " + unitM[1] + ".";
+  return sentenceCut(text, 900);
+}
+
 function buildAnnouncement(p, f) {
   const event = p.event || "Weather alert";
   const ev = event.toLowerCase();
@@ -4344,7 +4576,7 @@ function buildAnnouncement(p, f) {
     const impacts = extractRoadImpacts(desc);
     if (impacts) text += " They're reporting " + impacts;
   }
-  if (text.length > 900) text = sentenceCut(text, 900);
+  if (text.length > 900) text = budgetAnnouncement(text, area);
   return fixSpokenTimes(text);
 }
 
@@ -4596,9 +4828,18 @@ function stormDetail(desc, f) {
     const ahead = citiesInPath(sm.lat, sm.lon, sm.dirDeg);
     if (ahead.length) bits.push("tracking toward " + ahead.join(" and "));
   }
-  // Storm distance is Texas-only: Justin doesn't want mileage on storms
-  // in other states.
-  if (userLoc && sm.lat != null && isTexasPoint(sm.lat, sm.lon)) {
+  // Storm distance: for TORNADO items the distance phrase is
+  // spoken only when the warned area is in the user's own state
+  // (v3.9.47, Justin's home-state rule — resolved through
+  // alertStateCode against userState, never a hardcoded state;
+  // when either side cannot be resolved, no distance). Other
+  // items keep the long-standing rule: mileage only for storms
+  // physically in Texas.
+  const isTornadoItem = !!f && /tornado/i.test((f.properties && f.properties.event) || "");
+  const distanceOk = isTornadoItem
+    ? !!(userState && alertStateCode(f) === userState)
+    : isTexasPoint(sm.lat, sm.lon);
+  if (userLoc && sm.lat != null && distanceOk) {
     if (sm.posAccurate) {
       // TIME...MOT...LOC gave the storm's actual reported position.
       bits.push("about " + Math.round(distanceMiles(userLoc.lat, userLoc.lon, sm.lat, sm.lon)) +
@@ -4655,6 +4896,51 @@ function startupSummaryText() {
   const r = currentLsrs.length;
   if (!n && !r) return nextStartupClear();
   return nextStartupAlerts()(n, r);
+}
+
+/* The boot opening (v3.9.47, timing audit S2/S3): queued from
+   pollAlerts the moment page 1 of the first poll has been
+   processed — it no longer waits for the whole pagination walk.
+   The opening is TRIMMED: the summary, then at most the three
+   highest-score warnings in effect right now, read in the SHORT
+   form (event, area, expiry, one key detail) instead of the
+   full warning text; the national intensity score and the SPC
+   outlook are NOT queued here — they keep their normal cycles.
+   Read-state semantics are unchanged: the top-3 settle through
+   the same noteNarrated funnel as any other read, so a warning
+   heard in short form at boot counts as read (its full detail
+   stays in the alerts list and its Details read), and a content
+   change still earns it an update-form read later. */
+function queueBootOpening() {
+  if (bootOpeningQueued) return;
+  bootOpeningQueued = true;
+  bootOpeningQueuedAt = Date.now();
+  queueSpeech(startupSummaryText(), 800);
+  const topFeats = [...currentFeatures]
+    .filter(f => /warning/i.test((f.properties || {}).event || ""))
+    // The opening picks skip alerts whose spoken expiry has
+    // already passed (v3.9.46 Fix 8) — the summary counts the
+    // feed, but an expired warning is never read out.
+    .filter(f => !alertExpired(f))
+    .sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}))
+    .slice(0, 3);
+  for (const f of topFeats) {
+    const p = f.properties || {};
+    tourSpokenIds.add(f.id);
+    noteNarrated(f);
+    queueSpeech(buildShortAnnouncement(p), 800, alertMove(f, 7), f.id, p);
+  }
+  // v3.9.33: start the first warning's flight NOW, while the
+  // opening summary is still being read — the map is already
+  // traveling instead of starting its move only after the
+  // summary ends.
+  try {
+    const firstMove = presenter.queue.find(q => q.move);
+    if (firstMove && map) {
+      const pf = startPresenterFlight(firstMove.move.lat, firstMove.move.lon, firstMove.move.zoom || 7);
+      if (pf) pf.preflight = true; // its settle is logged under its own line (v3.9.35)
+    }
+  } catch (e) {}
 }
 
 
@@ -5028,6 +5314,35 @@ function featuresSignature(features) {
 let lastAlertRenderSig = null;   // alerts signature at the last render
 let lastLsrRenderSig = null;     // storm-report signature at the last render
 let pollRenderChanged = true;    // set by processAlerts; gates polygons too
+/* v3.9.47 streaming state (timing audit S1/S4): the first poll
+   processes page 1 as soon as it lands and streams the rest of
+   the walk in behind it. firstWalkInProgress keeps the first-
+   poll baseline (processAlerts) in force for EVERY page of that
+   first walk, so an alert first seen on a later page of the
+   same first poll is baselined, never announced as new — the
+   v3.9.46 first-poll semantics, preserved exactly, just
+   streamed. bootRendersDeferred holds the first poll's list /
+   marker / national renders until the opening is queued, so
+   first paint never competes with the opening's construction. */
+let firstWalkInProgress = false;
+let bootRendersDeferred = false;
+let bootOpeningQueued = false;
+let bootFeedReadyAt = 0;
+let bootOpeningQueuedAt = 0;
+let tourStartLogged = false;
+function flushDeferredBootRenders() {
+  if (!bootRendersDeferred) return;
+  bootRendersDeferred = false;
+  try {
+    if (pollRenderChanged) {
+      lastAlertRenderSig = featuresSignature(currentFeatures);
+      renderAlertsList();
+      renderMarkers();
+      renderNational();
+      drawAlertPolygons(currentFeatures);
+    }
+  } catch (e) {}
+}
 
 /* v3.9.46 (Fix 2): the alerts feed is paginated at 500 and a
    busy day runs past 600 active alerts. The cap is 5 pages
@@ -5035,6 +5350,18 @@ let pollRenderChanged = true;    // set by processAlerts; gates polygons too
    each page keeps the same 15-second timeout discipline. */
 const ALERT_FEED_MAX_PAGES = 5;
 async function pollAlerts() {
+  // v3.9.47 (timing audit S1): the walk STREAMS. Page 1 is
+  // processed — and, on the boot poll, announced from — as soon
+  // as it lands; the remaining pages merge into the same poll
+  // behind it. On the boot poll the first-poll baseline stays in
+  // force for the whole walk (firstWalkInProgress), so a later
+  // page's alerts baseline exactly as they did when the walk was
+  // awaited whole. When the walk completes, the poll counts in
+  // full for every other purpose (signatures, WIS input,
+  // renders). A later-page failure still degrades to the partial
+  // feed; a first-page failure is still the offline path.
+  const bootPoll = !firstAlertPollDone && !bootOpeningQueued;
+  if (bootPoll) { firstWalkInProgress = true; bootRendersDeferred = true; }
   try {
     // Follow data.pagination.next to the end of the feed. The
     // old single fetch only ever saw page 1, and which alerts
@@ -5048,6 +5375,7 @@ async function pollAlerts() {
     const pageIds = new Set();
     let nextUrl = "https://api.weather.gov/alerts/active?status=actual";
     let page = 0;
+    let streamed = false;
     while (nextUrl && page < ALERT_FEED_MAX_PAGES) {
       const r = await fetchWithTimeout(nextUrl, 15000);
       if (!r.ok) {
@@ -5066,15 +5394,37 @@ async function pollAlerts() {
       }
       nextUrl = (data.pagination && data.pagination.next) || null;
       page++;
+      if (!streamed) {
+        streamed = true;
+        currentFeatures = features.slice();
+        processAlerts(currentFeatures);
+        scheduleTourNext();
+        if (bootPoll) {
+          // The opening no longer waits for the whole walk
+          // (timing audit S1/S2), and the deferred first-poll
+          // renders flush right behind it (S4).
+          queueBootOpening();
+          flushDeferredBootRenders();
+        } else if (pollRenderChanged && !bootRendersDeferred) {
+          drawAlertPolygons(currentFeatures);
+        }
+      }
     }
-    currentFeatures = features;
-    processAlerts(features);
-    scheduleTourNext();
-    if (pollRenderChanged) drawAlertPolygons(features);
+    // The walk is complete: process the full feed once more so
+    // the poll counts in full (a no-op merge when page 1 was the
+    // whole feed — the length check below skips it).
+    if (page > 1 || features.length !== currentFeatures.length) {
+      currentFeatures = features;
+      processAlerts(features);
+      scheduleTourNext();
+      if (pollRenderChanged && !bootRendersDeferred) drawAlertPolygons(features);
+    }
+    if (bootPoll && !bootFeedReadyAt) bootFeedReadyAt = Date.now();
     document.getElementById("alert-count").textContent = features.length + (features.length === 1 ? " alert" : " alerts");
   } catch (e) {
     document.getElementById("alert-count").textContent = "feed offline";
   }
+  if (bootPoll) { firstWalkInProgress = false; bootRendersDeferred = false; }
   // v3.9.44 (B2): the first poll — success or failure — retires
   // the boot loading line; the pill already carries the outcome.
   try { const bl = document.getElementById("boot-loading"); if (bl) bl.hidden = true; } catch (e) {}
@@ -6155,7 +6505,23 @@ function parseMdFull(text) {
   let discussion = get(/DISCUSSION\.\.\.\s*([\s\S]*?)(?:\$\$|$)/i);
   // Cut the forecaster signature and the unspeakable ATTN/LAT-LON blocks.
   discussion = discussion.replace(/\.\.[A-Za-z]+\/[A-Za-z]+\.\..*$/s, "").trim();
-  const gust = get(/MOST PROBABLE PEAK (?:WIND GUST|HAIL SIZE)\.\.\.([^\n]+)/i);
+  // The peak-value line is either a WIND GUST or a HAIL SIZE —
+  // they share one field, so the kind is captured too: SPC
+  // states the gust in knots, and (v3.9.47, audit U-B) it is
+  // converted to miles an hour HERE, at extraction, so the
+  // spoken head line is already in plain units. A hail size is
+  // never unit-converted.
+  const gustM = flat.match(/MOST PROBABLE PEAK (WIND GUST|HAIL SIZE)\.\.\.([^\n]+)/i);
+  let gust = "";
+  if (gustM) {
+    gust = gustM[2].replace(/\.\.\./g, ", ").replace(/\s+/g, " ").trim();
+    if (/WIND/i.test(gustM[1])) {
+      gust = gust.replace(/(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*(?:knots?|kts?|kt)\b/i,
+        (m, a, b) => Math.round(parseFloat(a) * 1.15078) + " to " + Math.round(parseFloat(b) * 1.15078) + " miles an hour");
+      gust = gust.replace(/(\d+(?:\.\d+)?)\s*(?:knots?|kts?|kt)\b/i,
+        (m, a) => Math.round(parseFloat(a) * 1.15078) + " miles an hour");
+    }
+  }
   return { concerning, areas, prob, summary, discussion, gust };
 }
 
@@ -6429,6 +6795,41 @@ function reportRoadLine(type, remark, city) {
   return null;
 }
 
+/* The spoken magnitude for a storm report (v3.9.47, audit
+   U-C/U6): the builder used to read only the NUMBER — the feed's
+   unit field was never consulted, so snow and rain amounts were
+   spoken as bare numbers, and a wind report measured in knots
+   would have been mislabeled "mile an hour". Now: a knots value
+   converts to miles an hour; inch-unit amounts (hail, snow,
+   rain) say "inches"; a plain wind/gust number keeps the
+   existing miles-an-hour wording. Shared by the announcement
+   builder and the reports-list renderer so both speak alike. */
+function lsrMagText(p, type) {
+  if (!p || !p.magnitude) return "";
+  const unit = String(p.unit || "").toLowerCase();
+  const val = parseFloat(p.magnitude);
+  if (unit === "knots" || unit === "kt" || unit === "kts") {
+    if (isFinite(val)) return ", " + Math.round(val * 1.15078) + " mile an hour";
+    return ", " + p.magnitude;
+  }
+  let mag = ", " + p.magnitude;
+  if (/hail/.test(type)) mag += (val === 1 ? " inch" : " inches");
+  else if (unit === "inch" || unit === "inches" || unit === "in") mag += (val === 1 ? " inch" : " inches");
+  else if (/wind|gust/.test(type)) mag += " mile an hour";
+  else if (/snow|rain/.test(type)) mag += (val === 1 ? " inch" : " inches");
+  return mag;
+}
+
+/* The county-equivalent word for a storm report's state
+   (v3.9.47, audit L6): parishes in Louisiana, boroughs in
+   Alaska, counties everywhere else. */
+function lsrCountyUnit(stateCode) {
+  const st = String(stateCode || "").toUpperCase();
+  if (st === "LA") return "Parish";
+  if (st === "AK") return "Borough";
+  return "County";
+}
+
 function onNewStormReport(f) {
   const p = f.properties || {};
   const type = lsrTypeName(p);
@@ -6436,16 +6837,11 @@ function onNewStormReport(f) {
   const county = p.county || "";
   const state = expandStates(p.state || "");
   const source = p.source || "a spotter";
-  let mag = "";
-  if (p.magnitude) {
-    mag = ", " + p.magnitude;
-    if (/hail/.test(type)) mag += (parseFloat(p.magnitude) === 1 ? " inch" : " inches");
-    else if (/wind|gust/.test(type)) mag += " mile an hour";
-  }
+  const mag = lsrMagText(p, type);
   const remark = p.remark ? " " + p.remark : "";
   let text = "Storm report. " + type + mag +
     (city ? " over in " + city : "") +
-    (county ? ", " + county + " County" : "") +
+    (county ? ", " + county + " " + lsrCountyUnit(p.state) : "") +
     (state ? ", " + state : "") + ". ";
   // v3.9.36: the report's own valid time is spoken (deep-dive
   // #4), so a report can never sound live when it isn't — a
@@ -6454,7 +6850,10 @@ function onNewStormReport(f) {
   let validMs = NaN;
   try { validMs = new Date(p.valid).getTime(); } catch (e) {}
   if (isFinite(validMs)) {
-    const validStr = formatClockTime(validMs);
+    // v3.9.47 (CC7): the day rides along ("reported at 2:15 PM
+    // today" / "11:42 AM yesterday") so a past time can never be
+    // mistaken for a future deadline.
+    const validStr = formatClockTimeWithDay(validMs);
     if (validStr) text += "That was reported at " + validStr + ". ";
   }
   // How far it is from the listener — the detail that makes it real.
@@ -6463,8 +6862,16 @@ function onNewStormReport(f) {
     const gc = f.geometry && f.geometry.coordinates;
     if (gc && gc.length >= 2) { plon = parseFloat(gc[0]); plat = parseFloat(gc[1]); }
   }
-  // Texas-only: no mileage on reports from other states.
-  if (userLoc && isFinite(plat) && isFinite(plon) && isTexasPoint(plat, plon)) {
+  // Distance: TORNADO reports speak it only in the user's own
+  // state (v3.9.47, Justin's home-state rule — the report's own
+  // state field against userState, never hardcoded; unresolved
+  // on either side means no distance). Every other report type
+  // keeps the long-standing rule: mileage only for reports
+  // physically in Texas.
+  const lsrDistanceOk = /tornado/.test(type)
+    ? !!(userState && String(p.state || "").toUpperCase() === userState)
+    : isTexasPoint(plat, plon);
+  if (userLoc && isFinite(plat) && isFinite(plon) && lsrDistanceOk) {
     text += "That's about " + Math.round(distanceMiles(userLoc.lat, userLoc.lon, plat, plon)) +
       " miles " + compassDir(userLoc.lat, userLoc.lon, plat, plon) + " of you. ";
   }
@@ -6504,7 +6911,11 @@ const alertLastSeenAt = new Map();
 function processAlerts(features) {
   const now = Date.now();
   const liveIds = new Set();
-  const silentFirst = !firstAlertPollDone;
+  // v3.9.47: the first-poll baseline also covers the streamed
+  // pages of the first walk (firstWalkInProgress) — an alert
+  // first seen on page 3 of the FIRST poll is baselined, never
+  // announced as new, exactly as when the walk was awaited whole.
+  const silentFirst = !firstAlertPollDone || firstWalkInProgress;
   const newOnes = [];
   for (const f of features) {
     liveIds.add(f.id);
@@ -6561,9 +6972,14 @@ function processAlerts(features) {
   }
   // v3.9.27: rebuild the lists/markers/national panel only when the feed
   // data actually changed — an unchanged poll costs a hash, not a redraw.
+  // v3.9.47 (timing audit S4): during the boot poll the renders
+  // are deferred until the opening is queued — the signature is
+  // still computed (pollRenderChanged stays truthful for the
+  // polygon gate), but lastAlertRenderSig is NOT advanced, so
+  // flushDeferredBootRenders renders exactly once, after.
   const sig = featuresSignature(features);
   pollRenderChanged = sig === null || sig !== lastAlertRenderSig;
-  if (pollRenderChanged) {
+  if (pollRenderChanged && !bootRendersDeferred) {
     lastAlertRenderSig = sig;
     renderAlertsList();
     renderMarkers();
@@ -6746,13 +7162,8 @@ function renderNational() {
   for (const f of lsrs.slice(0, 25)) {
     const p = f.properties || {};
     const type = lsrTypeName(p);
-    let mag = "";
-    if (p.magnitude) {
-      mag = ", " + p.magnitude;
-      if (/hail/.test(type)) mag += (parseFloat(p.magnitude) === 1 ? " inch" : " inches");
-      else if (/wind|gust/.test(type)) mag += " mile an hour";
-    }
-    const where = [p.city, p.county ? p.county + " County" : "", expandStates(p.state || "")]
+    const mag = lsrMagText(p, type);
+    const where = [p.city, p.county ? p.county + " " + lsrCountyUnit(p.state) : "", expandStates(p.state || "")]
       .filter(Boolean).join(", ");
     const b = document.createElement("button");
     b.type = "button";
@@ -7504,49 +7915,14 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
       queueSpeech("Quick heads up — " + report + " If it happens again, tell me exactly what you were doing.", 800);
     }
   } catch (e) {}
-  // Straight to the weather on open: alert summary, then the top
-  // warnings in effect right now, then the national intensity score and
-  // the SPC outlook. No opener and no jokes — the reports start
-  // immediately.
-  pollAlerts().then(async () => {
-    queueSpeech(startupSummaryText(), 800);
-    // Live start (v3.9.28): at most the three highest-score WARNINGS in
-    // effect right now — what is actually happening as the app opens.
-    // Everything else active was baselined in processAlerts and is
-    // narrated only if it updates or is re-issued.
-    const topFeats = [...currentFeatures]
-      .filter(f => /warning/i.test((f.properties || {}).event || ""))
-      // v3.9.46 (Fix 8): the opening picks skip alerts whose
-      // spoken expiry has already passed — the summary counts
-      // the feed, but an expired warning is never read out.
-      .filter(f => !alertExpired(f))
-      .sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}))
-      .slice(0, 3);
-    for (const f of topFeats) {
-      const p = f.properties || {};
-      tourSpokenIds.add(f.id);
-      noteNarrated(f);
-      queueSpeech(buildAnnouncement(p, f), 800, alertMove(f, 7), f.id, p);
-    }
-    // v3.9.33: start the first warning's flight NOW, while the
-    // opening summary is still being read — the map is already
-    // traveling (on cold boot tiles, under a busy first render)
-    // instead of starting its move only after the summary ends.
-    // The summary's own head-start would do this seconds later;
-    // doing it here removes the session-start lag where the voice
-    // reached the first location before the map did.
-    try {
-      const firstMove = presenter.queue.find(q => q.move);
-      if (firstMove && map) {
-        const pf = startPresenterFlight(firstMove.move.lat, firstMove.move.lon, firstMove.move.zoom || 7);
-        if (pf) pf.preflight = true; // its settle is logged under its own line (v3.9.35)
-      }
-    } catch (e) {}
-    const wis = wisText();
-    if (wis) queueSpeech(wis, 800);
-    const spc = await spcOutlookText();
-    if (spc) queueSpeech(spc, 800);
-  });
+  // Straight to the weather on open. v3.9.47: the opening is
+  // queued from INSIDE the first pollAlerts, the moment page 1
+  // has been processed (queueBootOpening — summary + top-3
+  // warnings in the short form; WIS and SPC keep their normal
+  // cycles and are not queued at boot). Everything else active
+  // was baselined in processAlerts and is narrated only if it
+  // updates or is re-issued.
+  pollAlerts();
   // Traffic hazards near you — live since v3.9.29.
   pollTraffic();
   setTimeout(pollTraffic, 30000); // location may arrive late
