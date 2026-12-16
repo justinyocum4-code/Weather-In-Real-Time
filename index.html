@@ -742,6 +742,16 @@ svg.leaflet-image-layer.leaflet-interactive path {
     border-radius: 12px; padding: 10px 18px; font-size: 17px; font-weight: bold;
     min-height: 48px; flex: none; }
   #btn-settings:focus, #btn-settings:hover { background: var(--gold); color: #111; outline: 5px solid #fff; box-shadow: 0 0 0 8px rgba(255,215,0,.35); }
+  /* Reports entries (v3.9.44, audit L5): this class had NO rule at
+     all until now — the text rendered at the inherited default.
+     The base rule states that same 16px explicitly so the phone
+     rendering is unchanged; tv-mode below raises it. */
+  .report-entry { font-size: 16px; }
+  /* Boot loading line (v3.9.44, audit B2): visible from the first
+     paint of the shell, over the map area; the first alert poll —
+     success or failure — hides it (see pollAlerts). */
+  #boot-loading { position: absolute; top: 120px; left: 0; right: 0; z-index: 9;
+    text-align: center; color: #ddd; font-size: 18px; text-shadow: 0 0 6px #000; }
   /* Panels */
   .panel { position: absolute; z-index: 20; left: 0; right: 0; bottom: 0; max-height: 70%;
     background: #0a0a0a; border-top: 3px solid var(--gold); overflow-y: auto; padding: 16px; }
@@ -780,9 +790,12 @@ svg.leaflet-image-layer.leaflet-interactive path {
   .setting-row button.toggle:focus { outline: 5px solid #fff; box-shadow: 0 0 0 8px rgba(255,215,0,.35); }
   /* TV mode: bigger text and touch targets for couch distance */
   body.tv-mode #top-bar h1 { font-size: 30px; }
-  body.tv-mode #top-bar { font-size: 22px; padding: 16px; }
+  /* v3.9.44 (L9): the tv top padding grows to 20px for the overscan
+     safe margin and the bottom shrinks to 12px, so the bar stays
+     exactly 92px tall and the banner anchor below (104px) clears it. */
+  body.tv-mode #top-bar { font-size: 22px; padding: 20px 16px 12px; }
   body.tv-mode #btn-settings { font-size: 22px; padding: 14px 22px; min-height: 60px; }
-  body.tv-mode .panel { padding: 24px; }
+  body.tv-mode .panel { padding: 24px; max-height: 85%; }
   body.tv-mode .panel h2 { font-size: 30px; }
   body.tv-mode .panel button.big { font-size: 22px; padding: 20px; }
   body.tv-mode .setting-row { font-size: 22px; padding: 16px 4px; }
@@ -790,6 +803,27 @@ svg.leaflet-image-layer.leaflet-interactive path {
   body.tv-mode #side-drawer { width: min(480px, 82%); padding: 28px 20px; }
   body.tv-mode #side-drawer h2 { font-size: 32px; }
   body.tv-mode #side-drawer button.menu-item { font-size: 24px; padding: 22px; min-height: 84px; }
+  /* v3.9.44 TV layout pass (audit §6, L1–L11): the elements tv-mode
+     used to forget — the threat banner above all. Every rule here
+     lives under body.tv-mode; the phone layout below the trigger is
+     untouched, and #radar-map is deliberately never resized (§7). */
+  body.tv-mode #threat-banner { font-size: 26px; padding: 14px 20px; top: 104px; left: 48px; right: 48px; }
+  body.tv-mode #alert-count { font-size: 22px; padding: 6px 16px; }
+  body.tv-mode #clock { font-size: 20px; }
+  body.tv-mode .report-entry { font-size: 20px; line-height: 1.45; }
+  body.tv-mode .alert-item small { font-size: 18px; }
+  body.tv-mode #national-list h3 { font-size: 26px; }
+  body.tv-mode #settings-panel p { font-size: 18px !important; }
+  body.tv-mode #voice-detail { font-size: 16px !important; }
+  body.tv-mode .lsr-icon span { font-size: 30px; line-height: 34px; }
+  body.tv-mode .traffic-icon span { font-size: 28px; line-height: 32px; }
+  body.tv-mode #boot-loading { font-size: 24px; top: 150px; }
+  /* v3.9.44 (G2): the radar frame filter's drop-shadow term is a
+     full-screen blur pass the compositor re-runs on every dissolve
+     frame — on TV silicon it buys a glow and costs smoothness.
+     Under tv-mode the glow goes; the colour terms stay. The phone
+     keeps the full filter (the base rule above is untouched). */
+  body.tv-mode .leaflet-tile-pane .radar-frame { filter: saturate(2.1) brightness(1.3) contrast(1.15); }
 </style>
 </head>
 <body>
@@ -801,10 +835,12 @@ svg.leaflet-image-layer.leaflet-interactive path {
     <button type="button" id="btn-settings" aria-label="Settings">Settings</button>
     <h1>WEATHER IN REAL TIME</h1>
     <span id="clock"></span>
-    <span id="alert-count" role="status">0 alerts</span>
+    <span id="alert-count" role="status">Loading…</span>
   </div>
 
   <div id="threat-banner" role="status" aria-live="polite"></div>
+
+  <div id="boot-loading" role="status">Loading the weather…</div>
 
   <div id="alerts-panel" class="panel" hidden>
     <div class="close-row"><button type="button" class="big" id="btn-close-alerts" style="width:auto;display:inline-block;">Close</button></div>
@@ -917,8 +953,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.43";
-const WRT_VERSION_CODE = 101;
+const WRT_VERSION = "3.9.44";
+const WRT_VERSION_CODE = 102;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -983,6 +1019,10 @@ function expandStates(text) {
 let utteranceSeq = 0;
 const pvIdMap = {}; // native utterance id -> our speaker id
 function ttsSpeak(text, score) {
+  // v3.9.44 (B5): the session's first utterance stamps the
+  // boot-timing record (the boot section owns it; guarded so the
+  // narration core never depends on it being present).
+  try { noteBootSpeech(); } catch (e) {}
   text = expandStates(text);
   voice.lastSpoken = text;
   const id = "s" + (++utteranceSeq);
@@ -2153,11 +2193,30 @@ let radarTileTemplate = ""; // set by loadRadar() for the current frame set
    (visible arrival, v3.9.34 — see viewTilesReady). */
 let baseTileLayer = null, transportTileLayer = null, labelTileLayer = null;
 
+/* v3.9.44: the one gate every TV-gated page behaviour reads —
+   the layer construction below (retina base, WMS frame size,
+   RainViewer size). tvMode() is the persisted, user-owned state:
+   by the time anything builds layers it already reflects the
+   native shell's television signal, the UA sniff, the viewport
+   test and the manual toggle (see the TV-mode section). Guarded
+   so contexts without the TV section (and only those) read as
+   phone. */
+function tvModeOn() {
+  try { return typeof tvMode === "function" && tvMode(); } catch (e) { return false; }
+}
+
 function initMap() {
   if (typeof L === "undefined") {
     queueSpeech("Map library failed to load. Alerts will still be voiced.", 800);
     return;
   }
+  // v3.9.44 (B4): the IEM reachability probe starts NOW, in
+  // parallel with the base layers' first tiles. It used to sit
+  // serially inside the first radar build, where its 9-second
+  // timeout stood between the user and any radar picture at all
+  // (audit §A). The promise is memoised; the radar build below
+  // consumes it when it needs the answer.
+  try { iemReachable(); } catch (e) {}
   map = L.map("radar-map", { keyboard: false, zoomControl: false, attributionControl: false,
     // Tiles pop in fully opaque instead of cross-fading: on low-power TV
     // sticks the per-frame fade compositing reads as blotches mid-pan.
@@ -2181,6 +2240,13 @@ function initMap() {
   // unverified one).
   baseTileLayer = L.tileLayer(BASE_TILE_TEMPLATE, {
     attribution: "Imagery: Esri World Imagery",
+    // v3.9.44 (G1): on TV every layer is displayed at twice the
+    // resolution it was fetched at (density 2.0), which is why
+    // the picture looked soft on the big screen. Retina tiles
+    // fetch the base imagery one zoom deeper — native sharpness.
+    // Base layer only: the overlays are linework (their softness
+    // barely reads) and their native-zoom cap is correct as is.
+    detectRetina: tvModeOn(),
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
   transportTileLayer = L.tileLayer(TRANSPORT_TILE_TEMPLATE, {
@@ -2192,6 +2258,15 @@ function initMap() {
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
   alertPolyLayer = L.layerGroup().addTo(map);
+  // v3.9.44 (B3): the boot load installs radar frame 0 only — the
+  // full 16-frame preload burst used to compete with the base
+  // layers, the first poll and the pre-flight for the TV's CPU
+  // and bandwidth during exactly the seconds the first picture
+  // was trying to paint (audit §A). The flag is consumed by the
+  // first loadRadarNow; the full frame set arrives with the
+  // first scheduled 5-minute refresh below. Gates consult frame
+  // 0, which is the frame that loads.
+  radarBootPending = true;
   loadRadar();
   loadStormCells();
   startIdleDrift();
@@ -2483,6 +2558,15 @@ function radarTickMs() {
    (the next 5-minute tick, or the in-flight load's own fresh
    frames, cover it). */
 let radarLoadInFlight = false;
+/* v3.9.44 (B3): set by initMap for the boot load only, consumed
+   by the first loadRadarNow that runs — that load installs frame
+   0 alone instead of the full frame set. Every later load (the
+   5-minute refresh, the Smooth-radar toggle) builds the full set
+   as always. If a memory-pressure window defers the boot load,
+   the flag survives until a load actually runs — still a
+   boot-like situation (no frames at all), so frame 0 first
+   remains the right shape. */
+let radarBootPending = false;
 async function loadRadar() {
   // v3.9.38: preload is suspended during a memory-pressure window
   // — building a whole new frame set is the app's biggest memory
@@ -2504,11 +2588,22 @@ async function loadRadar() {
 }
 async function loadRadarNow() {
   if (!map) return;
+  // v3.9.44 (B3+B4): the boot load. Frame 0 is built from the
+  // primary source (IEM) WITHOUT awaiting the reachability probe
+  // — the probe started at initMap and runs in parallel, and its
+  // answer governs the full build at the first refresh. If IEM
+  // really is down, frame 0's tiles error (Leaflet still
+  // completes the layer's load) and the refresh swaps in the
+  // fallback picture; the first paint is never held hostage to a
+  // 9-second probe timeout again.
+  const bootFrameOnly = radarBootPending;
+  radarBootPending = false;
   // Build the new frame set FIRST, hidden. The old animation keeps playing
   // underneath until the new frames are loaded — the radar never gaps.
   const epochMin = Math.floor(Date.now() / 60000); // cache-buster per refresh
   const newLayers = [];
-  if (await iemReachable()) {
+  const iemUp = bootFrameOnly ? true : await iemReachable();
+  if (iemUp) {
     // Iowa Environmental Mesonet: the real NWS NEXRAD Level-III base
     // reflectivity mosaic — the TV-news look. Frame count comes from the
     // Smooth radar setting (16 frames = an 80-minute loop, 8 = 40
@@ -2540,13 +2635,20 @@ async function loadRadarNow() {
       const t = new Date(Date.now() - m * 60000);
       t.setUTCSeconds(0, 0);
       t.setUTCMinutes(Math.floor(t.getUTCMinutes() / 5) * 5);
-      newLayers.push(L.tileLayer.wms("https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q.cgi", {
+      const wmsOpts = {
         layers: "nexrad-n0q-900913", format: "image/png", transparent: true,
         time: t.toISOString().replace(/\.\d+Z$/, "Z"),
         opacity: 0, zIndex: 10, className: "radar-frame",
         keepBuffer: 5, updateWhenIdle: false,
         attribution: "Radar: Iowa Environmental Mesonet / NOAA NEXRAD"
-      }));
+      };
+      // v3.9.44 (G4): on TV the four WMS frames render at 512px
+      // tiles instead of upscaling 256px ones across the big
+      // screen. Behind the TV gate only — the phone's options
+      // object is exactly what it was. Whether the heavier
+      // server render earns its keep is a device verdict.
+      if (tvModeOn()) wmsOpts.tileSize = 512;
+      newLayers.push(L.tileLayer.wms("https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q.cgi", wmsOpts));
     }
   } else {
     // Fallback: RainViewer, if the IEM tiles are unreachable.
@@ -2561,8 +2663,12 @@ async function loadRadarNow() {
       // (the feed carries ~13, ten minutes apart).
       const frames = past.slice(-radarFrameCount());
       let firstUrl = "";
+      // v3.9.44 (G3): RainViewer serves the same frames at 512px —
+      // on TV the fallback picture uses them (the phone keeps the
+      // 256px path, byte for byte).
+      const rvSize = tvModeOn() ? 512 : 256;
       for (const f of frames) {
-        const url = "https://tilecache.rainviewer.com" + f.path + "/256/{z}/{x}/{y}/5/1_1.png"; // 5 = NEXRAD Level III palette
+        const url = "https://tilecache.rainviewer.com" + f.path + "/" + rvSize + "/{z}/{x}/{y}/5/1_1.png"; // 5 = NEXRAD Level III palette
         if (!firstUrl) firstUrl = url;
         newLayers.push(L.tileLayer(url, { opacity: 0, zIndex: 10, className: "radar-frame", keepBuffer: 5, updateWhenIdle: false }));
       }
@@ -2570,16 +2676,26 @@ async function loadRadarNow() {
     } catch (e) { return; }
   }
   if (!newLayers.length) return;
+  // v3.9.44 (B3): a boot load installs ONE frame — frame 0 on the
+  // IEM path (the current-time frame, the loop's canonical parked
+  // frame), the newest frame on the RainViewer path (the freshest
+  // picture the fallback has). The uninstalled layer objects are
+  // never added to the map, so they never fetch; the first
+  // refresh builds and installs the full set as always.
+  let installLayers = newLayers;
+  if (bootFrameOnly) {
+    installLayers = [iemUp ? newLayers[0] : newLayers[newLayers.length - 1]];
+  }
   // Preload: put every frame on the map at opacity 0 so its tiles fetch
   // now. Wait until they're loaded (10s cap, v3.9.35 — the preload
   // overlap doubles the radar's tile load while it runs, so its
   // window is kept short) before starting the loop.
-  for (const l of newLayers) l.addTo(map);
+  for (const l of installLayers) l.addTo(map);
   await new Promise((resolve) => {
     let n = 0;
     const timer = setTimeout(resolve, 10000);
-    for (const l of newLayers) {
-      l.on("load", () => { if (++n >= newLayers.length) { clearTimeout(timer); resolve(); } });
+    for (const l of installLayers) {
+      l.on("load", () => { if (++n >= installLayers.length) { clearTimeout(timer); resolve(); } });
     }
   });
   // Swap: retire the old frames, reveal frame 0, start the loop.
@@ -2587,7 +2703,7 @@ async function loadRadarNow() {
   // crossfade smoothly with zero blank flicker.
   for (const l of radarLayers) { try { map.removeLayer(l); } catch (e) {} }
   stopRadarAnim();
-  radarLayers = newLayers;
+  radarLayers = installLayers;
   radarDetachedFrames = []; // v3.9.41: the retired generation's detached frames go with it
   warmedTileUrls.clear(); // tile URLs changed with the new frame set
   radarFrameIndex = 0;
@@ -4569,6 +4685,9 @@ async function pollAlerts() {
   } catch (e) {
     document.getElementById("alert-count").textContent = "feed offline";
   }
+  // v3.9.44 (B2): the first poll — success or failure — retires
+  // the boot loading line; the pill already carries the outcome.
+  try { const bl = document.getElementById("boot-loading"); if (bl) bl.hidden = true; } catch (e) {}
   // Storm reports (spotters, law enforcement, emergency management) — separate feed.
   pollStormReports();
 }
@@ -6478,6 +6597,18 @@ document.getElementById("tgl-music").addEventListener("click", () => {
 });
 
 /* TV mode: large text and buttons for couch distance. */
+/* v3.9.44: the native shell knows the device class authoritatively
+   (its UiModeManager television check) and answers through the
+   LynxosNative bridge. The page's UA sniff below was the only
+   trigger before, and whether the Onn's WebView UA carries one of
+   its tokens was never verifiable — this is the trustworthy
+   signal; the sniff and the viewport test remain as fallbacks,
+   and the manual toggle still wins over all of them. */
+function nativeTvMode() {
+  try {
+    return typeof LynxosNative !== "undefined" && !!LynxosNative.isTelevision && LynxosNative.isTelevision();
+  } catch (e) { return false; }
+}
 function tvMode() { return store.get("tv_mode", "0") === "1"; }
 function applyTvMode() {
   document.body.classList.toggle("tv-mode", tvMode());
@@ -6493,12 +6624,22 @@ document.getElementById("tgl-tvmode").addEventListener("click", () => {
 });
 /* Auto-detect TV hardware: on Android TV / Google TV / Fire TV the
    text and buttons go large and the D-pad side menu is the way around.
-   Only kicks in when the user has never touched the TV-mode toggle. */
+   Only kicks in when the user has never touched the TV-mode toggle.
+   v3.9.44: three signals, strongest first — the native shell's
+   television check, the UA sniff, and (L12) a boot-time viewport
+   test: a large landscape viewport cannot be a phone in portrait
+   use, and unlike the UA token the size is measurable on the
+   device itself. Any one of them turns TV mode on; a manual
+   toggle, once touched, outranks all three. */
 (function autoTvMode() {
   try {
     if (store.get("tv_mode", null) !== null) return;
     const ua = navigator.userAgent || "";
-    if (/(Android TV|GoogleTV|Fire TV|AFT|SmartTV|HbbTV)/i.test(ua)) {
+    let tv = nativeTvMode() || /(Android TV|GoogleTV|Fire TV|AFT|SmartTV|HbbTV)/i.test(ua);
+    if (!tv) {
+      try { tv = (window.innerWidth || 0) >= 900 && (window.innerWidth || 0) > (window.innerHeight || 0); } catch (e) {}
+    }
+    if (tv) {
       store.set("tv_mode", "1");
       applyTvMode();
       queueSpeech("TV mode on.", 60);
@@ -6556,6 +6697,15 @@ window.__wrtCloseUi = function () {
   } else if (!drawerOpen()) {
     queueSpeech("Closed.", 60);
   }
+};
+window.__wrtOpenSettings = function () {
+  // v3.9.44: the native shell's hold-OK signal lands here (TV
+  // only — the shell gates the hold on its television check).
+  // Exactly the steps the Settings button's own handler takes,
+  // so the two routes can never drift apart in behaviour.
+  panelFromDrawer = false;
+  showPanel("settings-panel");
+  document.getElementById("btn-close-settings").focus();
 };
 syncUiOpen();
 
@@ -6707,6 +6857,68 @@ function tickClock() {
   document.getElementById("clock").textContent = h + ":" + String(m).padStart(2, "0") + " " + ap;
 }
 
+/* ============ Boot timing + the startup line (v3.9.44) ============
+   Audit §A: a cold start on the TV was 1–2 minutes of black,
+   silent screen — nothing visible, nothing spoken, until the
+   national feed and the voice engine had both finished. Three
+   records make the wait honest and measurable: B1's startup line
+   (queued through the presenter before the first poll, so the
+   silence is announced instead of unexplained), B2's loading
+   state (the markup's pill and #boot-loading line, retired by
+   the first poll), and this section's B5 record — one Reports
+   entry at the session's first utterance, stamping when the
+   shell first painted, when the voice engine reported ready,
+   and when the first report was handed to it. The presenter's
+   verified-arrival discipline is untouched: none of this is a
+   report, and the first report still waits for its gate. */
+const BOOT_T0 = Date.now();
+let bootPaintAt = 0, bootVoiceReadyAt = 0, bootSpeechAt = 0, bootTimingLogged = false;
+function bootSecs(t) { return (Math.max(0, t - BOOT_T0) / 1000).toFixed(1); }
+function noteBootPaint() { if (!bootPaintAt) bootPaintAt = Date.now(); }
+function maybeLogBootTiming() {
+  if (bootTimingLogged || !bootSpeechAt) return;
+  bootTimingLogged = true;
+  try {
+    if (!bootVoiceReadyAt && typeof LynxosTts !== "undefined" && LynxosTts.isReady && LynxosTts.isReady()) {
+      bootVoiceReadyAt = bootSpeechAt;
+    }
+    addReport("App: started in " + bootSecs(bootSpeechAt) + " seconds (first picture " +
+      (bootPaintAt ? bootSecs(bootPaintAt) : "?") + " s, voice ready " +
+      (bootVoiceReadyAt ? bootSecs(bootVoiceReadyAt) : "?") + " s, first report " +
+      bootSecs(bootSpeechAt) + " s).");
+  } catch (e) {}
+}
+function armBootTiming() {
+  try {
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => noteBootPaint());
+    setTimeout(noteBootPaint, 1500); // fallback if rAF is starved before the first paint
+    const iv = setInterval(() => {
+      try {
+        if (!bootVoiceReadyAt && typeof LynxosTts !== "undefined" && LynxosTts.isReady && LynxosTts.isReady()) {
+          bootVoiceReadyAt = Date.now();
+        }
+        if (bootVoiceReadyAt || Date.now() - BOOT_T0 > 120000) clearInterval(iv);
+      } catch (e) { clearInterval(iv); }
+    }, 250);
+  } catch (e) {}
+}
+function noteBootSpeech() {
+  if (bootSpeechAt) return;
+  bootSpeechAt = Date.now();
+  maybeLogBootTiming();
+}
+/* B1: one short line, queued once, before the first alert poll.
+   It rides the presenter like everything else, so it cannot
+   collide with the first report — and it is not a delay added
+   to the weather: it occupies the silence that used to be
+   there, and the first real report follows it immediately. */
+let bootLineQueued = false;
+function queueBootLine() {
+  if (bootLineQueued) return;
+  bootLineQueued = true;
+  queueSpeech("Weather In Real Time is starting up.", 60);
+}
+
 /* ============ Boot ============ */
 document.getElementById("app-version").textContent = WRT_VERSION;
 syncVoiceToggle();
@@ -6717,6 +6929,12 @@ syncMusicToggle();
 updateLocStatus();
 tickClock();
 setInterval(tickClock, 30000);
+// v3.9.44 (B1+B5): the startup line is queued and the boot clock
+// armed BEFORE the map builds and the first poll fires — on a
+// cold TV start these are the first things the app does, not the
+// last (audit §A).
+queueBootLine();
+armBootTiming();
 initMap();
 // No in-app location dialog anymore (v3.0): on a fresh install with no saved
 // location, make one silent geolocation request so the native Android
