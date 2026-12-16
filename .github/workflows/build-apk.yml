@@ -217,6 +217,29 @@ jobs:
               private boolean ttsReady = false;
               private String pendingTts = null;
               private long lastBackPress = 0;
+              // v3.9.44: the device class, asked of the system once in
+              // onCreate — the authoritative television signal. It gates
+              // the remote holds below and answers the page through the
+              // LynxosNative bridge (the page's UA sniff was a guess).
+              private boolean isTelevision = false;
+              // v3.9.44: hold-OK state (TV only). A DPAD_CENTER / ENTER
+              // press arms a 600 ms timer on its first DOWN; if the key
+              // is still down when it fires, Settings opens through the
+              // page handshake and the press's release is swallowed, so
+              // the hold never also clicks whatever holds focus. Short
+              // presses pass through completely untouched.
+              private final android.os.Handler keyHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+              private boolean okKeyDown = false;
+              private boolean okHoldFired = false;
+              private boolean swallowOkUp = false;
+              private final Runnable okHoldRunnable = new Runnable() {
+                  @Override public void run() {
+                      if (!okKeyDown || okHoldFired) return;
+                      okHoldFired = true;
+                      swallowOkUp = true;
+                      try { if (webView != null) webView.evaluateJavascript("if(window.__wrtOpenSettings)window.__wrtOpenSettings();", null); } catch (Exception ignored) {}
+                  }
+              };
               private int ttsUtteranceSeq = 0;
               // v3.9.18: the AI voice is gone — the device voice is the only
               // voice. Last utterance outcome in plain words, for Settings.
@@ -292,6 +315,17 @@ jobs:
                           }
                       });
                   } catch (Throwable ignored) {}
+                  // v3.9.44: ask the system what kind of device this is,
+                  // before anything renders. UiModeManager is the
+                  // authoritative answer (the manifest already declares
+                  // the leanback feature); the page reads it through the
+                  // LynxosNative bridge and the remote holds below gate
+                  // on it. On a phone this is false and every v3.9.44
+                  // behaviour in this shell stays off.
+                  try {
+                      android.app.UiModeManager um = (android.app.UiModeManager) getSystemService(UI_MODE_SERVICE);
+                      isTelevision = um != null && um.getCurrentModeType() == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
+                  } catch (Exception ignored) {}
                   webView = new WebView(this);
                   webView.setBackgroundColor(0xFF000000); // never flash white on load/redraw
                   webView.getSettings().setJavaScriptEnabled(true);
@@ -390,6 +424,15 @@ jobs:
                           try { getSharedPreferences("weather_realtime", MODE_PRIVATE).edit().remove(key).commit(); } catch (Exception ignored) {}
                       }
                   }, "LynxosStore");
+                  // v3.9.44: the shell's device-class answer for the
+                  // page (see isTelevision above). One question, one
+                  // boolean — the page keeps its UA sniff and its
+                  // manual toggle as fallbacks, but this is the
+                  // signal it trusts first.
+                  webView.addJavascriptInterface(new Object() {
+                      @JavascriptInterface
+                      public boolean isTelevision() { return isTelevision; }
+                  }, "LynxosNative");
                   initTts();
                   /* The device voice is the ONLY voice (v3.9.31: the Edge
                      network voice was removed at Justin's direction
@@ -1182,6 +1225,74 @@ jobs:
               protected void onSaveInstanceState(Bundle outState) {
                   super.onSaveInstanceState(outState);
                   if (webView != null) { webView.saveState(outState); }
+              }
+              /* v3.9.44: TV remote holds (audit §B, K1–K3). Both are
+                 gated on isTelevision; on a phone every key path in
+                 this shell behaves exactly as it did before.
+                 Hold OK → Settings: dispatchKeyEvent sees every key
+                 before the window does, which is what a hold needs —
+                 the page cannot tell a hold from a click (the click
+                 fires on release). The hold arms on the first DOWN,
+                 fires at ~600 ms through the page handshake
+                 (__wrtOpenSettings, the sibling of __wrtCloseUi),
+                 swallows its own auto-repeats and its release, and
+                 lets every short press through untouched.
+                 Hold Back → exit: the documented tracking pattern.
+                 A short Back keeps today's behaviour end to end —
+                 the event is tracked here, and the untouched
+                 onKeyUp default still routes it to onBackPressed
+                 (close UI via the handshake, else double-press
+                 exit) — while a held Back lands in onKeyLongPress
+                 and finishes the activity outright. No Toast stands
+                 between a blind user and the exit: the hold IS the
+                 confirmation. */
+              @Override
+              public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+                  if (isTelevision && event != null) {
+                      int kc = event.getKeyCode();
+                      if (kc == android.view.KeyEvent.KEYCODE_DPAD_CENTER || kc == android.view.KeyEvent.KEYCODE_ENTER) {
+                          if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                              if (event.getRepeatCount() == 0 && !okKeyDown) {
+                                  okKeyDown = true;
+                                  okHoldFired = false;
+                                  keyHandler.postDelayed(okHoldRunnable, 600);
+                              }
+                              if (okHoldFired) return true; // repeats after the hold fired are ours
+                          } else if (event.getAction() == android.view.KeyEvent.ACTION_UP) {
+                              boolean swallow = swallowOkUp;
+                              okKeyDown = false;
+                              okHoldFired = false;
+                              swallowOkUp = false;
+                              keyHandler.removeCallbacks(okHoldRunnable);
+                              if (swallow) return true; // the hold's release must not click
+                          }
+                      }
+                  }
+                  return super.dispatchKeyEvent(event);
+              }
+              @Override
+              public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
+                  if (isTelevision && keyCode == android.view.KeyEvent.KEYCODE_BACK) {
+                      event.startTracking();
+                      return true;
+                  }
+                  return super.onKeyDown(keyCode, event);
+              }
+              @Override
+              public boolean onKeyLongPress(int keyCode, android.view.KeyEvent event) {
+                  if (isTelevision && keyCode == android.view.KeyEvent.KEYCODE_BACK) {
+                      finish();
+                      return true;
+                  }
+                  return super.onKeyLongPress(keyCode, event);
+              }
+              @Override
+              public boolean onKeyUp(int keyCode, android.view.KeyEvent event) {
+                  if (isTelevision && keyCode == android.view.KeyEvent.KEYCODE_BACK
+                          && (event.getFlags() & android.view.KeyEvent.FLAG_CANCELED_LONG_PRESS) != 0) {
+                      return true; // the long press already exited; its release is not a short press
+                  }
+                  return super.onKeyUp(keyCode, event);
               }
               @Override
               public void onBackPressed() {
