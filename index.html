@@ -953,8 +953,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.45";
-const WRT_VERSION_CODE = 103;
+const WRT_VERSION = "3.9.46";
+const WRT_VERSION_CODE = 104;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1274,6 +1274,29 @@ const presenter = {
            tvsEpisodeCleared(item.dedupeKey.slice(4))) {
       item = this.queue.shift();
     }
+    // v3.9.46 (Fix 8): the same live-edge rule for EXPIRY itself.
+    // The first loop only catches an alert that has left the feed;
+    // an alert still listed whose own spoken expiry (expires ||
+    // ends) has passed while it sat in this queue — with 600+
+    // active alerts the backlog can hold an item for many minutes
+    // — must never be spoken either (Justin, Dec 16: the app
+    // "reports expired reports, maybe one or two here and there").
+    // The check runs here, at the front of the queue — the last
+    // responsible moment before the speak gate — and doSpeak
+    // re-checks it after the gate, so an alert that expires
+    // DURING its flight is caught too. Silent, like every
+    // live-edge drop; the read state is settled through
+    // noteNarrated so the tour never re-offers it. (alertExpired
+    // lives with the alert read state, outside the legacy
+    // narration extract; those worlds never carry alert ids, and
+    // the typeof guard keeps them untouched.)
+    while (item && item.alertId && typeof alertExpired === "function" &&
+           currentFeatures.length) {
+      const feat = currentFeatures.find(f => f.id === item.alertId);
+      if (!feat || !alertExpired(feat)) break;
+      try { noteNarrated(feat); } catch (e) {}
+      item = this.queue.shift();
+    }
     if (!item) {
       // Every queued item was stale-dropped: try one pull for fresh
       // content, else go idle (the _pump(true) call may not pull
@@ -1293,6 +1316,16 @@ const presenter = {
     let gateHow = null;
     const doSpeak = () => {
       if (myEpoch !== this.epoch) return; // cleared mid-flight: stay silent
+      // v3.9.46 (Fix 8): the true last moment — an alert that
+      // expired while this item was gated/flying to it is not
+      // spoken after all. Silent: settle the read state and move
+      // on, exactly like the pump's queue-front check.
+      if (item.alertId && typeof alertExpired === "function") {
+        try {
+          const feat = currentFeatures.find(f => f.id === item.alertId);
+          if (feat && alertExpired(feat)) { noteNarrated(feat); this.next(); return; }
+        } catch (e) {}
+      }
       // v3.9.42: the ambient bed is never under a voice — it fades
       // out fast here, before this item's first word, the check-in
       // item included (see bedSetAudible).
@@ -2361,14 +2394,19 @@ let stormCellLayer = null;
    nexrad site plus the storm_id, never the scan time — and is
    announced exactly once, when first flagged. The episode stays
    open while the cell keeps its flag, and ends only after the
-   cell is absent from the feed, or present without its flag, for
-   2 consecutive polls; a re-flag after that is a genuinely new
-   episode and may announce once again. Episodes persist across
+   cell has been continuously unflagged for TVS_EPISODE_END_MS
+   (~15 minutes, at least three radar scans — v3.9.46, Fix 6;
+   the original rule ended it after 2 absent polls, ~2 minutes,
+   which a one-scan flag dropout routinely crossed, and the
+   re-flag then re-announced the same cell); a re-flag after
+   the window is a genuinely new episode and may announce once
+   again. Episodes persist across
    launches in the store (first-seen and last-flagged times per
    key, capped at 200 entries, least-recently-flagged evicted), so
    a relaunch never re-presents an open episode.
    presenter.pump() consults tvsEpisodeCleared() to drop a queued
    TVS whose signature has already cleared. */
+const TVS_EPISODE_END_MS = 15 * 60 * 1000;
 const tvsEpisodes = new Map();
 try {
   const savedTvs = JSON.parse(store.get("tvs_seen", "{}") || "{}");
@@ -2519,17 +2557,24 @@ async function loadStormCells() {
         }).addTo(stormCellLayer);
       }
     }
-    // Episode endings (v3.9.36): an episode whose cell was not
-    // flagged in this poll — absent from the feed entirely, or
-    // present without its TVS flag — counts one absence; two
-    // consecutive absences END the episode, and a later re-flag is
-    // a new episode. This runs only on a successful poll: a failed
-    // fetch concludes nothing about any cell.
+    // Episode endings (v3.9.36; window re-based v3.9.46,
+    // Fix 6): an episode whose cell was not flagged in this
+    // poll — absent from the feed entirely, or present without
+    // its TVS flag — counts one absence (the count still drives
+    // the queued-item stale-drop, tvsEpisodeCleared), but the
+    // episode ENDS only when the cell has been continuously
+    // unflagged for TVS_EPISODE_END_MS, measured from its last
+    // flagged time. The attribute feed refreshes on a ~5-minute
+    // scan cadence and routinely drops a flag for one scan; the
+    // old 2-poll (~2-minute) window closed episodes inside a
+    // single dropout, and the re-flag re-announced the same
+    // cell at score 90. This runs only on a successful poll: a
+    // failed fetch concludes nothing about any cell.
     for (const pair of [...tvsEpisodes]) {
       if (flaggedNow.has(pair[0])) continue;
       pair[1].absent = (pair[1].absent || 0) + 1;
       episodesDirty = true;
-      if (pair[1].absent >= 2) tvsEpisodes.delete(pair[0]);
+      if (Date.now() - (pair[1].last || 0) >= TVS_EPISODE_END_MS) tvsEpisodes.delete(pair[0]);
     }
     if (episodesDirty) saveTvsEpisodes();
     stormCellLayer.addTo(map);
@@ -4576,7 +4621,10 @@ function stormDetail(desc, f) {
 
 /* Recap: read out everything currently active, most severe first. */
 function recapAlerts() {
-  const feats = [...currentFeatures].sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}));
+  // v3.9.46 (Fix 8): a recap never resurrects an alert whose
+  // spoken expiry has passed — expired alerts are filtered out
+  // before the count and the picks, like every other path.
+  const feats = [...currentFeatures].filter(f => !alertExpired(f)).sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}));
   if (!feats.length) {
     queueSpeech("Recap. No active weather alerts anywhere in the United States right now.", 999);
     return;
@@ -4617,53 +4665,183 @@ function startupSummaryText() {
 /* ============ Alert read state: change-only narration (v3.9.42) ============
    Justin's rule: "I don't want it to repeat the same reports
    unless it changes." So an alert is narrated once, and again
-   ONLY when its content changes — never on a timer. The content
-   fingerprint below is built ONLY from the fields the narration
-   templates actually speak (verified against buildAnnouncement /
+   ONLY when its content changes — never on a timer.
+
+   v3.9.46 — THE REPEAT SEAL. The Dec 16 repeat-leak audit found
+   the v3.9.42 seal real but narrow: it keyed everything on the
+   per-message NWS id (which NWS replaces on every routine
+   reissue), pruned read records after ONE absent poll while the
+   alerts fetch never followed pagination (so heard alerts fell
+   off page 1 and came back "new"), and the fingerprint hashed
+   fields the narration never speaks (so routine churn read as
+   "change"). The seal now rests on CONTENT, not ids:
+   - alertFingerprint hashes ONLY what the narration templates
+     actually speak (Fix 4, field list at the function).
+   - A persisted fingerprint index and an event+zones identity
+     index sit alongside the per-id records (Fix 1): an alert
+     arriving under an unseen id whose content matches a read
+     record under ANY id adopts that record ("read", not "new");
+     the same event+zones with different content is a genuine
+     change and reads exactly once, in the update form.
+   - An alert whose spoken expiry has passed is settled —
+     never due (Fix 8; the speak-time half lives in the
+     presenter and in the producers).
+   - Records are pruned only after a sustained absence
+     (processAlerts, Fix 2), never after one missing poll.
+   MIGRATION: records written by v3.9.42–v3.9.45 carry no "v"
+   marker and hold OLD-fingerprint values, which cannot be
+   compared with the new fingerprint. They load as LEGACY
+   records: for an alert whose id persists, the id match alone
+   counts as read, and the first time such an alert is in hand
+   its record is refreshed in place from the live feature
+   (upgrade-on-sight, in alertReadStatus) and joins the content
+   and identity indexes — so an upgrade never re-reads the
+   country, and later reissues of a refreshed alert adopt by
+   content like any other. (A reissue that arrives before its
+   predecessor was ever sighted post-upgrade can still read
+   once as new: the legacy store holds only ids and old hashes,
+   and a hash cannot be unmade into content. It is sealed from
+   that read on.)
+   The read records persist across launches in the store, so a
+   relaunch never re-reads an unchanged alert either; the
+   first-poll baseline in processAlerts records the whole
+   active feed the same way. Caps: 1000 records per structure,
+   least-recently-read evicted first — the largest live feed
+   observed on device was ~630 active alerts, so the caps hold
+   a full heavy day with headroom while the stored JSON stays
+   small. */
+/* The only trace of the headline the narration speaks: formatArea
+   extracts the issuing office's state code from the "NWS … ST"
+   pattern to group stateless area parts. The rest of the headline
+   (product name, issuance time text) is never spoken — NWS
+   rewrites it on every refresh, which is exactly the churn the
+   old fingerprint mistook for change. Same regex formatArea
+   uses; keep the two in step. */
+function headlineStateCode(p) {
+  try {
+    const hm = String((p && p.headline) || "").match(/NWS\s+[\w\s\/.\-']+\b([A-Z]{2})\b/);
+    return (hm && STATE_NAMES[hm[1]]) ? hm[1] : "";
+  } catch (e) { return ""; }
+}
+/* Geometry's spoken footprint is positional only: where the
+   report flies (alertMove's centroid) and, for Texas storms
+   without a MOT fix, the warned area's nearest edge. The full
+   polygon JSON is redraw churn — NWS redraws polygons on
+   routine updates with identical text. The fingerprint takes
+   the centroid coarsened to a tenth of a degree (~7 miles):
+   a redraw that doesn't move the storm's center doesn't move
+   the fingerprint; a genuine move does. */
+function fingerprintCentroid(f) {
+  try {
+    const c = alertCentroid(f);
+    if (!c || !isFinite(c.lat) || !isFinite(c.lon)) return "";
+    return c.lat.toFixed(1) + "," + c.lon.toFixed(1);
+  } catch (e) { return ""; }
+}
+/* THE SPOKEN-FIELD LIST (v3.9.46, Fix 4) — derived field by
+   field from the narration templates (buildAnnouncement /
    buildShortAnnouncement / formatArea / expiresSpoken /
-   tornadoThreat / scoreAlert and the alertMove geometry path):
-   event, headline, areaDesc, severity, expires, ends,
-   description, instruction, parameters (tornadoDetection drives
-   the spoken threat line), the UGC zone codes and the geometry
-   (both drive where the report flies and what it says about the
-   storm's position). Deliberately EXCLUDED — pure feed
-   bookkeeping that changes nothing the listener hears: the id
-   (it is the record KEY, not content), sent (a reissue with
-   identical content must not count as a change), effective,
-   messageType, references, sender, status, and urgency/certainty
-   (no template reads them — grep-verified — so a change there
-   alone changes nothing spoken). The read records persist
-   across launches in the store, so a relaunch never re-reads an
-   unchanged alert either; the first-poll baseline in
-   processAlerts records the whole active feed the same way.
-   Cap: 1000 records, least-recently-read evicted first — the
-   largest live feed observed on device was ~630 active alerts,
-   so the cap holds a full heavy day with headroom while the
-   stored JSON stays small. */
+   tornadoThreat / whyThisAirs / stormDetail via alertMove):
+   event (spoken verbatim), the headline's office state code
+   (the only headline trace formatArea speaks), areaDesc
+   (spoken via formatArea), expires || ends as the SINGLE
+   spoken value (expiresSpoken prefers expires — hashing both
+   separately flipped on ends-only moves that change nothing
+   spoken), description (every extractor reads it),
+   parameters.tornadoDetection[0] (tornadoThreat's spoken
+   "confirmed tornado" line — the rest of the parameters object
+   is never read by any template), the UGC zone codes (they
+   resolve the state the report names and flies to), and the
+   coarsened centroid above. Deliberately EXCLUDED — never
+   spoken by any template: the id (it is a record KEY, not
+   content), the full headline, severity (ordering and the list
+   dot only), instruction (read only by the user-tapped Details
+   path, never by an announcement), the rest of parameters,
+   sent, effective, messageType, references, sender, status,
+   urgency/certainty. */
 function alertFingerprint(f) {
   try {
     const p = (f && f.properties) || {};
     const parts = [
-      p.event || "", p.headline || "", p.areaDesc || "",
-      p.severity || "", p.expires || "", p.ends || "",
-      p.description || "", p.instruction || "",
-      JSON.stringify(p.parameters || null),
+      p.event || "",
+      headlineStateCode(p),
+      p.areaDesc || "",
+      p.expires || p.ends || "",
+      p.description || "",
+      (p.parameters && p.parameters.tornadoDetection && p.parameters.tornadoDetection[0]) || "",
       JSON.stringify((p.geocode && p.geocode.UGC) || null),
-      JSON.stringify((f && f.geometry) || null)
+      fingerprintCentroid(f)
     ];
     return fnvHash(parts.join("\u0001")).toString(16);
   } catch (e) {
     try { return "id:" + String((f && f.id) || ""); } catch (e2) { return "0"; }
   }
 }
+/* Fix 8's predicate, shared by every path: has this alert's
+   spoken expiry — the same expires || ends value the narration
+   uses — already passed? An alert with no expiry value, or an
+   unparseable one, is never suppressed by this guard. */
+function alertExpired(f) {
+  try {
+    const p = (f && f.properties) || {};
+    const e = p.expires || p.ends;
+    if (!e) return false;
+    const t = new Date(e).getTime();
+    return !isNaN(t) && t <= Date.now();
+  } catch (err) { return false; }
+}
+/* The alert's durable identity apart from its message id: the
+   event plus its zone set (UGC codes sorted; the area text
+   when a product carries no zones). A reissue keeps both; a
+   genuinely different alert for the same zones is told apart
+   by its fingerprint. */
+function alertIdentityKey(f) {
+  try {
+    const p = (f && f.properties) || {};
+    const ugc = (p.geocode && p.geocode.UGC) || null;
+    const zones = (ugc && ugc.length)
+      ? [...ugc].map(String).sort().join(",")
+      : String(p.areaDesc || "");
+    return String(p.event || "") + "\u0002" + zones;
+  } catch (e) { return ""; }
+}
 const ALERT_READ_CAP = 1000;
-const alertReadState = new Map(); // alert id -> {fp, at}
+/* How long an alert (or a content/identity index entry) may be
+   missing from the feed before its record is pruned — Fix 2's
+   absence grace. Two hours: far beyond any pagination churn or
+   a single odd poll, short enough that a stale identity cannot
+   outlive its alert by days. */
+const ALERT_ABSENCE_GRACE_MS = 2 * 60 * 60 * 1000;
+const alertReadState = new Map(); // alert id -> {fp, at, legacy}
+const alertFpIndex = new Map(); // spoken-content fingerprint -> last-read time
+const alertIdentIndex = new Map(); // identity key -> {fp, at}
 try {
   const savedReads = JSON.parse(store.get("alert_reads", "{}") || "{}");
   if (savedReads && typeof savedReads === "object") {
     for (const id of Object.keys(savedReads)) {
       const r = savedReads[id];
-      if (r && typeof r.fp === "string") alertReadState.set(id, { fp: r.fp, at: r.at || 0 });
+      // Records without the v:2 marker were written by
+      // v3.9.42–v3.9.45 under the old fingerprint: LEGACY (see
+      // the migration note at the top of this block).
+      if (r && typeof r.fp === "string") alertReadState.set(id, { fp: r.fp, at: r.at || 0, legacy: r.v !== 2 });
+    }
+  }
+} catch (e) {}
+try {
+  const savedFp = JSON.parse(store.get("alert_read_fp", "{}") || "{}");
+  if (savedFp && typeof savedFp === "object") {
+    for (const fp of Object.keys(savedFp)) {
+      const at = +savedFp[fp];
+      if (isFinite(at)) alertFpIndex.set(fp, at);
+    }
+  }
+} catch (e) {}
+try {
+  const savedIdent = JSON.parse(store.get("alert_read_ident", "{}") || "{}");
+  if (savedIdent && typeof savedIdent === "object") {
+    for (const k of Object.keys(savedIdent)) {
+      const r = savedIdent[k];
+      if (r && typeof r.fp === "string") alertIdentIndex.set(k, { fp: r.fp, at: r.at || 0 });
     }
   }
 } catch (e) {}
@@ -4673,24 +4851,81 @@ function saveAlertReads() {
       const byAge = [...alertReadState.entries()].sort((a, b) => (a[1].at || 0) - (b[1].at || 0));
       for (const [id] of byAge.slice(0, alertReadState.size - ALERT_READ_CAP)) alertReadState.delete(id);
     }
+    if (alertFpIndex.size > ALERT_READ_CAP) {
+      const byAge = [...alertFpIndex.entries()].sort((a, b) => (a[1] || 0) - (b[1] || 0));
+      for (const [fp] of byAge.slice(0, alertFpIndex.size - ALERT_READ_CAP)) alertFpIndex.delete(fp);
+    }
+    if (alertIdentIndex.size > ALERT_READ_CAP) {
+      const byAge = [...alertIdentIndex.entries()].sort((a, b) => (a[1].at || 0) - (b[1].at || 0));
+      for (const [k] of byAge.slice(0, alertIdentIndex.size - ALERT_READ_CAP)) alertIdentIndex.delete(k);
+    }
     const obj = {};
-    for (const [id, r] of alertReadState) obj[id] = r;
+    for (const [id, r] of alertReadState) obj[id] = r.legacy ? { fp: r.fp, at: r.at } : { fp: r.fp, at: r.at, v: 2 };
     store.set("alert_reads", JSON.stringify(obj));
+    const fpObj = {};
+    for (const [fp, at] of alertFpIndex) fpObj[fp] = at;
+    store.set("alert_read_fp", JSON.stringify(fpObj));
+    const idObj = {};
+    for (const [k, r] of alertIdentIndex) idObj[k] = r;
+    store.set("alert_read_ident", JSON.stringify(idObj));
   } catch (e) {}
 }
 function noteAlertRead(f) {
   if (!f || f.id == null) return;
-  alertReadState.set(f.id, { fp: alertFingerprint(f), at: Date.now() });
+  const fp = alertFingerprint(f);
+  const now = Date.now();
+  alertReadState.set(f.id, { fp: fp, at: now, legacy: false });
+  alertFpIndex.set(fp, now);
+  const ik = alertIdentityKey(f);
+  if (ik) alertIdentIndex.set(ik, { fp: fp, at: now });
   saveAlertReads();
 }
 /* "new" (never read), "changed" (read, but the content has
    moved since), or "read" (read, unchanged — never spoken again
-   while it stays this way). */
+   while it stays this way). v3.9.46: the verdict is about
+   CONTENT, not the message id — see the seal note above. */
 function alertReadStatus(f) {
   if (!f || f.id == null) return "new";
+  // Fix 8: an alert whose spoken expiry has already passed is
+  // settled — never due, never framed as an update, whatever
+  // its record says. (The producers and the presenter enforce
+  // the same rule at their own last responsible moments.)
+  if (alertExpired(f)) return "read";
+  const fp = alertFingerprint(f);
   const r = alertReadState.get(f.id);
-  if (!r) return "new";
-  return r.fp === alertFingerprint(f) ? "read" : "changed";
+  if (r) {
+    if (r.legacy) {
+      // MIGRATION (see the block header): the id persisted, so
+      // the id match alone counts as read; refresh the record
+      // in place from the live feature and index its content,
+      // so a later reissue under a new id adopts by content.
+      r.fp = fp;
+      r.legacy = false;
+      const at = r.at || Date.now();
+      alertFpIndex.set(fp, at);
+      const ik0 = alertIdentityKey(f);
+      if (ik0) alertIdentIndex.set(ik0, { fp: fp, at: at });
+      saveAlertReads();
+      return "read";
+    }
+    return r.fp === fp ? "read" : "changed";
+  }
+  // Fix 1: cross-id content adoption — this content was read
+  // under another message id (a reissue), so the record follows
+  // the alert to its current id and the alert is "read".
+  if (alertFpIndex.has(fp)) {
+    const at = alertFpIndex.get(fp) || Date.now();
+    alertReadState.set(f.id, { fp: fp, at: at, legacy: false });
+    const ik1 = alertIdentityKey(f);
+    if (ik1) alertIdentIndex.set(ik1, { fp: fp, at: at });
+    saveAlertReads();
+    return "read";
+  }
+  // Same event + zone set as a read alert, but the content
+  // moved: a genuine change — due exactly once, update form.
+  const ik = alertIdentityKey(f);
+  if (ik && alertIdentIndex.has(ik)) return "changed";
+  return "new";
 }
 function alertNarrationDue(f) { return alertReadStatus(f) !== "read"; }
 
@@ -4794,12 +5029,44 @@ let lastAlertRenderSig = null;   // alerts signature at the last render
 let lastLsrRenderSig = null;     // storm-report signature at the last render
 let pollRenderChanged = true;    // set by processAlerts; gates polygons too
 
+/* v3.9.46 (Fix 2): the alerts feed is paginated at 500 and a
+   busy day runs past 600 active alerts. The cap is 5 pages
+   (2,500 alerts — several times the heaviest day observed);
+   each page keeps the same 15-second timeout discipline. */
+const ALERT_FEED_MAX_PAGES = 5;
 async function pollAlerts() {
   try {
-    const r = await fetchWithTimeout("https://api.weather.gov/alerts/active?status=actual", 15000);
-    if (!r.ok) throw new Error("bad status");
-    const data = await r.json();
-    const features = data.features || [];
+    // Follow data.pagination.next to the end of the feed. The
+    // old single fetch only ever saw page 1, and which alerts
+    // occupied it churned between polls — heard alerts slid off
+    // the page, were pruned as "gone", and returned as "new"
+    // (the audit's §1b loop). If a LATER page fails, the pages
+    // already gathered are used: with grace-based absence
+    // (processAlerts) a one-poll partial view costs nothing.
+    // A first-page failure is still the offline path below.
+    const features = [];
+    const pageIds = new Set();
+    let nextUrl = "https://api.weather.gov/alerts/active?status=actual";
+    let page = 0;
+    while (nextUrl && page < ALERT_FEED_MAX_PAGES) {
+      const r = await fetchWithTimeout(nextUrl, 15000);
+      if (!r.ok) {
+        if (page === 0) throw new Error("bad status");
+        break;
+      }
+      const data = await r.json();
+      for (const f of (data.features || [])) {
+        // The feed can shift mid-walk; an alert straddling a
+        // page boundary is kept once.
+        if (f && f.id != null) {
+          if (pageIds.has(f.id)) continue;
+          pageIds.add(f.id);
+        }
+        features.push(f);
+      }
+      nextUrl = (data.pagination && data.pagination.next) || null;
+      page++;
+    }
     currentFeatures = features;
     processAlerts(features);
     scheduleTourNext();
@@ -4987,16 +5254,40 @@ let lastTrafficRef = null;
    announcement is never instantly re-read by a survey — see
    trafficRoundupDue. */
 const trafficBreakingAt = new Map();
-/* Roundup state: when the last roundup was queued, and the
-   eligible incident ids the picture held at that moment (the
-   set-change due rule compares gains AND losses against this
-   snapshot). */
+/* Roundup state: when the last roundup was queued, the
+   eligible incident ids the picture held at that moment, and
+   (v3.9.46, Fix 5) the surveyed-content fingerprint of what
+   that roundup actually said. v3.9.46 persists all three
+   (traffic_roundup_state): the state used to be session-only,
+   so every relaunch re-surveyed the launch picture even when
+   nothing had changed. */
 let trafficRoundupLastAt = 0;
 const trafficRoundupLastIds = new Set();
+let trafficRoundupLastFp = null;
+try {
+  const savedRoundup = JSON.parse(store.get("traffic_roundup_state", "null") || "null");
+  if (savedRoundup && typeof savedRoundup === "object") {
+    trafficRoundupLastAt = +savedRoundup.at || 0;
+    if (Array.isArray(savedRoundup.ids)) for (const id of savedRoundup.ids) trafficRoundupLastIds.add(String(id));
+    if (typeof savedRoundup.fp === "string") trafficRoundupLastFp = savedRoundup.fp;
+  }
+} catch (e) {}
+function saveTrafficRoundupState() {
+  try {
+    store.set("traffic_roundup_state", JSON.stringify({
+      at: trafficRoundupLastAt, ids: [...trafficRoundupLastIds], fp: trafficRoundupLastFp
+    }));
+  } catch (e) {}
+}
 /* Seen incident ids persist across launches (same pattern as the SPC
    discussion ids), so a relaunch does not re-read old incidents. The
    first poll of every launch still seeds silently — see pollTraffic. */
 const seenTrafficIds = new Set();
+/* v3.9.46 (Fix 3): when each incident id was last present in a
+   local poll — the local seen set's absence grace is measured
+   from this stamp (see the prune in pollTraffic). */
+const trafficLastSeenAt = new Map();
+const TRAFFIC_ABSENCE_GRACE_MS = 6 * 60 * 60 * 1000;
 try {
   if (typeof LynxosStore !== "undefined" && LynxosStore.getItem) {
     const raw = LynxosStore.getItem("traffic_seen");
@@ -5298,14 +5589,33 @@ async function pollTraffic() {
     for (const n of near) {
       const id = trafficId(n.inc);
       liveIds.add(id);
+      trafficLastSeenAt.set(id, now);
       if (!seenTrafficIds.has(id)) {
         seenTrafficIds.add(id);
         if (!trafficFirstPoll) fresh.push(n);
       }
     }
     trafficFirstPoll = false;
+    // v3.9.46 (Fix 3): absence grace, the alert seal's rule. The
+    // old prune deleted every seen id missing from ONE poll —
+    // TomTom drops and re-adds incidents between 30-minute
+    // polls as reports are re-evaluated, so a closure that
+    // blipped out for one poll returned as breaking news. An
+    // id is now pruned only after TRAFFIC_ABSENCE_GRACE_MS
+    // (6 hours) missing, or under the persisted cap-300 LRU in
+    // saveTrafficIds. Nationwide storm-path ids are excluded
+    // from the local prune entirely: they are never in the
+    // local live set, and the storm path's own fingerprint
+    // memory (traffic_storm_fp) is their record.
     for (const id of [...seenTrafficIds]) {
-      if (!liveIds.has(id)) seenTrafficIds.delete(id);
+      if (liveIds.has(id)) continue;
+      if (trafficStormSeen.has(id)) continue;
+      const last = trafficLastSeenAt.get(id);
+      if (last === undefined) { trafficLastSeenAt.set(id, now); continue; }
+      if (now - last > TRAFFIC_ABSENCE_GRACE_MS) {
+        seenTrafficIds.delete(id);
+        trafficLastSeenAt.delete(id);
+      }
     }
     saveTrafficIds();
     // v3.9.43: the quiet-hours rule still mutes ONLY the breaking
@@ -5628,7 +5938,9 @@ async function pollStormTraffic() {
 
    Due rule (v3.9.42: SET CHANGE is the only trigger — the
    45-minute time cadence is gone, the same change-only rule the
-   alerts got). A roundup is due when the eligible set differs
+   alerts got; v3.9.46, Fix 5: the trigger is now the surveyed
+   CONTENT's fingerprint, and the state persists across
+   launches — see trafficRoundupDue). A roundup is due when the eligible set differs
    from the set as of the last roundup (trafficRoundupLastIds) in
    either direction:
    - SET-GAIN: an incident id the last roundup did not survey, OR
@@ -5692,15 +6004,31 @@ function trafficRoundupDue() {
     const brokeAt = trafficBreakingAt.get(trafficId(n.inc));
     if (brokeAt !== undefined && brokeAt > trafficRoundupLastAt && now - brokeAt < TRAFFIC_ROUNDUP_GATE_MS) return false;
   }
-  // v3.9.42: set change is the only trigger. (A set that emptied
-  // completely is a pure loss: due() says so, and
-  // queueTrafficRoundupIfDue just records the new empty picture —
-  // there is nothing to survey.)
-  const curIds = new Set();
-  for (const n of lastTrafficNear) curIds.add(trafficId(n.inc));
-  for (const id of curIds) if (!trafficRoundupLastIds.has(id)) return true; // gain
-  for (const id of trafficRoundupLastIds) if (!curIds.has(id)) return true; // loss
-  return false;
+  // v3.9.46 (Fix 5): CONTENT decides. The v3.9.42 set test fired
+  // on any gain or loss anywhere in the eligible set — but the
+  // roundup only ever SPEAKS its top-4 survey, so a one-incident
+  // flicker (out one poll, back the next) re-read every
+  // unchanged closure in the survey, and a wobble outside the
+  // top 4 fired a survey that said nothing new. The due test
+  // now compares the survey's content fingerprint — the top-4
+  // incident ids plus each incident's own content fingerprint
+  // (trafficIncidentFingerprint, the storm path's change test)
+  // — against the last roundup's. Set gains and losses still
+  // fire the roundup, but only through the survey: if what the
+  // roundup would SAY has not changed, it does not speak. (A
+  // set that emptied completely changes the survey to nothing:
+  // due() says so, and queueTrafficRoundupIfDue just records
+  // the new empty picture — there is nothing to survey.)
+  return trafficRoundupContentFp() !== trafficRoundupLastFp;
+}
+
+/* The roundup's surveyed content, fingerprinted: the top-4
+   incidents in survey order, each as id + its spoken-content
+   fingerprint. The empty survey has its own stable value. */
+function trafficRoundupContentFp() {
+  const items = trafficRoundupItems().slice(0, 4);
+  if (!items.length) return "roundup:empty";
+  return fnvHash(items.map(n => trafficId(n.inc) + ":" + trafficIncidentFingerprint(n.inc)).join("\u0001")).toString(16);
 }
 
 /* "Traffic around you: " + the top incidents in the breaking path's
@@ -5766,11 +6094,19 @@ function queueTrafficRoundupIfDue() {
     // loss does not re-trigger on every later slot.
     trafficRoundupLastAt = Date.now();
     trafficRoundupLastIds.clear();
+    // v3.9.46: the record includes the empty survey's content
+    // fingerprint, and it persists across launches (Fix 5).
+    trafficRoundupLastFp = trafficRoundupContentFp();
+    saveTrafficRoundupState();
     return false;
   }
   trafficRoundupLastAt = Date.now();
   trafficRoundupLastIds.clear();
   for (const n of lastTrafficNear) trafficRoundupLastIds.add(trafficId(n.inc));
+  // v3.9.46: record WHAT this roundup says (its content
+  // fingerprint) alongside the snapshot, and persist both.
+  trafficRoundupLastFp = trafficRoundupContentFp();
+  saveTrafficRoundupState();
   // v3.9.38: fly to the top-priority incident at street level —
   // the speak gate holds the roundup until the map is verifiably
   // there, like every other located item. No banner payload.
@@ -6006,11 +6342,34 @@ function wisFlavor(score) {
   return _wisPopping();
 }
 
+/* v3.9.46 (Fix 7): the pending WIS move — a score at least 75
+   from the last SPOKEN score, seen once but not yet confirmed.
+   The move must persist across two consecutive computations
+   before it is announced (see wisText). Session-only: a
+   relaunch simply re-arms on its first computation. */
+let wisPendingScore = null;
 /* Returns the intensity speech, or null when the score hasn't really moved.
    Only speaks on genuine change — never just because the app opened. */
 function wisText() {
   const score = computeWIS();
-  if (lastWis >= 0 && Math.abs(score - lastWis) < 75) return null;
+  if (lastWis >= 0 && Math.abs(score - lastWis) < 75) { wisPendingScore = null; return null; }
+  if (lastWis >= 0) {
+    // Hysteresis (v3.9.46, Fix 7): the first computation that
+    // sees a >= 75 move only ARMS it. A second consecutive
+    // computation that is still >= 75 from the last spoken
+    // score AND consistent with the armed value (within 75 of
+    // it — not a swing to somewhere else) confirms the move
+    // and it speaks, exactly once, under the wis_last
+    // discipline below. A move that reverts before confirming
+    // is never announced: the readout used to re-announce the
+    // same national picture each time ordinary issue/expire
+    // waves walked the score back and forth across the line.
+    if (wisPendingScore === null || Math.abs(score - wisPendingScore) >= 75) {
+      wisPendingScore = score;
+      return null;
+    }
+    wisPendingScore = null;
+  }
   lastWis = score;
   try {
     if (typeof LynxosStore !== "undefined" && LynxosStore.setItem) LynxosStore.setItem("wis_last", String(score));
@@ -6139,30 +6498,61 @@ function onNewStormReport(f) {
    effect right now; from then on, reports happen as they arrive.
    Relaunching the app re-baselines the same way. */
 let firstAlertPollDone = false;
+/* v3.9.46 (Fix 2): when each alert id was last present in the
+   feed — the absence grace is measured from this stamp. */
+const alertLastSeenAt = new Map();
 function processAlerts(features) {
+  const now = Date.now();
   const liveIds = new Set();
   const silentFirst = !firstAlertPollDone;
   const newOnes = [];
   for (const f of features) {
     liveIds.add(f.id);
+    alertLastSeenAt.set(f.id, now);
     if (!seenAlertIds.has(f.id)) {
       seenAlertIds.add(f.id);
-      if (!silentFirst) newOnes.push(f);
+      // v3.9.46: an unseen id is a breaking candidate only if
+      // the seal doesn't already know its CONTENT — a reissue
+      // adopted by content (Fix 1) or an alert whose time has
+      // passed (Fix 8, folded into the same verdict) never
+      // breaks in, and never crowds a genuine alert out of the
+      // top-5 below. onNewAlert re-checks the same verdict.
+      if (!silentFirst && alertReadStatus(f) !== "read") newOnes.push(f);
     }
   }
   if (silentFirst) {
     for (const f of features) noteNarrated(f); // baseline: already reported
   }
   firstAlertPollDone = true;
-  // Forget expired alerts so a re-issued alert counts as new.
-  // v3.9.42: the read-state record is pruned with the rest — an
-  // alert that left the feed and is later re-issued reads fresh.
+  // v3.9.46 (Fix 2): absence is grace-based. The old rule forgot
+  // an alert the FIRST poll it was missing — with a 600+-alert
+  // feed that erased heard alerts purely through pagination
+  // churn, and they returned as "new" with their records gone.
+  // A record is now pruned only after the alert has been
+  // missing for ALERT_ABSENCE_GRACE_MS (2 hours), or under the
+  // read cap's LRU in saveAlertReads. The content and identity
+  // indexes are swept on the same clock, skipping any entry a
+  // surviving read record still carries — so a long-lived
+  // alert's identity outlives its read time, and a stale
+  // identity cannot outlive its alert by days either.
   let readsPruned = false;
-  for (const id of [...seenAlertIds]) {
-    if (!liveIds.has(id)) {
-      seenAlertIds.delete(id); tourSpokenIds.delete(id); lastNarratedAt.delete(id);
-      if (alertReadState.delete(id)) readsPruned = true;
-    }
+  const pruneIds = new Set([...seenAlertIds, ...alertReadState.keys()]);
+  for (const id of pruneIds) {
+    if (liveIds.has(id)) continue;
+    const last = alertLastSeenAt.get(id);
+    if (last === undefined) { alertLastSeenAt.set(id, now); continue; }
+    if (now - last < ALERT_ABSENCE_GRACE_MS) continue;
+    seenAlertIds.delete(id); tourSpokenIds.delete(id); lastNarratedAt.delete(id);
+    alertLastSeenAt.delete(id);
+    if (alertReadState.delete(id)) readsPruned = true;
+  }
+  const heldFps = new Set();
+  for (const r of alertReadState.values()) heldFps.add(r.fp);
+  for (const [fp, at] of [...alertFpIndex]) {
+    if (!heldFps.has(fp) && now - (at || 0) > ALERT_ABSENCE_GRACE_MS) { alertFpIndex.delete(fp); readsPruned = true; }
+  }
+  for (const [k, r] of [...alertIdentIndex]) {
+    if (!heldFps.has(r.fp) && now - ((r && r.at) || 0) > ALERT_ABSENCE_GRACE_MS) { alertIdentIndex.delete(k); readsPruned = true; }
   }
   if (readsPruned) saveAlertReads();
   if (!silentFirst && newOnes.length) {
@@ -6182,8 +6572,19 @@ function processAlerts(features) {
 }
 
 function onNewAlert(f) {
+  // v3.9.46: capture the seal's verdict BEFORE noteNarrated
+  // settles the record. "read" — a content-identical reissue
+  // adopted across ids (Fix 1), or an alert whose spoken expiry
+  // has passed (Fix 8) — is never announced. "changed" — the
+  // same alert with genuinely new content — is announced
+  // exactly once, in the update (short) form, like every other
+  // changed re-read. processAlerts already filters its
+  // candidates by the same verdict; this is the same check at
+  // the path's own door.
+  const priorStatus = alertReadStatus(f);
   tourSpokenIds.add(f.id);
   noteNarrated(f);
+  if (priorStatus === "read") return;
   const p = f.properties || {};
   const score = scoreAlert(p);
   if (isQuietHours() && score < 70) return; // logged in the list, not spoken
@@ -6197,7 +6598,9 @@ function onNewAlert(f) {
   // included (their state resolves from the UGC codes).
   const move = alertMove(f, 8);
   const why = whyThisAirs(p);
-  const text = (why ? why + " " : "") + buildAnnouncement(p, f);
+  // v3.9.46: a changed reissue gets the update form, not a
+  // second full read (see the verdict note above).
+  const text = (why ? why + " " : "") + (priorStatus === "changed" ? buildShortAnnouncement(p) : buildAnnouncement(p, f));
   const evLow = (p.event || "").toLowerCase();
   const descLow = (p.description || "").toLowerCase();
   const isEmergency = /tornado/i.test(p.event || "") ||
@@ -7113,6 +7516,10 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
     // narrated only if it updates or is re-issued.
     const topFeats = [...currentFeatures]
       .filter(f => /warning/i.test((f.properties || {}).event || ""))
+      // v3.9.46 (Fix 8): the opening picks skip alerts whose
+      // spoken expiry has already passed — the summary counts
+      // the feed, but an expired warning is never read out.
+      .filter(f => !alertExpired(f))
       .sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}))
       .slice(0, 3);
     for (const f of topFeats) {
