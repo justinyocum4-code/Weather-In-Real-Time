@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.30";
-const WRT_VERSION_CODE = 88;
+const WRT_VERSION = "3.9.31";
+const WRT_VERSION_CODE = 89;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -4319,11 +4319,11 @@ document.getElementById("btn-relocate").addEventListener("click", () => {
   });
 });
 
-/* Voice status in Settings: one default voice — Christopher
-   (Microsoft Edge neural voice) with the device voice as the automatic
-   backup. The line reads "Ready — Christopher"; if the most recent
-   report had to use the backup voice, getVoiceInfo() says so and the
-   line shows it in amber. Updated every few seconds. */
+/* Voice status in Settings: one voice — the device voice (v3.9.31:
+   the network voice was removed; there is no second voice). The
+   line reads "Ready — Device voice (…)" naming the
+   engine, from getVoiceInfo(); while the engine is still warming up
+   it shows "Setting up…". Updated every few seconds. */
 function updateVoiceStatus() {
   const el = document.getElementById("voice-status");
   if (!el) return;
@@ -4340,7 +4340,7 @@ function updateVoiceStatus() {
       let info = "";
       try { if (LynxosTts.getVoiceInfo) info = LynxosTts.getVoiceInfo() || ""; } catch (e) { info = ""; }
       el.textContent = info ? "Ready \u2014 " + info : "Ready";
-      el.style.color = /backup/i.test(info) ? "#ffd97f" : "#7fd67f";
+      el.style.color = "#7fd67f";
       return;
     }
   } catch (e) {}
