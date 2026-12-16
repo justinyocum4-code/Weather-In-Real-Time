@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.36";
-const WRT_VERSION_CODE = 94;
+const WRT_VERSION = "3.9.37";
+const WRT_VERSION_CODE = 95;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -3843,6 +3843,12 @@ function noteNarrated(f) {
 let chatterIndex = 0;
 function chatterUpdate() {
   if (chatterMode() === "off") return;
+  // v3.9.37: a due traffic roundup takes this filler slot instead of
+  // a weather chatter item (see queueTrafficRoundupIfDue). The check
+  // sits ahead of the feature scan on purpose: when there is no
+  // weather to chatter about at all, traffic is exactly what should
+  // fill the gap.
+  if (chatterMode() === "chatty" && queueTrafficRoundupIfDue()) return;
   const feats = [...currentFeatures].sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}));
   if (!feats.length) return;
   if (chatterMode() === "chatty") {
@@ -4081,6 +4087,25 @@ let trafficFirstPoll = true;
 let trafficLayer = null;
 let trafficLastPollAt = 0;
 let trafficBackoffUntil = 0;
+/* v3.9.37: the latest successful poll's eligible set, retained for the
+   traffic roundup (queueTrafficRoundupIfDue, below). The breaking path
+   only ever announces incidents that are NEW since launch — the first
+   poll seeds the rest silently — but the roundup reads the whole
+   current picture, pre-launch incidents included. lastTrafficRef is
+   the reference point that poll measured distances from, so the
+   roundup's "about N miles of you" matches the icons on the map. */
+let lastTrafficNear = [];
+let lastTrafficRef = null;
+/* When each incident was last announced as BREAKING news (incident id
+   -> Date.now()). The roundup's due rule consults this so a breaking
+   announcement is never instantly re-read by a survey — see
+   trafficRoundupDue. */
+const trafficBreakingAt = new Map();
+/* Roundup cadence state: when the last roundup was queued, and the
+   eligible incident ids the picture held at that moment (the set-gain
+   half of the due rule compares against this snapshot). */
+let trafficRoundupLastAt = 0;
+const trafficRoundupLastIds = new Set();
 /* Seen incident ids persist across launches (same pattern as the SPC
    discussion ids), so a relaunch does not re-read old incidents. The
    first poll of every launch still seeds silently — see pollTraffic. */
@@ -4234,6 +4259,8 @@ async function pollTraffic() {
     if (r.status === 401 || r.status === 403) {
       trafficLive = false;
       clearTrafficLayer();
+      lastTrafficNear = []; // the roundup goes quiet with the layer
+      lastTrafficRef = null;
       addTrafficReport("Traffic: TomTom refused the traffic request (HTTP " + r.status + "). Traffic announcements pause until the key accepts them again.");
       return;
     }
@@ -4256,6 +4283,12 @@ async function pollTraffic() {
       near.push({ inc: inc, pt: pt, mi: mi });
     }
     drawTrafficIcons(near);
+    // v3.9.37: retain the eligible set for the roundup before the
+    // breaking path below seeds/filters it — the roundup's whole
+    // point is that it can read incidents this seeding is about to
+    // mark as already-known.
+    lastTrafficNear = near;
+    lastTrafficRef = ref;
     // New-incident detection. The first poll of a launch only seeds the
     // seen set — the same live-start rule the alerts got in v3.9.28 — so
     // opening the app never replays the existing traffic picture.
@@ -4284,10 +4317,123 @@ async function pollTraffic() {
     // gaps in the stream, it never jumps the weather queue.
     for (const n of fresh.slice(0, 4)) {
       queueSpeech(trafficAnnounceText(n, ref), 45, { lat: n.pt.lat, lon: n.pt.lon, zoom: 9 });
+      // v3.9.37: remember when this incident was announced breaking,
+      // so the roundup's due rule can hold off on its heels (see
+      // trafficRoundupDue). Stale entries are pruned here, on the
+      // poll cadence that creates them.
+      trafficBreakingAt.set(trafficId(n.inc), now);
+      for (const [bid, bt] of [...trafficBreakingAt]) {
+        if (now - bt > 6 * 60 * 60 * 1000) trafficBreakingAt.delete(bid);
+      }
     }
   } catch (e) {
     addTrafficReport("Traffic: the traffic check failed — no connection.");
   }
+}
+
+/* ============ Traffic roundup (v3.9.37) ============
+   Traffic as regular programming, not only breaking interjections.
+   The breaking path above announces incidents that are NEW since
+   launch; everything already out there at launch is seeded silently,
+   so on a quiet-weather night the traffic picture was never spoken
+   at all — Justin, Dec 15: "if there's no weather report to report
+   on, how come it doesn't report traffic as well?" The roundup is a
+   filler segment: when chatterUpdate would queue a weather chatter
+   item and a roundup is DUE, the roundup takes that slot instead.
+   It reads only data the existing 30-minute polls already fetched —
+   no extra TomTom calls, same request shape, same box.
+
+   Due rule (the gate is 45 minutes, the same cadence as the chatter
+   re-read gate in chatterUpdate). A roundup is due when the
+   eligible set is non-empty AND either:
+   - TIME: at least TRAFFIC_ROUNDUP_GATE_MS since the last roundup
+     was queued (trafficRoundupLastAt starts at 0, so in real time
+     the first filler slot after the first successful poll is
+     always due), OR
+   - SET-GAIN: the eligible set has gained an incident since the
+     last roundup (an id outside trafficRoundupLastIds). A set that
+     only LOSES incidents never becomes due early.
+   Just-broke handling (a breaking incident must not be instantly
+   re-read by a roundup): an incident announced as breaking within
+   the gate window never counts as a set-gain, and while any
+   incident in the current set was announced breaking AFTER the
+   last roundup and is still inside the gate window, the roundup
+   is held off entirely — the listener just heard traffic news, so
+   a survey on its heels would re-read it. The roundup's CONTENT is
+   always the whole current picture (top 4, below): when a roundup
+   legitimately fires, it surveys everything out there, including
+   an incident whose breaking announcement is what the gate was
+   waited out on.
+
+   Score 40: below breaking traffic (45) and below every weather
+   producer — warnings start at 50, WIS 55, tour/chatter 60, SPC
+   outlook 65, discussions 70, storm reports 75, TVS 90 — so a
+   roundup can never preempt weather or a breaking alert, and the
+   queue cap drops it first under pressure, which is what filler
+   is for. No move, no banner payload: it is location-free, so at
+   speak time it clears the threat banner exactly like the summary
+   and the WIS readout do (the v3.9.35 rule) — a traffic roundup is
+   not a weather threat and must not sit under one's name. */
+const TRAFFIC_ROUNDUP_GATE_MS = 45 * 60 * 1000;
+
+/* The roundup's content pool: the whole current eligible set in the
+   breaking path's priority order (closures and dangerous conditions
+   first, then longest delay, then nearest). */
+function trafficRoundupItems() {
+  return [...lastTrafficNear].sort((a, b) => trafficRank(a) - trafficRank(b) ||
+    (((b.inc.properties || {}).delay) || 0) - (((a.inc.properties || {}).delay) || 0) ||
+    a.mi - b.mi);
+}
+
+function trafficRoundupDue() {
+  if (!trafficEnabled()) return false;
+  if (!lastTrafficNear.length || !lastTrafficRef) return false;
+  const now = Date.now();
+  // Just-broke suppression (see header): a breaking announcement
+  // since the last roundup, still inside the gate window, holds
+  // the roundup off entirely. (No map entry = never announced
+  // breaking = cannot suppress.)
+  for (const n of lastTrafficNear) {
+    const brokeAt = trafficBreakingAt.get(trafficId(n.inc));
+    if (brokeAt !== undefined && brokeAt > trafficRoundupLastAt && now - brokeAt < TRAFFIC_ROUNDUP_GATE_MS) return false;
+  }
+  if (now - trafficRoundupLastAt >= TRAFFIC_ROUNDUP_GATE_MS) return true;
+  // Set-gain: a gainer that was itself just announced breaking does
+  // not count (it is the suppression case above when it postdates
+  // the last roundup; this also covers a pre-roundup breaking).
+  return lastTrafficNear.some(n => {
+    if (trafficRoundupLastIds.has(trafficId(n.inc))) return false;
+    const brokeAt = trafficBreakingAt.get(trafficId(n.inc));
+    return brokeAt === undefined || now - brokeAt >= TRAFFIC_ROUNDUP_GATE_MS;
+  });
+}
+
+/* "Traffic around you: " + the top incidents in the breaking path's
+   own announcement shape, minus its "Traffic hazard:" prefix (the
+   roundup opener replaces it — this is a survey, not an alert). */
+function trafficRoundupText(items, ref) {
+  const lines = items.map(n => {
+    const t = trafficAnnounceText(n, ref).replace(/^Traffic hazard: /, "");
+    return t.charAt(0).toUpperCase() + t.slice(1);
+  });
+  return "Traffic around you: " + lines.join(" ");
+}
+
+/* Called from chatterUpdate (chatty branch only). Returns true when
+   a roundup was queued and the chatter item should be skipped this
+   tick. Living inside the chatter path is deliberate: the roundup
+   inherits chatter's rules exactly — chatty mode only, and chatter's
+   quiet-hours treatment (chatter is NOT muted by quiet hours; only
+   breaking traffic and sub-70 new alerts are). */
+function queueTrafficRoundupIfDue() {
+  if (!trafficRoundupDue()) return false;
+  const items = trafficRoundupItems().slice(0, 4);
+  if (!items.length) return false; // defensive: due() already required a non-empty set
+  trafficRoundupLastAt = Date.now();
+  trafficRoundupLastIds.clear();
+  for (const n of lastTrafficNear) trafficRoundupLastIds.add(trafficId(n.inc));
+  queueSpeech(trafficRoundupText(items, lastTrafficRef), 40, null, null, null, "traffic-roundup");
+  return true;
 }
 
 /* ============ SPC mesoscale discussions (no key needed) ============
