@@ -1103,21 +1103,35 @@ jobs:
                       }
                   }
               }
-              /* v3.9.35: memory pressure used to have NO handling anywhere
-                 — the app runs at a high, bounded memory plateau (radar
-                 tiles) with a spike at every radar refresh, and when
-                 Android asked for memory back, nothing answered. Now, at
-                 RUNNING_LOW or worse: clear the WebView's in-memory picture
-                 cache, have the page park the radar on its newest frame,
-                 and write a Reports entry so the event is visible instead
-                 of silent. */
+              /* Memory pressure. v3.9.35 added the first handling here:
+                 at RUNNING_LOW or worse it cleared the WebView's whole
+                 picture cache and had the page park the radar. The
+                 clear did more harm than good — on Dec 16 it fired
+                 three minutes into a session and every map picture
+                 after it loaded cold, so a report five minutes later
+                 started over a still-loading map. v3.9.38: at ordinary
+                 levels the cache is NOT touched; the page opens a
+                 10-minute pressure window instead (preload suspended,
+                 animation on its base frame set, radar parked). The
+                 wholesale clear survives only at TRIM_MEMORY_COMPLETE,
+                 where the process is a background kill candidate:
+                 freeing everything is the strongest survival signal,
+                 and if the process dies anyway the cache is lost with
+                 it, so the cold-map cost is only ever paid in the
+                 branch where the alternative was likely death. The
+                 Reports entry says which response happened. This
+                 method is an Activity override at MainActivity level. */
               @Override
               public void onTrimMemory(int level) {
                   super.onTrimMemory(level);
                   if (level < TRIM_MEMORY_RUNNING_LOW) return;
-                  reportProblem("App: the device asked the app to free up memory, so the radar was parked on its newest picture and the picture cache was cleared.");
-                  try { if (webView != null) webView.clearCache(false); } catch (Exception ignored) {}
-                  jsCall("window.__onMemoryPressure && window.__onMemoryPressure()");
+                  if (level >= TRIM_MEMORY_COMPLETE) {
+                      reportProblem("App: the device urgently asked the app to free up memory, so the radar was parked on its newest picture and the picture cache was cleared.");
+                      try { if (webView != null) webView.clearCache(false); } catch (Exception ignored) {}
+                  } else {
+                      reportProblem("App: the device asked the app to free up memory, so the radar was parked on its newest picture and new picture loading was paused for a while.");
+                  }
+                  jsCall("window.__onMemoryPressure && window.__onMemoryPressure(" + level + ")");
               }
               @Override
               protected void onDestroy() {
