@@ -917,8 +917,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.29";
-const WRT_VERSION_CODE = 87;
+const WRT_VERSION = "3.9.30";
+const WRT_VERSION_CODE = 88;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1036,13 +1036,27 @@ const presenter = {
       const resume = this.currentItem;
       this.clear();
       this.queue.unshift({ text, move: move || null, score, alertId: alertId || null });
-      if (resume) this.queue.push(resume);
+      // v3.9.30 (item 5): a parked item is a report that was cut off
+      // mid-sentence and is owed a full restart — flag it so the queue
+      // truncation below can never silently drop it (as the lowest
+      // score in the queue, an unflagged parked traffic report was
+      // the first thing truncated away and was never finished).
+      if (resume) { resume.parked = true; this.queue.push(resume); }
       this.pump();
       return;
     }
     this.queue.push({ text, move: move || null, score, alertId: alertId || null });
     this.queue.sort((a, b) => b.score - a.score);
-    if (this.queue.length > 8) this.queue.length = 8; // don't go stale
+    // Don't go stale: cap the queue at 8, dropping the lowest-scored
+    // ordinary items first — parked items are exempt (see above).
+    while (this.queue.length > 8) {
+      let idx = -1;
+      for (let i = this.queue.length - 1; i >= 0; i--) {
+        if (!this.queue[i].parked) { idx = i; break; }
+      }
+      if (idx < 0) break;
+      this.queue.splice(idx, 1);
+    }
     this.pump();
   },
 
@@ -1088,6 +1102,7 @@ const presenter = {
       setTimeout(() => scheduleTourNext(), 300);
       return;
     }
+    if (item.parked) delete item.parked; // back in play — the flag's job is done
     this.currentItem = item;
     const myEpoch = this.epoch;
     const doSpeak = () => {
@@ -1423,7 +1438,16 @@ let radarLayers = [];
 /* Tile URL templates — the single source the tile layers are built from,
    and what the next-stop prefetch (item 2c) warms tiles from. */
 const BASE_TILE_TEMPLATE = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
-const LABEL_TILE_TEMPLATE = "https://{s}.basemaps.cartocdn.com/dark_only_labels/{z}/{x}/{y}{r}.png";
+/* v3.9.30 (item 2): the label layer used to be CARTO's dark_only_labels.
+   CARTO now answers every keyless request with the same placeholder tile
+   — a black square watermarked "API KEY REQUIRED / carto.com/basemaps/
+   apikey" (verified from the sandbox: HTTP 200, image/png, the identical
+   2005-byte file at z4, z6 and z8, 1x and @2x) — which painted that
+   watermark across the whole map. The labels now come from Esri's own
+   reference layers, built to overlay World Imagery and keyless (verified
+   live at z4/z6/z8: real place labels and road shields, image/png). */
+const LABEL_TILE_TEMPLATE = "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}";
+const TRANSPORT_TILE_TEMPLATE = "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}";
 let radarTileTemplate = ""; // set by loadRadar() for the current frame set
 
 function initMap() {
@@ -1444,8 +1468,12 @@ function initMap() {
     maxZoom: 12, attribution: "Imagery: Esri World Imagery",
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
+  L.tileLayer(TRANSPORT_TILE_TEMPLATE, {
+    maxZoom: 12, zIndex: 19, attribution: "Roads: Esri World Transportation",
+    keepBuffer: 6, updateWhenIdle: false
+  }).addTo(map);
   L.tileLayer(LABEL_TILE_TEMPLATE, {
-    maxZoom: 12, zIndex: 20,
+    maxZoom: 12, zIndex: 20, attribution: "Labels: Esri World Boundaries and Places",
     keepBuffer: 6, updateWhenIdle: false
   }).addTo(map);
   alertPolyLayer = L.layerGroup().addTo(map);
@@ -1763,9 +1791,10 @@ function stopRadarAnim() {
    long flight lands on loaded imagery instead of dark patches. Tiles
    are requested as plain images built from the layers' own URL
    templates — the real map never moves. Bounded: at most 24 tiles per
-   layer and 3 layers (satellite base, labels, current radar frame)
-   per stop, center tiles first, and each URL is warmed at most once
-   per radar load (the set clears when the radar frames roll over). */
+   layer and 4 layers (satellite base, roads, labels, current radar
+   frame) per stop, center tiles first, and each URL is warmed at most
+   once per radar load (the set clears when the radar frames roll
+   over). */
 const warmedTileUrls = new Set();
 function tileUrlFromTemplate(tpl, z, x, y) {
   const subs = "abcd";
@@ -1788,7 +1817,7 @@ function prefetchTilesFor(lat, lon, zoom) {
         coords.push({ x, y, d: (x - cx) * (x - cx) + (y - cy) * (y - cy) });
     coords.sort((a, b) => a.d - b.d);
     const maxTile = Math.pow(2, z);
-    const templates = [BASE_TILE_TEMPLATE, LABEL_TILE_TEMPLATE];
+    const templates = [BASE_TILE_TEMPLATE, TRANSPORT_TILE_TEMPLATE, LABEL_TILE_TEMPLATE];
     if (radarTileTemplate) templates.push(radarTileTemplate);
     for (const tpl of templates) {
       let used = 0;
@@ -3909,7 +3938,18 @@ function addReport(text) {
   try {
     if (!text) return;
     const a = loadReports();
-    a.unshift({ t: Date.now(), text: String(text) });
+    // v3.9.30 (item 3): the same dedupe rule the native writer applies —
+    // an entry whose text matches any of the last 3 entries, within 10
+    // minutes of that entry, is not written again. Native events arrive
+    // twice by design (the native store write plus this __onNativeReport
+    // echo), and identical failures minutes apart (two utterances dying
+    // the same way) used to each land a copy.
+    const now = Date.now();
+    const s = String(text);
+    for (let i = 0; i < a.length && i < 3; i++) {
+      if (a[i] && a[i].text === s && now - (a[i].t || 0) < 10 * 60 * 1000) return;
+    }
+    a.unshift({ t: now, text: s });
     store.set("reports", JSON.stringify(a.slice(0, REPORTS_CAP)));
   } catch (e) {}
 }
