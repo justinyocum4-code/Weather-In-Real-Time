@@ -953,8 +953,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.47";
-const WRT_VERSION_CODE = 105;
+const WRT_VERSION = "3.9.48";
+const WRT_VERSION_CODE = 106;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1007,8 +1007,88 @@ const STATE_NAMES = {
   TN: "Tennessee", TX: "Texas", UT: "Utah", VT: "Vermont", VA: "Virginia",
   WA: "Washington", WV: "West Virginia", WI: "Wisconsin", WY: "Wyoming"
 };
+/* Marine and pressure units, expanded at the speak boundary
+   (v3.9.48, audit Part E). Coastal prose abbreviates nautical
+   miles as "nm" — and the device voice's own text normalization
+   expands that SI abbreviation to "nanometers", a unit for
+   measuring light, which Justin heard and (rightly) did not
+   understand. The app never wrote that word; the raw token
+   reached the engine and the engine expanded it wrong. So the
+   token never reaches the engine now: a NUMBER-ADJACENT nm (in
+   either case, ranges included) becomes "nautical mile(s)" —
+   the value is NOT converted, a nautical mile is the correct
+   marine unit; only the word was wrong. The same treatment for
+   the kin the audit inventoried: number-adjacent mb becomes
+   "millibars" (engines vary on the raw letters), and
+   number-adjacent uppercase SM — statute miles in tropical
+   products — becomes plain "miles" (it IS statute miles; no
+   value change). The numeric-adjacency guard is what makes
+   this safe: a genuine state reference ("Santa Fe, NM") has
+   no digit before it and is untouched. This runs BEFORE
+   expandStates in ttsSpeak: the state expander would
+   otherwise read the uppercase unit "NM" as New Mexico. */
+function expandMarineUnits(text) {
+  let t = String(text);
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*nm\b/gi,
+    (m, a, b) => a + " to " + b + (parseFloat(b) === 1 ? " nautical mile" : " nautical miles"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*nm\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " nautical mile" : " nautical miles"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*mb\b/gi,
+    (m, a, b) => a + " to " + b + " millibars");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*mb\b/gi, (m, a) => a + " millibars");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*SM\b/g,
+    (m, a, b) => a + " to " + b + " miles");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*SM\b/g, (m, a) => a + " miles");
+  return t;
+}
+
+/* State-code tokens that are ALSO ordinary English words.
+   Inside ALL-CAPS quoted prose (SPC discussions, marine
+   products) these are almost always the word, not the state —
+   and expandStates used to mangle them wholesale: "VISIBILITY
+   1 NM OR LESS IN DENSE FOG" came out as "1 New Mexico Oregon
+   LESS Indiana DENSE FOG" (v3.9.48, audit Part E.1/E.2). */
+const EXPAND_STATES_STOP = { IN: 1, OR: 1, ME: 1, HI: 1, OK: 1 };
+
+/* Is the token at `off` sitting inside an all-caps prose run?
+   The sentence-ish segment around it (bounded by periods /
+   line breaks) counts as caps prose when at least 85% of its
+   letters are uppercase and it has at least 8 letters — the
+   shape of quoted NWS/SPC product text, and never the shape
+   of the app's own mixed-case sentences or of a headline like
+   "Tornado Warning issued by NWS Norman OK". */
+function inAllCapsRun(s, off) {
+  let a = Math.max(s.lastIndexOf(".", off - 1), s.lastIndexOf("\n", off - 1)) + 1;
+  let b = s.indexOf(".", off);
+  if (b < 0) b = s.length;
+  // The marine expansion (which runs just before this in
+  // ttsSpeak) inserts LOWERCASE unit words into the string;
+  // they are app insertions, not source prose, so they are
+  // removed from the measurement — otherwise "VISIBILITY 1
+  // nautical mile OR LESS IN DENSE FOG" would measure as
+  // mixed-case and the guard would miss the very sentence it
+  // exists for. (The strip is case-sensitive: a source's own
+  // uppercase MILES still counts as caps.)
+  const seg = s.slice(a, b).replace(/nautical miles?|millibars|\bmiles\b/g, " ");
+  const letters = seg.replace(/[^A-Za-z]/g, "");
+  if (letters.length < 8) return false;
+  const upper = seg.replace(/[^A-Z]/g, "").length;
+  return upper / letters.length >= 0.85;
+}
+
 function expandStates(text) {
-  return String(text).replace(/\b([A-Z]{2})\b/g, (m, abbr) => STATE_NAMES[abbr] || m);
+  const s = String(text);
+  return s.replace(/\b([A-Z]{2})\b/g, (m, abbr, off) => {
+    const name = STATE_NAMES[abbr];
+    if (!name) return m;
+    // The all-caps guard (v3.9.48): a stop-listed token inside
+    // an all-caps prose run is the English word, not the state —
+    // leave it, and the voice reads the word that was meant.
+    // Everywhere else (headlines, area lists, the app's own
+    // sentences) expansion is exactly as it has always been.
+    if (EXPAND_STATES_STOP[abbr] && inAllCapsRun(s, off)) return m;
+    return name;
+  });
 }
 
 /* Plain units at the speak boundary (v3.9.47, audit U-A): feed
@@ -1039,6 +1119,15 @@ function normalizeSpokenUnits(text) {
     (m, a) => mphWording(mphOf(a)));
   t = t.replace(/(\d+(?:\.\d+)?)\s*(kilometers?|kilometres?|km)\b/gi,
     (m, a) => milesWording(milesOf(a)));
+  // Word-form meters/metres -> feet (v3.9.48, audit F.2): the
+  // bare token "m" is never touched (it collides with too much);
+  // only the spelled-out words convert, ranges at both ends.
+  const feetOf = (n) => Math.round(parseFloat(n) * 3.281);
+  const feetWording = (v) => v + (v === 1 ? " foot" : " feet");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*(meters?|metres?)\b/gi,
+    (m, a, b) => feetOf(a) + " to " + feetWording(feetOf(b)));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(meters?|metres?)\b/gi,
+    (m, a) => feetWording(feetOf(a)));
   return t;
 }
 
@@ -1054,6 +1143,11 @@ function ttsSpeak(text, score) {
   // boot-timing record (the boot section owns it; guarded so the
   // narration core never depends on it being present).
   try { noteBootSpeech(); } catch (e) {}
+  // v3.9.48 (audit Part E): marine/pressure units expand FIRST,
+  // before the state expander can read an uppercase "NM" as
+  // New Mexico; expandStates itself is now guarded inside
+  // all-caps quoted prose (see EXPAND_STATES_STOP).
+  text = expandMarineUnits(text);
   text = expandStates(text);
   // v3.9.47: plain units at the same boundary (audit U-A) —
   // after expandStates so state codes are already words, and
@@ -1140,6 +1234,7 @@ const presenter = {
   fallbackTimer: null,
   softEntryTimer: null, // v3.9.35: one-time "still waiting" entry timer (doSpeak)
   settleQuietSamples: 0, // v3.9.35: consecutive quiet watchdog samples in settle
+  droppedGroupKeys: [], // v3.9.48: groups dropped whole by the queue cap — their later items are refused at admission, so a dropped discussion never airs in pieces
   epoch: 0, // bumped by clear(): a stale fly-to arrival stays silent
   settleSeq: 0, // bumped by settleThenNext()/clear(): a stale settle wait stays silent
   headStartTimer: null, // v3.9.32: poll that starts the next stop's flight early
@@ -1170,8 +1265,12 @@ const presenter = {
      alertId (optional): the NWS alert this narration belongs to — the
      pump drops the item silently if that alert has left the active
      feed by the time it reaches the front (live edge, v3.9.28). */
-  add(text, move, score, alertId, bannerProps, dedupeKey) {
+  add(text, move, score, alertId, bannerProps, dedupeKey, groupKey) {
     if (!voice.enabled || !text) return;
+    // v3.9.48 (audit B.2): an item belonging to a group the
+    // queue cap already dropped whole is refused here — the
+    // rest of a skipped discussion is never admitted piecemeal.
+    if (groupKey && this.droppedGroupKeys.indexOf(groupKey) >= 0) return;
     // v3.9.38: any producer handing in an item ends an idle episode
     // on the spot — the presenter never sleeps through new content
     // waiting for its re-check timer.
@@ -1206,31 +1305,75 @@ const presenter = {
           this.queue.some(q => q.dedupeKey === dedupeKey)) return;
     }
     if (score >= 900) {
+      // v3.9.48: a continuation of the group that is ALREADY
+      // being urgently spoken (a recap's later chunks, handed in
+      // while its head is live) is not an interruption — it just
+      // joins its own group in line. The clear below exists to
+      // interrupt OTHER content; a group's own next piece is not
+      // other content.
+      if (groupKey &&
+          ((this.currentItem && this.currentItem.groupKey === groupKey) ||
+           this.queue.some(q => q.groupKey === groupKey))) {
+        this.queue.push({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null, dedupeKey: dedupeKey, groupKey: groupKey });
+        this.queue.sort((a, b) => b.score - a.score);
+        this.pump();
+        return;
+      }
       // Park whatever was playing and let it finish right after the urgent
       // news — a warning jumping in no longer kills a report mid-sentence.
       const resume = this.currentItem;
+      // v3.9.48: when the parked item belongs to a group (a
+      // mesoscale discussion interrupted mid-way), the group's
+      // still-queued pieces are carried over WITH it — the
+      // discussion resumes after the urgent item and finishes,
+      // instead of the clear silently discarding its remainder.
+      // Other queued content is cleared exactly as before.
+      const resumeGroup = (resume && resume.groupKey)
+        ? this.queue.filter(q => q.groupKey === resume.groupKey) : [];
       this.clear();
-      this.queue.unshift({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null, dedupeKey: dedupeKey });
+      this.queue.unshift({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null, dedupeKey: dedupeKey, groupKey: groupKey || null });
       // v3.9.30 (item 5): a parked item is a report that was cut off
       // mid-sentence and is owed a full restart — flag it so the queue
       // truncation below can never silently drop it (as the lowest
       // score in the queue, an unflagged parked traffic report was
       // the first thing truncated away and was never finished).
       if (resume) { resume.parked = true; this.queue.push(resume); }
+      for (const g of resumeGroup) { g.parked = true; this.queue.push(g); }
       this.pump();
       return;
     }
-    this.queue.push({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null, dedupeKey: dedupeKey });
+    this.queue.push({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null, dedupeKey: dedupeKey, groupKey: groupKey || null });
     this.queue.sort((a, b) => b.score - a.score);
     // Don't go stale: cap the queue at 8, dropping the lowest-scored
     // ordinary items first — parked items are exempt (see above).
+    // v3.9.48 (audit B.2): GROUP-AWARE admission. The cap used to
+    // shave a long mesoscale discussion's LAST chunks off one by
+    // one, silently — the discussion simply never reached its
+    // conclusion. Now the victim is still the lowest-priority
+    // non-parked item, but if that victim belongs to a group,
+    // the WHOLE group goes (never just its tail) and the loss
+    // is written to Reports; the group's key is remembered so
+    // its later pieces are refused at the top of add(). One
+    // exception: a queue whose non-parked items are all a single
+    // group may exceed the cap — that group is admitted whole,
+    // since the presenter drains it piece by piece.
     while (this.queue.length > 8) {
       let idx = -1;
       for (let i = this.queue.length - 1; i >= 0; i--) {
         if (!this.queue[i].parked) { idx = i; break; }
       }
       if (idx < 0) break;
-      this.queue.splice(idx, 1);
+      const victim = this.queue[idx];
+      if (!victim.groupKey) { this.queue.splice(idx, 1); continue; }
+      const onlyGroup = !this.queue.some(q => !q.parked && q.groupKey !== victim.groupKey);
+      if (onlyGroup) break; // one group, admitted whole
+      const droppedKey = victim.groupKey;
+      this.queue = this.queue.filter(q => q.groupKey !== droppedKey);
+      if (this.droppedGroupKeys.indexOf(droppedKey) < 0) {
+        this.droppedGroupKeys.push(droppedKey);
+        if (this.droppedGroupKeys.length > 20) this.droppedGroupKeys.shift();
+        try { addReport("App: a storm discussion was skipped whole because too many reports were already waiting — none of it is read in pieces, so none of it airs out of order."); } catch (e) {}
+      }
     }
     this.pump();
   },
@@ -1714,6 +1857,28 @@ const presenter = {
     const started = Date.now();
     let quietPolls = 0;
     let quietSince = 0;
+    // v3.9.48 (audit Part A): the FAST SETTLE for a discussion
+    // group's continuation. A mesoscale discussion arrives as
+    // a head plus body chunks under one group key; charging the
+    // full 1.5 s continuous-silence confirmation at every chunk
+    // boundary made one discussion sound like separate reports
+    // with long pauses (Justin's "it reports it in pieces").
+    // When the next item in line is the SAME group's next
+    // piece, the settle keeps the floor and the real finish
+    // callback in full — only the silence confirmation narrows
+    // to ~0.6 s across 2+ polls, and the polls run faster so
+    // the narrower window is actually reachable. The narrowing
+    // is re-verified at every poll: if the next item in line
+    // stops being that continuation (something else cut in),
+    // the full rule applies again. This is the one deliberate,
+    // bounded trade against the Dec 15 margin — it applies
+    // only within a group, only after the floor.
+    const groupKey = this.currentItem ? (this.currentItem.groupKey || null) : null;
+    const isContinuation = () => {
+      if (!groupKey) return false;
+      const nxt = this.queue[0];
+      return !!nxt && (nxt.groupKey || null) === groupKey;
+    };
     const check = () => {
       if (mySeq !== this.settleSeq) return; // superseded (cleared / urgent cut-in)
       if (Date.now() - spokeAt < floorMs) { setTimeout(check, 400); return; } // too early to be truly done
@@ -1724,9 +1889,11 @@ const presenter = {
       } catch (e) { speaking = false; }
       if (!speaking) { if (!quietSince) quietSince = Date.now(); quietPolls++; }
       else { quietPolls = 0; quietSince = 0; }
-      if ((quietPolls >= 4 && quietSince && Date.now() - quietSince >= 1500) ||
+      const quietFor = quietSince ? Date.now() - quietSince : 0;
+      if ((quietPolls >= 4 && quietFor >= 1500) ||
+          (quietPolls >= 2 && quietFor >= 600 && isContinuation()) ||
           Date.now() - started > maxWait) { this.next(); return; }
-      setTimeout(check, 400);
+      setTimeout(check, isContinuation() ? 250 : 400);
     };
     check();
   },
@@ -2186,8 +2353,8 @@ function stopMusic() {
    dedupeKey (optional, v3.9.36) is passed through to the
    presenter: a second item with the same key as the speaking or a
    queued item is dropped instead of stacking behind itself. */
-function queueSpeech(text, score, move, alertId, bannerProps, dedupeKey) {
-  presenter.add(text, move || null, score || 50, alertId, bannerProps, dedupeKey || null);
+function queueSpeech(text, score, move, alertId, bannerProps, dedupeKey, groupKey) {
+  presenter.add(text, move || null, score || 50, alertId, bannerProps, dedupeKey || null, groupKey || null);
 }
 
 /* fetch with a hard ceiling (v3.9.35): the poll fetches used to
@@ -2630,6 +2797,30 @@ async function loadStormCells() {
           if (firstStr) tvsLine += " This rotation was first picked up at " + firstStr + ".";
           const where = describeTvsLocation(lat, lon);
           if (where) tvsLine += " This rotation is " + where + ".";
+          // Motion + heading (v3.9.48, audit Part C): the
+          // attribute feed has carried the cell's motion all
+          // along (drct = the direction the cell is moving
+          // TOWARD, degrees; sknt = its speed in knots) and the
+          // page read neither — a cell got a place and a time,
+          // never a direction. Now it speaks both, under the
+          // same rules as the warning projection: knots convert
+          // to miles an hour, the heading names counties in the
+          // cone, hedged ("heading toward"), and a cell barely
+          // moving (under ~5 mph) or missing its motion fields
+          // says nothing about motion at all.
+          const drct = parseFloat(p.drct), sknt = parseFloat(p.sknt);
+          if (isFinite(drct) && isFinite(sknt)) {
+            const mph = Math.round(sknt * 1.151);
+            if (mph >= 5) {
+              const compass8 = ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"];
+              const dirWord = compass8[Math.round(((drct % 360) + 360) % 360 / 45) % 8];
+              tvsLine += " It is moving " + dirWord + " at " + mph + " miles an hour.";
+              const tvsCounties = countiesInPath(lat, lon, drct);
+              if (tvsCounties.length) {
+                tvsLine += " It is heading toward " + tvsCounties.map(c => c.phrase).join(" and ") + ".";
+              }
+            }
+          }
           queueSpeech(tvsLine, 90, { lat: lat, lon: lon, zoom: 8 }, null, null, "tvs|" + key);
         } else {
           // Same episode, still flagged: refresh its bookkeeping
@@ -4134,9 +4325,10 @@ function formatClockTimeWithDay(ms) {
   } catch (e) { return base; }
 }
 
-/* YallBot-style personality: sassy, quick-witted, knowledgeable. Never robotic.
-   The warning FACTS stay serious; the character lives in the openers, hooks,
-   asides, check-ins, and calm-weather chatter around them. */
+/* Spoken-line pools. The warning FACTS stay serious; the
+   character lives in the neutral openers and the safety
+   lines. (The joke and sass pools were removed in v3.9.48
+   at Justin's order — see Part D of the audit.) */
 /* v3.9.36: no "just flagged" / "right now" framing — an
    announcement is made once per episode, and loadStormCells
    appends the episode's first-detection time, so the line always
@@ -4159,32 +4351,12 @@ const nextOpener = cycler([
   "New alert,",
 ]);
 
-/* Sassy asides — the YallBot flavor. Dropped in sparingly, kept light so the
-   warning itself stays serious. */
-const nextAside = cycler([
-  "Mother Nature's in a mood today.",
-  "The sky's acting up again.",
-  "Yeah, it's one of those days.",
-  "Stay sharp out there.",
-  "Not gonna lie, this one's got my attention.",
-  "The atmosphere woke up and chose violence.",
-  "Classic. Just classic.",
-  "I did NOT order this weather.",
-  "Somebody up there is bored.",
-  "The clouds are throwing hands today.",
-  "Okay, atmosphere, we get it, you're dramatic.",
-  "This is why we can't have nice patio furniture.",
-  "The sky said, watch this.",
-  "Rude. Absolutely rude weather.",
-  "I'd cancel my outdoor plans if I were you. Just saying.",
-  "Mother Nature skipped her coffee this morning.",
-  "If the sky had a customer service line, I'd be on hold,",
-  "The jet stream's doing parkour again,",
-  "Somewhere, a meteorologist just spit out their coffee,",
-  "I'd like to speak to the atmosphere's manager,",
-  "Bold of the sky to pull this on a weekend,",
-  "Drama. Pure atmospheric drama.",
-]);
+/* v3.9.48 (audit Part D): the sassy-aside pool that used to
+   ride along on SPC outlook reads is GONE — Justin's call
+   (Dec 16): the jokes were funny, but they got old. The
+   outlook now ends with its summary. The neutral openers
+   above and the safety lines elsewhere are not jokes and
+   stay exactly as they were. */
 
 function articleFor(word) {
   return /^[aeiou]/i.test(word) ? "an" : "a";
@@ -4393,29 +4565,26 @@ function extractRainRate(desc) {
   return null;
 }
 
-/* Impact hooks for severe thunderstorm warnings — YallBot leads with the punch. */
+/* Lead hooks for severe thunderstorm warnings.
+   v3.9.48 (audit Part D.2): the flavored hooks ("it's got
+   teeth", "batten down the hatches, this one's rowdy", ...)
+   were replaced with straight wording under Justin's
+   jokes-out order — this is one of the two flagged
+   wording-policy changes in that item. The hooks still lead
+   the warning; they just state the weather plainly now. */
 const _svrHookDeal = cycler([
-  "Roofs, siding, and trees are about to take a beating across {A}.",
-  "Heads up, {A} — this line has some real punch to it.",
-  "Y'all, this is a nasty line working through {A}.",
-  "Folks in {A}, this storm means business.",
-  "This line rolling through {A} is not messing around.",
-  "{A}, you've got a mean one heading your way.",
-  "That line over {A}? Yeah, it's got teeth.",
-  "Storm's loading up over {A}, and it looks angry.",
-  "{A} — batten down the hatches, this one's rowdy.",
-  "Big ugly line of storms chewing through {A} right now.",
+  "A strong line of storms is moving through {A}.",
+  "A severe line of storms is crossing {A}.",
+  "Strong storms are moving across {A} right now.",
+  "A line of strong storms is pushing through {A}.",
+  "Severe storms are tracking across {A}.",
+  "A strong storm system is moving over {A}.",
+  "A line of severe storms is sweeping through {A}.",
+  "Strong storms are crossing {A} at this time.",
 ]);
 function svrHook(area) {
   return _svrHookDeal().split("{A}").join(area || "the warned area");
 }
-
-/* Calm-weather personality — theatrical asides, snack jokes.
-   NEVER used inside warnings. Full sarcasm allowed here. */
-
-
-
-
 
 /* Special Weather Statements carry their message in "* WHAT... / * IMPACTS..."
    blocks. Read the actual statement instead of just the county and state. */
@@ -4429,7 +4598,13 @@ function extractStatementSummary(desc) {
   if (impacts && clean(impacts[1])) bits.push(clean(impacts[1]));
   if (bits.length) return bits.join(". ") + ".";
   const first = clean(desc).split(". ")[0];
-  return first ? first.slice(0, 300) + "." : null;
+  // v3.9.48 (audit B.3/F.5): this fallback used to be a raw
+  // slice(0, 300) + "." — a mid-phrase (or mid-word) cut with a
+  // stapled period, the same defect family as the Alaska
+  // cutoff. It goes through sentenceCut like every other path.
+  if (!first) return null;
+  const cutSps = sentenceCut(first, 300);
+  return /[.!?]$/.test(cutSps) ? cutSps : cutSps + ".";
 }
 
 /* NWS text writes times like "300 PM" or "3:00" — device voices read those as
@@ -4452,15 +4627,47 @@ function fixSpokenTimes(text) {
   return text;
 }
 
-/* Cut text at a sentence boundary under max chars — never mid-sentence. */
-function sentenceCut(s, max) {
+/* Cut text at a sentence boundary under max chars — never mid-sentence.
+   v3.9.48 (audit B.3): the old fallback cut at the last space and
+   STAPLED a period onto whatever word straddled the boundary —
+   "...miles an hour and." — which is exactly the Alaska cutoff
+   Justin heard: a single-sentence storm detail (its bits are
+   comma-joined, so no ". " exists inside the window) terminated
+   mid-phrase on a function word, dressed as a sentence end. The
+   fallback now, in order: (1) back off to the last CLAUSE
+   boundary (comma or semicolon) in the back half of the window,
+   where the phrase is complete enough to end on; (2) extend
+   PAST the cap to the next real sentence end, when one is
+   close (a soft cap); (3) only then cut at a word boundary —
+   backing off any trailing function words — and add NO period:
+   an honest trailing-off beats a fake sentence end. */
+function sentenceCut(s, max, hardCap) {
   if (!s || s.length <= max) return s || "";
   const cut = s.slice(0, max);
   const lastEnd = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("! "), cut.lastIndexOf("? "));
   if (lastEnd > 20) return cut.slice(0, lastEnd + 1); // end at the last full sentence
-  const lastSpace = cut.lastIndexOf(" "); // no sentence end: cut at a word boundary
-  if (lastSpace > 20) return cut.slice(0, lastSpace) + ".";
-  return cut.trimEnd() + ".";
+  const clause = Math.max(cut.lastIndexOf(", "), cut.lastIndexOf("; "));
+  if (clause > max * 0.4) return cut.slice(0, clause) + ".";
+  // The extension branch is a SOFT cap only: a caller with a
+  // hard ceiling (budgetAnnouncement's 900) passes hardCap and
+  // never receives more than max.
+  if (!hardCap) {
+    const rest = s.slice(max);
+    const nextEnd = rest.search(/[.!?](\s|$)/);
+    if (nextEnd >= 0 && nextEnd <= 200) return s.slice(0, max + nextEnd + 1);
+  }
+  const FUNC = { and: 1, the: 1, of: 1, to: 1, a: 1, an: 1, in: 1, on: 1, for: 1,
+                 with: 1, your: 1, its: 1, it: 1, is: 1, at: 1, by: 1, or: 1,
+                 nor: 1, but: 1, from: 1, into: 1, through: 1 };
+  let end = cut.lastIndexOf(" ");
+  let guard = 0;
+  while (end > max * 0.6 && guard++ < 6) {
+    const w = cut.slice(0, end).split(/\s+/).pop().toLowerCase().replace(/[^a-z']/g, "");
+    if (!FUNC[w]) break;
+    end = cut.lastIndexOf(" ", end - 1);
+  }
+  if (end > 20) return cut.slice(0, end);
+  return cut.trimEnd();
 }
 
 /* The last whole-chunk boundary inside the AREA SPAN of an
@@ -4489,18 +4696,22 @@ function chunkBoundaryCut(text, at, max) {
    and the chunk's own unit word closes the list. */
 function budgetAnnouncement(text, area) {
   if (text.length <= 900) return text;
-  if (!area) return sentenceCut(text, 900);
+  // v3.9.48: every cut in here passes hardCap — the 900-char
+  // ceiling is a hard product cap (the area is budgeted first
+  // precisely so it always fits), so sentenceCut's soft
+  // extension branch stays off on this path.
+  if (!area) return sentenceCut(text, 900, true);
   const at = text.indexOf(area);
-  if (at < 0) return sentenceCut(text, 900);
+  if (at < 0) return sentenceCut(text, 900, true);
   const head = text.slice(0, at + area.length);
   const room = 900 - head.length;
-  if (room > 0) return head + sentenceCut(text.slice(at + area.length), room);
+  if (room > 0) return head + sentenceCut(text.slice(at + area.length), room, true);
   const chunkEnd = chunkBoundaryCut(text, at, 900);
   if (chunkEnd > 0) return text.slice(0, chunkEnd);
   const unitM = area.match(/(counties|county|parishes|parish|boroughs|borough|zones|zone)\s*$/);
   const comma = text.lastIndexOf(", ", Math.min(900, at + area.length));
   if (comma > at && unitM) return text.slice(0, comma) + " " + unitM[1] + ".";
-  return sentenceCut(text, 900);
+  return sentenceCut(text, 900, true);
 }
 
 function buildAnnouncement(p, f) {
@@ -4784,6 +4995,888 @@ function citiesInPath(lat, lon, dirDeg) {
   return hits.slice(0, 2).map(h => h.name);
 }
 
+
+/* County centroids [name, state, lat, lon] — all ~3,200 US
+   counties, parishes, boroughs, census areas, independent
+   cities, Puerto Rico municipios and Guam, from the US Census
+   Bureau's 2023 Gazetteer (internal point per county). Added
+   in v3.9.48 (audit Part C): the storm projection used to name
+   only major CITIES in the path, so most rural storms got
+   motion with no destination at all. Names are stored with
+   their legal suffix stripped; countyPhrase re-applies the
+   unit word. A trailing "~" on a name marks a place with NO
+   unit word (an independent city, the District of Columbia,
+   Guam) — the marker is never spoken. The table is static
+   reference data: 3,223 rows, about 98 KB of the page. */
+const COUNTY_CENTROIDS = [
+["Aleutians East","AK",55.25,-162],["Aleutians West","AK",51.95,179.62],["Anchorage","AK",61.17,-149.28],["Bethel","AK",60.93,-160.15],
+["Bristol Bay","AK",58.74,-156.97],["Chugach","AK",60.49,-146.2],["Copper River","AK",62.03,-143.92],["Denali","AK",63.68,-150.03],
+["Dillingham","AK",59.54,-158.27],["Fairbanks North Star","AK",64.67,-146.5],["Haines","AK",59.1,-135.58],["Hoonah-Angoon","AK",58.4,-135.88],
+["Juneau","AK",58.37,-134.18],["Kenai Peninsula","AK",60.37,-152.32],["Ketchikan Gateway","AK",55.45,-131.11],["Kodiak Island","AK",57.7,-153.92],
+["Kusilvak","AK",62.28,-163.19],["Lake and Peninsula","AK",58.11,-156.41],["Matanuska-Susitna","AK",62.27,-149.5],["Nome","AK",64.78,-164.19],
+["North Slope","AK",69.45,-153.47],["Northwest Arctic","AK",67.01,-160.02],["Petersburg","AK",57.11,-133.01],["Prince of Wales-Hyder","AK",55.68,-133.16],
+["Sitka","AK",57.19,-135.37],["Skagway","AK",59.56,-135.34],["Southeast Fairbanks","AK",63.86,-143.22],["Wrangell","AK",56.18,-132.03],
+["Yakutat","AK",60.02,-140.42],["Yukon-Koyukuk","AK",65.38,-151.58],["Autauga","AL",32.53,-86.65],["Baldwin","AL",30.66,-87.75],
+["Barbour","AL",31.87,-85.41],["Bibb","AL",33.02,-87.13],["Blount","AL",33.98,-86.57],["Bullock","AL",32.1,-85.72],
+["Butler","AL",31.75,-86.68],["Calhoun","AL",33.77,-85.83],["Chambers","AL",32.92,-85.39],["Cherokee","AL",34.07,-85.65],
+["Chilton","AL",32.85,-86.73],["Choctaw","AL",31.99,-88.25],["Clarke","AL",31.69,-87.82],["Clay","AL",33.27,-85.86],
+["Cleburne","AL",33.67,-85.52],["Coffee","AL",31.4,-85.99],["Colbert","AL",34.7,-87.8],["Conecuh","AL",31.43,-86.99],
+["Coosa","AL",32.93,-86.24],["Covington","AL",31.24,-86.45],["Crenshaw","AL",31.73,-86.32],["Cullman","AL",34.13,-86.87],
+["Dale","AL",31.43,-85.61],["Dallas","AL",32.33,-87.11],["DeKalb","AL",34.46,-85.8],["Elmore","AL",32.6,-86.14],
+["Escambia","AL",31.12,-87.17],["Etowah","AL",34.05,-86.03],["Fayette","AL",33.72,-87.76],["Franklin","AL",34.44,-87.84],
+["Geneva","AL",31.09,-85.82],["Greene","AL",32.84,-87.96],["Hale","AL",32.75,-87.62],["Henry","AL",31.52,-85.24],
+["Houston","AL",31.16,-85.3],["Jackson","AL",34.76,-85.98],["Jefferson","AL",33.55,-86.9],["Lamar","AL",33.79,-88.09],
+["Lauderdale","AL",34.9,-87.65],["Lawrence","AL",34.53,-87.32],["Lee","AL",32.6,-85.35],["Limestone","AL",34.81,-86.98],
+["Lowndes","AL",32.15,-86.65],["Macon","AL",32.39,-85.69],["Madison","AL",34.76,-86.55],["Marengo","AL",32.25,-87.79],
+["Marion","AL",34.14,-87.88],["Marshall","AL",34.31,-86.32],["Mobile","AL",30.68,-88.2],["Monroe","AL",31.58,-87.38],
+["Montgomery","AL",32.2,-86.2],["Morgan","AL",34.45,-86.85],["Perry","AL",32.64,-87.29],["Pickens","AL",33.3,-88.1],
+["Pike","AL",31.8,-85.94],["Randolph","AL",33.3,-85.46],["Russell","AL",32.29,-85.19],["Shelby","AL",33.27,-86.66],
+["St. Clair","AL",33.72,-86.31],["Sumter","AL",32.6,-88.2],["Talladega","AL",33.37,-86.18],["Tallapoosa","AL",32.86,-85.8],
+["Tuscaloosa","AL",33.29,-87.52],["Walker","AL",33.79,-87.3],["Washington","AL",31.41,-88.21],["Wilcox","AL",31.99,-87.3],
+["Winston","AL",34.15,-87.37],["Arkansas","AR",34.29,-91.38],["Ashley","AR",33.19,-91.77],["Baxter","AR",36.28,-92.33],
+["Benton","AR",36.34,-94.26],["Boone","AR",36.3,-93.08],["Bradley","AR",33.47,-92.17],["Calhoun","AR",33.56,-92.51],
+["Carroll","AR",36.34,-93.54],["Chicot","AR",33.27,-91.3],["Clark","AR",34.05,-93.18],["Clay","AR",36.37,-90.42],
+["Cleburne","AR",35.59,-92.01],["Cleveland","AR",33.89,-92.19],["Columbia","AR",33.22,-93.23],["Conway","AR",35.27,-92.69],
+["Craighead","AR",35.83,-90.63],["Crawford","AR",35.58,-94.24],["Crittenden","AR",35.2,-90.31],["Cross","AR",35.29,-90.76],
+["Dallas","AR",33.97,-92.65],["Desha","AR",33.83,-91.24],["Drew","AR",33.59,-91.72],["Faulkner","AR",35.15,-92.34],
+["Franklin","AR",35.51,-93.89],["Fulton","AR",36.38,-91.82],["Garland","AR",34.58,-93.15],["Grant","AR",34.29,-92.42],
+["Greene","AR",36.12,-90.57],["Hempstead","AR",33.74,-93.66],["Hot Spring","AR",34.32,-92.94],["Howard","AR",34.08,-93.99],
+["Independence","AR",35.74,-91.56],["Izard","AR",36.09,-91.91],["Jackson","AR",35.6,-91.22],["Jefferson","AR",34.28,-91.93],
+["Johnson","AR",35.57,-93.47],["Lafayette","AR",33.24,-93.61],["Lawrence","AR",36.04,-91.1],["Lee","AR",34.78,-90.78],
+["Lincoln","AR",33.96,-91.74],["Little River","AR",33.7,-94.24],["Logan","AR",35.22,-93.72],["Lonoke","AR",34.76,-91.89],
+["Madison","AR",36.01,-93.72],["Marion","AR",36.27,-92.68],["Miller","AR",33.31,-93.9],["Mississippi","AR",35.77,-90.05],
+["Monroe","AR",34.68,-91.2],["Montgomery","AR",34.55,-93.66],["Nevada","AR",33.67,-93.31],["Newton","AR",35.91,-93.22],
+["Ouachita","AR",33.59,-92.88],["Perry","AR",34.95,-92.93],["Phillips","AR",34.42,-90.86],["Pike","AR",34.16,-93.66],
+["Poinsett","AR",35.57,-90.68],["Polk","AR",34.49,-94.23],["Pope","AR",35.46,-93.03],["Prairie","AR",34.83,-91.55],
+["Pulaski","AR",34.77,-92.31],["Randolph","AR",36.34,-91.03],["Saline","AR",34.65,-92.67],["Scott","AR",34.86,-94.06],
+["Searcy","AR",35.9,-92.7],["Sebastian","AR",35.2,-94.27],["Sevier","AR",33.99,-94.24],["Sharp","AR",36.17,-91.47],
+["St. Francis","AR",35.02,-90.75],["Stone","AR",35.86,-92.14],["Union","AR",33.17,-92.6],["Van Buren","AR",35.58,-92.52],
+["Washington","AR",35.98,-94.22],["White","AR",35.26,-91.75],["Woodruff","AR",35.19,-91.24],["Yell","AR",35,-93.41],
+["Apache","AZ",35.39,-109.49],["Cochise","AZ",31.84,-109.78],["Coconino","AZ",35.83,-111.77],["Gila","AZ",33.79,-110.81],
+["Graham","AZ",32.93,-109.88],["Greenlee","AZ",33.24,-109.24],["La Paz","AZ",33.73,-114.04],["Maricopa","AZ",33.35,-112.5],
+["Mohave","AZ",35.72,-113.75],["Navajo","AZ",35.39,-110.32],["Pima","AZ",32.13,-111.78],["Pinal","AZ",32.92,-111.37],
+["Santa Cruz","AZ",31.53,-110.85],["Yavapai","AZ",34.63,-112.58],["Yuma","AZ",32.77,-113.91],["Alameda","CA",37.65,-121.91],
+["Alpine","CA",38.62,-119.8],["Amador","CA",38.44,-120.65],["Butte","CA",39.67,-121.6],["Calaveras","CA",38.19,-120.55],
+["Colusa","CA",39.18,-122.24],["Contra Costa","CA",37.92,-121.95],["Del Norte","CA",41.75,-123.98],["El Dorado","CA",38.79,-120.53],
+["Fresno","CA",36.76,-119.66],["Glenn","CA",39.6,-122.4],["Humboldt","CA",40.71,-123.93],["Imperial","CA",33.04,-115.36],
+["Inyo","CA",36.56,-117.4],["Kern","CA",35.35,-118.73],["Kings","CA",36.07,-119.82],["Lake","CA",39.11,-122.75],
+["Lassen","CA",40.72,-120.62],["Los Angeles","CA",34.2,-118.26],["Madera","CA",37.21,-119.75],["Marin","CA",38.05,-122.75],
+["Mariposa","CA",37.57,-119.91],["Mendocino","CA",39.43,-123.44],["Merced","CA",37.19,-120.72],["Modoc","CA",41.59,-120.72],
+["Mono","CA",37.92,-118.88],["Monterey","CA",36.24,-121.32],["Napa","CA",38.51,-122.33],["Nevada","CA",39.3,-120.77],
+["Orange","CA",33.68,-117.78],["Placer","CA",39.06,-120.72],["Plumas","CA",39.99,-120.82],["Riverside","CA",33.73,-116],
+["Sacramento","CA",38.45,-121.34],["San Benito","CA",36.61,-121.09],["San Bernardino","CA",34.86,-116.18],["San Diego","CA",33.02,-116.78],
+["San Francisco","CA",37.73,-123.03],["San Joaquin","CA",37.93,-121.27],["San Luis Obispo","CA",35.39,-120.45],["San Mateo","CA",37.41,-122.37],
+["Santa Barbara","CA",34.54,-120.04],["Santa Clara","CA",37.22,-121.69],["Santa Cruz","CA",37.01,-122.01],["Shasta","CA",40.76,-122.04],
+["Sierra","CA",39.58,-120.52],["Siskiyou","CA",41.59,-122.53],["Solano","CA",38.27,-121.94],["Sonoma","CA",38.53,-122.93],
+["Stanislaus","CA",37.56,-121],["Sutter","CA",39.04,-121.7],["Tehama","CA",40.13,-122.23],["Trinity","CA",40.65,-123.11],
+["Tulare","CA",36.23,-118.78],["Tuolumne","CA",38.02,-119.96],["Ventura","CA",34.36,-119.13],["Yolo","CA",38.68,-121.9],
+["Yuba","CA",39.27,-121.34],["Adams","CO",39.87,-104.33],["Alamosa","CO",37.57,-105.79],["Arapahoe","CO",39.64,-104.33],
+["Archuleta","CO",37.2,-107.05],["Baca","CO",37.31,-102.54],["Bent","CO",37.93,-103.08],["Boulder","CO",40.09,-105.4],
+["Broomfield","CO",39.95,-105.05],["Chaffee","CO",38.73,-106.3],["Cheyenne","CO",38.84,-102.6],["Clear Creek","CO",39.69,-105.67],
+["Conejos","CO",37.21,-106.18],["Costilla","CO",37.28,-105.43],["Crowley","CO",38.31,-103.77],["Custer","CO",38.1,-105.37],
+["Delta","CO",38.86,-107.87],["Denver","CO",39.76,-104.88],["Dolores","CO",37.73,-108.51],["Douglas","CO",39.33,-104.93],
+["Eagle","CO",39.63,-106.7],["El Paso","CO",38.83,-104.53],["Elbert","CO",39.32,-104.11],["Fremont","CO",38.46,-105.42],
+["Garfield","CO",39.6,-107.91],["Gilpin","CO",39.86,-105.53],["Grand","CO",40.11,-106.11],["Gunnison","CO",38.67,-107.06],
+["Hinsdale","CO",37.81,-107.38],["Huerfano","CO",37.69,-104.96],["Jackson","CO",40.66,-106.33],["Jefferson","CO",39.58,-105.25],
+["Kiowa","CO",38.39,-102.76],["Kit Carson","CO",39.31,-102.6],["La Plata","CO",37.29,-107.84],["Lake","CO",39.21,-106.35],
+["Larimer","CO",40.66,-105.49],["Las Animas","CO",37.32,-104.04],["Lincoln","CO",38.99,-103.51],["Logan","CO",40.73,-103.09],
+["Mesa","CO",39.02,-108.46],["Mineral","CO",37.55,-107],["Moffat","CO",40.61,-108.22],["Montezuma","CO",37.34,-108.6],
+["Montrose","CO",38.41,-108.27],["Morgan","CO",40.26,-103.81],["Otero","CO",37.88,-103.72],["Ouray","CO",38.15,-107.79],
+["Park","CO",39.12,-105.72],["Phillips","CO",40.59,-102.35],["Pitkin","CO",39.22,-106.92],["Prowers","CO",37.96,-102.39],
+["Pueblo","CO",38.16,-104.48],["Rio Blanco","CO",39.97,-108.2],["Rio Grande","CO",37.49,-106.45],["Routt","CO",40.48,-106.99],
+["Saguache","CO",38.03,-106.23],["San Juan","CO",37.78,-107.67],["San Miguel","CO",38.01,-108.43],["Sedgwick","CO",40.87,-102.36],
+["Summit","CO",39.62,-106.14],["Teller","CO",38.87,-105.19],["Washington","CO",39.97,-103.21],["Weld","CO",40.56,-104.38],
+["Yuma","CO",40,-102.42],["Capitol Planning Region","CT",41.82,-72.58],["Greater Bridgeport Planning Region","CT",41.18,-73.21],["Lower Connecticut River Valley Planning Region","CT",41.42,-72.49],
+["Naugatuck Valley Planning Region","CT",41.52,-73.09],["Northeastern Connecticut Planning Region","CT",41.84,-71.97],["Northwest Hills Planning Region","CT",41.85,-73.22],["South Central Connecticut Planning Region","CT",41.29,-72.84],
+["Southeastern Connecticut Planning Region","CT",41.48,-72.1],["Western Connecticut Planning Region","CT",41.28,-73.45],["District of Columbia~","DC",38.9,-77.02],["Kent","DE",39.1,-75.5],
+["New Castle","DE",39.58,-75.64],["Sussex","DE",38.67,-75.34],["Alachua","FL",29.68,-82.36],["Baker","FL",30.32,-82.3],
+["Bay","FL",30.16,-85.53],["Bradford","FL",29.95,-82.17],["Brevard","FL",28.3,-80.7],["Broward","FL",26.19,-80.48],
+["Calhoun","FL",30.39,-85.2],["Charlotte","FL",26.91,-82],["Citrus","FL",28.85,-82.6],["Clay","FL",29.99,-81.87],
+["Collier","FL",26.12,-81.4],["Columbia","FL",30.22,-82.62],["DeSoto","FL",27.19,-81.81],["Dixie","FL",29.55,-83.24],
+["Duval","FL",30.34,-81.65],["Escambia","FL",30.53,-87.32],["Flagler","FL",29.47,-81.29],["Franklin","FL",29.68,-84.82],
+["Gadsden","FL",30.58,-84.61],["Gilchrist","FL",29.72,-82.8],["Glades","FL",26.95,-81.19],["Gulf","FL",29.86,-85.27],
+["Hamilton","FL",30.5,-82.95],["Hardee","FL",27.49,-81.82],["Hendry","FL",26.54,-81.15],["Hernando","FL",28.56,-82.53],
+["Highlands","FL",27.34,-81.34],["Hillsborough","FL",27.89,-82.38],["Holmes","FL",30.86,-85.82],["Indian River","FL",27.7,-80.57],
+["Jackson","FL",30.79,-85.21],["Jefferson","FL",30.4,-83.92],["Lafayette","FL",29.99,-83.18],["Lake","FL",28.76,-81.71],
+["Lee","FL",26.56,-81.98],["Leon","FL",30.46,-84.28],["Levy","FL",29.27,-82.83],["Liberty","FL",30.26,-84.87],
+["Madison","FL",30.45,-83.47],["Manatee","FL",27.48,-82.39],["Marion","FL",29.2,-82.04],["Martin","FL",27.08,-80.4],
+["Miami-Dade","FL",25.62,-80.5],["Monroe","FL",25.59,-81.02],["Nassau","FL",30.61,-81.77],["Okaloosa","FL",30.61,-86.59],
+["Okeechobee","FL",27.39,-80.89],["Orange","FL",28.51,-81.32],["Osceola","FL",28.06,-81.14],["Palm Beach","FL",26.65,-80.45],
+["Pasco","FL",28.31,-82.51],["Pinellas","FL",27.91,-82.8],["Polk","FL",27.95,-81.69],["Putnam","FL",29.59,-81.73],
+["Santa Rosa","FL",30.68,-87.02],["Sarasota","FL",27.23,-82.42],["Seminole","FL",28.69,-81.13],["St. Johns","FL",29.89,-81.4],
+["St. Lucie","FL",27.38,-80.44],["Sumter","FL",28.71,-82.07],["Suwannee","FL",30.19,-82.99],["Taylor","FL",29.97,-83.64],
+["Union","FL",30.05,-82.37],["Volusia","FL",29.06,-81.16],["Wakulla","FL",30.09,-84.36],["Walton","FL",30.57,-86.16],
+["Washington","FL",30.6,-85.66],["Appling","GA",31.74,-82.29],["Atkinson","GA",31.3,-82.88],["Bacon","GA",31.55,-82.45],
+["Baker","GA",31.32,-84.45],["Baldwin","GA",33.06,-83.26],["Banks","GA",34.35,-83.5],["Barrow","GA",33.99,-83.71],
+["Bartow","GA",34.24,-84.84],["Ben Hill","GA",31.74,-83.15],["Berrien","GA",31.29,-83.23],["Bibb","GA",32.81,-83.69],
+["Bleckley","GA",32.44,-83.33],["Brantley","GA",31.2,-81.98],["Brooks","GA",30.82,-83.58],["Bryan","GA",32.02,-81.44],
+["Bulloch","GA",32.39,-81.74],["Burke","GA",33.06,-82],["Butts","GA",33.29,-83.96],["Calhoun","GA",31.52,-84.63],
+["Camden","GA",30.91,-81.64],["Candler","GA",32.4,-82.07],["Carroll","GA",33.58,-85.08],["Catoosa","GA",34.9,-85.14],
+["Charlton","GA",30.78,-82.14],["Chatham","GA",31.98,-81.09],["Chattahoochee","GA",32.35,-84.79],["Chattooga","GA",34.47,-85.35],
+["Cherokee","GA",34.24,-84.48],["Clarke","GA",33.95,-83.37],["Clay","GA",31.62,-84.99],["Clayton","GA",33.55,-84.41],
+["Clinch","GA",30.92,-82.7],["Cobb","GA",33.94,-84.57],["Coffee","GA",31.55,-82.84],["Colquitt","GA",31.19,-83.77],
+["Columbia","GA",33.55,-82.25],["Cook","GA",31.15,-83.43],["Coweta","GA",33.35,-84.76],["Crawford","GA",32.71,-83.98],
+["Crisp","GA",31.92,-83.76],["Dade","GA",34.85,-85.51],["Dawson","GA",34.44,-84.17],["DeKalb","GA",33.77,-84.23],
+["Decatur","GA",30.88,-84.58],["Dodge","GA",32.16,-83.17],["Dooly","GA",32.15,-83.81],["Dougherty","GA",31.53,-84.21],
+["Douglas","GA",33.7,-84.77],["Early","GA",31.32,-84.91],["Echols","GA",30.71,-82.9],["Effingham","GA",32.36,-81.34],
+["Elbert","GA",34.12,-82.84],["Emanuel","GA",32.59,-82.3],["Evans","GA",32.15,-81.89],["Fannin","GA",34.87,-84.32],
+["Fayette","GA",33.41,-84.49],["Floyd","GA",34.26,-85.21],["Forsyth","GA",34.23,-84.13],["Franklin","GA",34.38,-83.23],
+["Fulton","GA",33.79,-84.47],["Gilmer","GA",34.69,-84.45],["Glascock","GA",33.23,-82.61],["Glynn","GA",31.21,-81.5],
+["Gordon","GA",34.51,-84.87],["Grady","GA",30.88,-84.24],["Greene","GA",33.58,-83.17],["Gwinnett","GA",33.96,-84.03],
+["Habersham","GA",34.63,-83.53],["Hall","GA",34.32,-83.82],["Hancock","GA",33.27,-83],["Haralson","GA",33.8,-85.22],
+["Harris","GA",32.73,-84.91],["Hart","GA",34.35,-82.96],["Heard","GA",33.29,-85.14],["Henry","GA",33.45,-84.15],
+["Houston","GA",32.46,-83.66],["Irwin","GA",31.6,-83.28],["Jackson","GA",34.13,-83.56],["Jasper","GA",33.32,-83.69],
+["Jeff Davis","GA",31.81,-82.64],["Jefferson","GA",33.06,-82.42],["Jenkins","GA",32.79,-81.97],["Johnson","GA",32.69,-82.66],
+["Jones","GA",33.02,-83.56],["Lamar","GA",33.07,-84.15],["Lanier","GA",31.04,-83.06],["Laurens","GA",32.39,-82.93],
+["Lee","GA",31.82,-84.15],["Liberty","GA",31.81,-81.46],["Lincoln","GA",33.79,-82.45],["Long","GA",31.75,-81.74],
+["Lowndes","GA",30.83,-83.27],["Lumpkin","GA",34.57,-84],["Macon","GA",32.36,-84.05],["Madison","GA",34.13,-83.21],
+["Marion","GA",32.36,-84.53],["McDuffie","GA",33.48,-82.48],["McIntosh","GA",31.49,-81.37],["Meriwether","GA",33.03,-84.67],
+["Miller","GA",31.16,-84.73],["Mitchell","GA",31.23,-84.19],["Monroe","GA",33.02,-83.92],["Montgomery","GA",32.17,-82.53],
+["Morgan","GA",33.6,-83.5],["Murray","GA",34.8,-84.74],["Muscogee","GA",32.51,-84.87],["Newton","GA",33.55,-83.85],
+["Oconee","GA",33.83,-83.44],["Oglethorpe","GA",33.87,-83.07],["Paulding","GA",33.92,-84.87],["Peach","GA",32.57,-83.83],
+["Pickens","GA",34.46,-84.49],["Pierce","GA",31.35,-82.21],["Pike","GA",33.08,-84.39],["Polk","GA",34,-85.19],
+["Pulaski","GA",32.24,-83.48],["Putnam","GA",33.32,-83.37],["Quitman","GA",31.86,-85],["Rabun","GA",34.88,-83.4],
+["Randolph","GA",31.76,-84.75],["Richmond","GA",33.36,-82.07],["Rockdale","GA",33.65,-84.03],["Schley","GA",32.26,-84.32],
+["Screven","GA",32.74,-81.62],["Seminole","GA",30.93,-84.87],["Spalding","GA",33.26,-84.28],["Stephens","GA",34.55,-83.29],
+["Stewart","GA",32.07,-84.83],["Sumter","GA",32.04,-84.2],["Talbot","GA",32.7,-84.53],["Taliaferro","GA",33.56,-82.88],
+["Tattnall","GA",32.04,-82.06],["Taylor","GA",32.55,-84.25],["Telfair","GA",31.91,-82.93],["Terrell","GA",31.78,-84.44],
+["Thomas","GA",30.86,-83.92],["Tift","GA",31.46,-83.53],["Toombs","GA",32.12,-82.33],["Towns","GA",34.9,-83.73],
+["Treutlen","GA",32.41,-82.57],["Troup","GA",33.03,-85.03],["Turner","GA",31.72,-83.62],["Twiggs","GA",32.67,-83.43],
+["Union","GA",34.83,-83.99],["Upson","GA",32.88,-84.29],["Walker","GA",34.74,-85.31],["Walton","GA",33.78,-83.73],
+["Ware","GA",31.05,-82.42],["Warren","GA",33.42,-82.69],["Washington","GA",32.97,-82.8],["Wayne","GA",31.55,-81.91],
+["Webster","GA",32.05,-84.55],["Wheeler","GA",32.11,-82.73],["White","GA",34.64,-83.74],["Whitfield","GA",34.8,-84.97],
+["Wilcox","GA",31.96,-83.44],["Wilkes","GA",33.78,-82.75],["Wilkinson","GA",32.8,-83.18],["Worth","GA",31.55,-83.85],
+["Guam~","GU",13.44,144.79],["Hawaii","HI",19.6,-155.5],["Honolulu","HI",21.46,-158.2],["Kalawao","HI",21.22,-156.97],
+["Kauai","HI",22.01,-159.71],["Maui","HI",20.86,-156.6],["Adair","IA",41.33,-94.48],["Adams","IA",41.02,-94.7],
+["Allamakee","IA",43.27,-91.38],["Appanoose","IA",40.74,-92.87],["Audubon","IA",41.68,-94.9],["Benton","IA",42.09,-92.06],
+["Black Hawk","IA",42.47,-92.31],["Boone","IA",42.04,-93.94],["Bremer","IA",42.78,-92.33],["Buchanan","IA",42.47,-91.84],
+["Buena Vista","IA",42.74,-95.14],["Butler","IA",42.73,-92.78],["Calhoun","IA",42.39,-94.64],["Carroll","IA",42.04,-94.87],
+["Cass","IA",41.33,-94.93],["Cedar","IA",41.77,-91.13],["Cerro Gordo","IA",43.07,-93.25],["Cherokee","IA",42.74,-95.63],
+["Chickasaw","IA",43.06,-92.32],["Clarke","IA",41.03,-93.79],["Clay","IA",43.08,-95.15],["Clayton","IA",42.84,-91.32],
+["Clinton","IA",41.9,-90.53],["Crawford","IA",42.04,-95.39],["Dallas","IA",41.69,-94.04],["Davis","IA",40.75,-92.41],
+["Decatur","IA",40.74,-93.78],["Delaware","IA",42.47,-91.37],["Des Moines","IA",40.92,-91.19],["Dickinson","IA",43.39,-95.2],
+["Dubuque","IA",42.46,-90.88],["Emmet","IA",43.38,-94.67],["Fayette","IA",42.86,-91.84],["Floyd","IA",43.05,-92.79],
+["Franklin","IA",42.74,-93.27],["Fremont","IA",40.74,-95.6],["Greene","IA",42.04,-94.39],["Grundy","IA",42.4,-92.79],
+["Guthrie","IA",41.68,-94.5],["Hamilton","IA",42.39,-93.71],["Hancock","IA",43.08,-93.74],["Hardin","IA",42.39,-93.24],
+["Harrison","IA",41.69,-95.83],["Henry","IA",40.98,-91.55],["Howard","IA",43.37,-92.32],["Humboldt","IA",42.78,-94.2],
+["Ida","IA",42.39,-95.51],["Iowa","IA",41.68,-92.06],["Jackson","IA",42.16,-90.57],["Jasper","IA",41.69,-93.05],
+["Jefferson","IA",41.01,-91.97],["Johnson","IA",41.67,-91.59],["Jones","IA",42.13,-91.12],["Keokuk","IA",41.33,-92.17],
+["Kossuth","IA",43.21,-94.21],["Lee","IA",40.65,-91.48],["Linn","IA",42.08,-91.6],["Louisa","IA",41.22,-91.26],
+["Lucas","IA",41.03,-93.33],["Lyon","IA",43.38,-96.21],["Madison","IA",41.33,-94.02],["Mahaska","IA",41.33,-92.64],
+["Marion","IA",41.33,-93.09],["Marshall","IA",42.04,-92.98],["Mills","IA",41.03,-95.62],["Mitchell","IA",43.35,-92.78],
+["Monona","IA",42.05,-95.96],["Monroe","IA",41.03,-92.87],["Montgomery","IA",41.02,-95.16],["Muscatine","IA",41.48,-91.12],
+["O'Brien","IA",43.08,-95.63],["Osceola","IA",43.38,-95.63],["Page","IA",40.74,-95.14],["Palo Alto","IA",43.08,-94.67],
+["Plymouth","IA",42.74,-96.22],["Pocahontas","IA",42.73,-94.68],["Polk","IA",41.68,-93.57],["Pottawattamie","IA",41.34,-95.54],
+["Poweshiek","IA",41.68,-92.52],["Ringgold","IA",40.74,-94.24],["Sac","IA",42.39,-95.11],["Scott","IA",41.64,-90.62],
+["Shelby","IA",41.68,-95.31],["Sioux","IA",43.08,-96.18],["Story","IA",42.04,-93.47],["Tama","IA",42.07,-92.53],
+["Taylor","IA",40.74,-94.7],["Union","IA",41.03,-94.25],["Van Buren","IA",40.75,-91.95],["Wapello","IA",41.03,-92.41],
+["Warren","IA",41.33,-93.57],["Washington","IA",41.33,-91.73],["Wayne","IA",40.74,-93.33],["Webster","IA",42.43,-94.18],
+["Winnebago","IA",43.38,-93.74],["Winneshiek","IA",43.29,-91.85],["Woodbury","IA",42.39,-96.05],["Worth","IA",43.37,-93.25],
+["Wright","IA",42.73,-93.73],["Ada","ID",43.45,-116.24],["Adams","ID",44.88,-116.46],["Bannock","ID",42.69,-112.23],
+["Bear Lake","ID",42.29,-111.33],["Benewah","ID",47.22,-116.63],["Bingham","ID",43.22,-112.4],["Blaine","ID",43.39,-113.96],
+["Boise","ID",43.99,-115.72],["Bonner","ID",48.32,-116.63],["Bonneville","ID",43.4,-111.62],["Boundary","ID",48.77,-116.52],
+["Butte","ID",43.69,-113.18],["Camas","ID",43.5,-114.77],["Canyon","ID",43.63,-116.71],["Caribou","ID",42.79,-111.54],
+["Cassia","ID",42.28,-113.63],["Clark","ID",44.29,-112.35],["Clearwater","ID",46.67,-115.65],["Custer","ID",44.27,-114.25],
+["Elmore","ID",43.39,-115.47],["Franklin","ID",42.17,-111.82],["Fremont","ID",44.22,-111.48],["Gem","ID",44.06,-116.4],
+["Gooding","ID",42.97,-114.82],["Idaho","ID",45.85,-115.47],["Jefferson","ID",43.8,-112.32],["Jerome","ID",42.69,-114.26],
+["Kootenai","ID",47.68,-116.7],["Latah","ID",46.82,-116.73],["Lemhi","ID",44.93,-113.89],["Lewis","ID",46.24,-116.42],
+["Lincoln","ID",42.99,-114.15],["Madison","ID",43.79,-111.66],["Minidoka","ID",42.86,-113.64],["Nez Perce","ID",46.33,-116.76],
+["Oneida","ID",42.18,-112.52],["Owyhee","ID",42.57,-116.19],["Payette","ID",44,-116.75],["Power","ID",42.69,-112.84],
+["Shoshone","ID",47.35,-115.89],["Teton","ID",43.76,-111.21],["Twin Falls","ID",42.35,-114.67],["Valley","ID",44.86,-115.62],
+["Washington","ID",44.45,-116.8],["Adams","IL",39.99,-91.19],["Alexander","IL",37.18,-89.35],["Bond","IL",38.89,-89.44],
+["Boone","IL",42.32,-88.82],["Brown","IL",39.96,-90.75],["Bureau","IL",41.4,-89.53],["Calhoun","IL",39.16,-90.67],
+["Carroll","IL",42.07,-89.92],["Cass","IL",39.97,-90.25],["Champaign","IL",40.14,-88.2],["Christian","IL",39.55,-89.28],
+["Clark","IL",39.33,-87.79],["Clay","IL",38.75,-88.48],["Clinton","IL",38.61,-89.43],["Coles","IL",39.51,-88.22],
+["Cook","IL",41.89,-87.65],["Crawford","IL",39,-87.76],["Cumberland","IL",39.27,-88.24],["De Witt","IL",40.18,-88.9],
+["DeKalb","IL",41.89,-88.77],["Douglas","IL",39.77,-88.22],["DuPage","IL",41.85,-88.09],["Edgar","IL",39.68,-87.75],
+["Edwards","IL",38.42,-88.05],["Effingham","IL",39.05,-88.59],["Fayette","IL",39,-89.02],["Ford","IL",40.6,-88.22],
+["Franklin","IL",37.99,-88.93],["Fulton","IL",40.47,-90.2],["Gallatin","IL",37.77,-88.23],["Greene","IL",39.36,-90.39],
+["Grundy","IL",41.29,-88.4],["Hamilton","IL",38.09,-88.54],["Hancock","IL",40.4,-91.17],["Hardin","IL",37.52,-88.27],
+["Henderson","IL",40.81,-90.94],["Henry","IL",41.35,-90.13],["Iroquois","IL",40.75,-87.83],["Jackson","IL",37.79,-89.38],
+["Jasper","IL",39,-88.15],["Jefferson","IL",38.3,-88.92],["Jersey","IL",39.08,-90.36],["Jo Daviess","IL",42.36,-90.21],
+["Johnson","IL",37.46,-88.88],["Kane","IL",41.94,-88.43],["Kankakee","IL",41.14,-87.86],["Kendall","IL",41.59,-88.43],
+["Knox","IL",40.93,-90.21],["LaSalle","IL",41.34,-88.89],["Lake","IL",42.19,-87.81],["Lawrence","IL",38.72,-87.73],
+["Lee","IL",41.75,-89.3],["Livingston","IL",40.89,-88.55],["Logan","IL",40.13,-89.37],["Macon","IL",39.86,-88.96],
+["Macoupin","IL",39.27,-89.93],["Madison","IL",38.83,-89.9],["Marion","IL",38.65,-88.92],["Marshall","IL",41.03,-89.34],
+["Mason","IL",40.24,-89.91],["Massac","IL",37.22,-88.71],["McDonough","IL",40.46,-90.68],["McHenry","IL",42.32,-88.45],
+["McLean","IL",40.49,-88.84],["Menard","IL",40.02,-89.79],["Mercer","IL",41.21,-90.74],["Monroe","IL",38.28,-90.18],
+["Montgomery","IL",39.23,-89.48],["Morgan","IL",39.72,-90.2],["Moultrie","IL",39.64,-88.63],["Ogle","IL",42.04,-89.32],
+["Peoria","IL",40.79,-89.77],["Perry","IL",38.08,-89.37],["Piatt","IL",40.01,-88.59],["Pike","IL",39.63,-90.89],
+["Pope","IL",37.42,-88.54],["Pulaski","IL",37.22,-89.13],["Putnam","IL",41.2,-89.3],["Randolph","IL",38.06,-89.82],
+["Richland","IL",38.71,-88.09],["Rock Island","IL",41.47,-90.57],["Saline","IL",37.75,-88.55],["Sangamon","IL",39.76,-89.66],
+["Schuyler","IL",40.16,-90.61],["Scott","IL",39.64,-90.48],["Shelby","IL",39.38,-88.8],["St. Clair","IL",38.47,-89.93],
+["Stark","IL",41.1,-89.8],["Stephenson","IL",42.35,-89.67],["Tazewell","IL",40.51,-89.52],["Union","IL",37.49,-89.24],
+["Vermilion","IL",40.19,-87.73],["Wabash","IL",38.45,-87.84],["Warren","IL",40.85,-90.62],["Washington","IL",38.35,-89.42],
+["Wayne","IL",38.43,-88.43],["White","IL",38.09,-88.18],["Whiteside","IL",41.75,-89.91],["Will","IL",41.45,-87.98],
+["Williamson","IL",37.73,-88.93],["Winnebago","IL",42.34,-89.16],["Woodford","IL",40.79,-89.21],["Adams","IN",40.75,-84.94],
+["Allen","IN",41.09,-85.07],["Bartholomew","IN",39.21,-85.9],["Benton","IN",40.6,-87.31],["Blackford","IN",40.47,-85.32],
+["Boone","IN",40.05,-86.47],["Brown","IN",39.2,-86.23],["Carroll","IN",40.58,-86.57],["Cass","IN",40.75,-86.36],
+["Clark","IN",38.48,-85.71],["Clay","IN",39.39,-87.12],["Clinton","IN",40.31,-86.48],["Crawford","IN",38.29,-86.44],
+["Daviess","IN",38.7,-87.08],["DeKalb","IN",41.4,-85],["Dearborn","IN",39.14,-84.98],["Decatur","IN",39.31,-85.5],
+["Delaware","IN",40.23,-85.4],["Dubois","IN",38.37,-86.87],["Elkhart","IN",41.6,-85.86],["Fayette","IN",39.64,-85.19],
+["Floyd","IN",38.32,-85.91],["Fountain","IN",40.12,-87.23],["Franklin","IN",39.41,-85.07],["Fulton","IN",41.05,-86.27],
+["Gibson","IN",38.32,-87.58],["Grant","IN",40.52,-85.65],["Greene","IN",39.05,-87],["Hamilton","IN",40.05,-86.02],
+["Hancock","IN",39.82,-85.77],["Harrison","IN",38.19,-86.1],["Hendricks","IN",39.77,-86.51],["Henry","IN",39.93,-85.4],
+["Howard","IN",40.48,-86.11],["Huntington","IN",40.83,-85.48],["Jackson","IN",38.91,-86.04],["Jasper","IN",41.02,-87.12],
+["Jay","IN",40.43,-85],["Jefferson","IN",38.78,-85.44],["Jennings","IN",39,-85.63],["Johnson","IN",39.5,-86.09],
+["Knox","IN",38.69,-87.42],["Kosciusko","IN",41.24,-85.86],["LaGrange","IN",41.64,-85.43],["LaPorte","IN",41.55,-86.74],
+["Lake","IN",41.47,-87.37],["Lawrence","IN",38.84,-86.49],["Madison","IN",40.17,-85.72],["Marion","IN",39.78,-86.14],
+["Marshall","IN",41.33,-86.27],["Martin","IN",38.71,-86.8],["Miami","IN",40.77,-86.04],["Monroe","IN",39.16,-86.52],
+["Montgomery","IN",40.04,-86.89],["Morgan","IN",39.48,-86.45],["Newton","IN",40.96,-87.4],["Noble","IN",41.4,-85.42],
+["Ohio","IN",38.94,-84.96],["Orange","IN",38.55,-86.49],["Owen","IN",39.32,-86.84],["Parke","IN",39.77,-87.2],
+["Perry","IN",38.08,-86.63],["Pike","IN",38.4,-87.23],["Porter","IN",41.51,-87.07],["Posey","IN",38.03,-87.87],
+["Pulaski","IN",41.05,-86.69],["Putnam","IN",39.67,-86.85],["Randolph","IN",40.16,-85.01],["Ripley","IN",39.1,-85.26],
+["Rush","IN",39.62,-85.47],["Scott","IN",38.68,-85.75],["Shelby","IN",39.52,-85.79],["Spencer","IN",38.01,-87.01],
+["St. Joseph","IN",41.62,-86.29],["Starke","IN",41.28,-86.64],["Steuben","IN",41.64,-85],["Sullivan","IN",39.09,-87.42],
+["Switzerland","IN",38.83,-85.03],["Tippecanoe","IN",40.39,-86.89],["Tipton","IN",40.31,-86.06],["Union","IN",39.62,-84.93],
+["Vanderburgh","IN",38.02,-87.59],["Vermillion","IN",39.85,-87.46],["Vigo","IN",39.43,-87.39],["Wabash","IN",40.84,-85.8],
+["Warren","IN",40.35,-87.38],["Warrick","IN",38.1,-87.27],["Washington","IN",38.6,-86.1],["Wayne","IN",39.86,-85.01],
+["Wells","IN",40.74,-85.21],["White","IN",40.75,-86.86],["Whitley","IN",41.14,-85.5],["Allen","KS",37.88,-95.3],
+["Anderson","KS",38.22,-95.29],["Atchison","KS",39.53,-95.31],["Barber","KS",37.22,-98.69],["Barton","KS",38.48,-98.77],
+["Bourbon","KS",37.86,-94.85],["Brown","KS",39.83,-95.57],["Butler","KS",37.77,-96.84],["Chase","KS",38.3,-96.59],
+["Chautauqua","KS",37.15,-96.25],["Cherokee","KS",37.17,-94.85],["Cheyenne","KS",39.79,-101.73],["Clark","KS",37.23,-99.81],
+["Clay","KS",39.34,-97.17],["Cloud","KS",39.49,-97.64],["Coffey","KS",38.24,-95.73],["Comanche","KS",37.18,-99.25],
+["Cowley","KS",37.23,-96.84],["Crawford","KS",37.51,-94.85],["Decatur","KS",39.78,-100.46],["Dickinson","KS",38.87,-97.16],
+["Doniphan","KS",39.79,-95.15],["Douglas","KS",38.9,-95.29],["Edwards","KS",37.88,-99.3],["Elk","KS",37.46,-96.24],
+["Ellis","KS",38.91,-99.32],["Ellsworth","KS",38.7,-98.21],["Finney","KS",38.05,-100.74],["Ford","KS",37.69,-99.88],
+["Franklin","KS",38.56,-95.28],["Geary","KS",39,-96.77],["Gove","KS",38.92,-100.49],["Graham","KS",39.35,-99.88],
+["Grant","KS",37.55,-101.3],["Gray","KS",37.74,-100.45],["Greeley","KS",38.48,-101.81],["Greenwood","KS",37.88,-96.24],
+["Hamilton","KS",38,-101.79],["Harper","KS",37.19,-98.07],["Harvey","KS",38.05,-97.44],["Haskell","KS",37.55,-100.88],
+["Hodgeman","KS",38.09,-99.9],["Jackson","KS",39.41,-95.79],["Jefferson","KS",39.24,-95.38],["Jewell","KS",39.78,-98.22],
+["Johnson","KS",38.88,-94.82],["Kearny","KS",37.99,-101.31],["Kingman","KS",37.55,-98.14],["Kiowa","KS",37.56,-99.29],
+["Labette","KS",37.19,-95.3],["Lane","KS",38.48,-100.47],["Leavenworth","KS",39.19,-95.04],["Lincoln","KS",39.05,-98.21],
+["Linn","KS",38.22,-94.84],["Logan","KS",38.91,-101.16],["Lyon","KS",38.46,-96.16],["Marion","KS",38.36,-97.1],
+["Marshall","KS",39.78,-96.52],["McPherson","KS",38.4,-97.65],["Meade","KS",37.24,-100.36],["Miami","KS",38.57,-94.83],
+["Mitchell","KS",39.39,-98.21],["Montgomery","KS",37.19,-95.74],["Morris","KS",38.69,-96.65],["Morton","KS",37.19,-101.81],
+["Nemaha","KS",39.79,-96.01],["Neosho","KS",37.56,-95.32],["Ness","KS",38.48,-99.91],["Norton","KS",39.78,-99.9],
+["Osage","KS",38.65,-95.71],["Osborne","KS",39.35,-98.77],["Ottawa","KS",39.14,-97.65],["Pawnee","KS",38.18,-99.23],
+["Phillips","KS",39.78,-99.34],["Pottawatomie","KS",39.38,-96.34],["Pratt","KS",37.65,-98.74],["Rawlins","KS",39.79,-101.08],
+["Reno","KS",37.95,-98.08],["Republic","KS",39.83,-97.65],["Rice","KS",38.35,-98.2],["Riley","KS",39.29,-96.73],
+["Rooks","KS",39.35,-99.32],["Rush","KS",38.52,-99.31],["Russell","KS",38.92,-98.77],["Saline","KS",38.79,-97.65],
+["Scott","KS",38.48,-100.91],["Sedgwick","KS",37.68,-97.46],["Seward","KS",37.18,-100.86],["Shawnee","KS",39.04,-95.76],
+["Sheridan","KS",39.35,-100.44],["Sherman","KS",39.35,-101.72],["Smith","KS",39.78,-98.79],["Stafford","KS",38.04,-98.72],
+["Stanton","KS",37.57,-101.79],["Stevens","KS",37.2,-101.32],["Sumner","KS",37.24,-97.49],["Thomas","KS",39.36,-101.08],
+["Trego","KS",38.92,-99.87],["Wabaunsee","KS",38.96,-96.2],["Wallace","KS",38.93,-101.77],["Washington","KS",39.78,-97.1],
+["Wichita","KS",38.48,-101.35],["Wilson","KS",37.56,-95.75],["Woodson","KS",37.89,-95.76],["Wyandotte","KS",39.12,-94.76],
+["Adair","KY",37.11,-85.28],["Allen","KY",36.75,-86.19],["Anderson","KY",38.01,-84.99],["Ballard","KY",37.05,-89.01],
+["Barren","KY",36.96,-85.93],["Bath","KY",38.15,-83.74],["Bell","KY",36.73,-83.68],["Boone","KY",38.96,-84.74],
+["Bourbon","KY",38.2,-84.21],["Boyd","KY",38.36,-82.68],["Boyle","KY",37.62,-84.87],["Bracken","KY",38.68,-84.12],
+["Breathitt","KY",37.52,-83.32],["Breckinridge","KY",37.78,-86.43],["Bullitt","KY",37.97,-85.7],["Butler","KY",37.21,-86.68],
+["Caldwell","KY",37.15,-87.87],["Calloway","KY",36.62,-88.27],["Campbell","KY",38.95,-84.38],["Carlisle","KY",36.86,-88.98],
+["Carroll","KY",38.67,-85.12],["Carter","KY",38.31,-83.04],["Casey","KY",37.32,-84.93],["Christian","KY",36.89,-87.49],
+["Clark","KY",37.97,-84.15],["Clay","KY",37.16,-83.72],["Clinton","KY",36.73,-85.14],["Crittenden","KY",37.36,-88.11],
+["Cumberland","KY",36.78,-85.39],["Daviess","KY",37.73,-87.09],["Edmonson","KY",37.23,-86.22],["Elliott","KY",38.12,-83.1],
+["Estill","KY",37.69,-83.96],["Fayette","KY",38.04,-84.46],["Fleming","KY",38.37,-83.7],["Floyd","KY",37.55,-82.74],
+["Franklin","KY",38.23,-84.87],["Fulton","KY",36.55,-89.19],["Gallatin","KY",38.76,-84.87],["Garrard","KY",37.63,-84.55],
+["Grant","KY",38.65,-84.63],["Graves","KY",36.72,-88.65],["Grayson","KY",37.46,-86.34],["Green","KY",37.28,-85.54],
+["Greenup","KY",38.56,-82.93],["Hancock","KY",37.84,-86.79],["Hardin","KY",37.7,-85.96],["Harlan","KY",36.86,-83.22],
+["Harrison","KY",38.44,-84.33],["Hart","KY",37.31,-85.88],["Henderson","KY",37.79,-87.57],["Henry","KY",38.45,-85.12],
+["Hickman","KY",36.68,-88.97],["Hopkins","KY",37.31,-87.54],["Jackson","KY",37.4,-84.02],["Jefferson","KY",38.19,-85.66],
+["Jessamine","KY",37.87,-84.58],["Johnson","KY",37.85,-82.83],["Kenton","KY",38.93,-84.53],["Knott","KY",37.35,-82.95],
+["Knox","KY",36.89,-83.86],["Larue","KY",37.54,-85.7],["Laurel","KY",37.11,-84.12],["Lawrence","KY",38.07,-82.74],
+["Lee","KY",37.61,-83.72],["Leslie","KY",37.09,-83.39],["Letcher","KY",37.12,-82.86],["Lewis","KY",38.54,-83.37],
+["Lincoln","KY",37.46,-84.66],["Livingston","KY",37.21,-88.36],["Logan","KY",36.86,-86.88],["Lyon","KY",37.02,-88.08],
+["Madison","KY",37.73,-84.28],["Magoffin","KY",37.7,-83.07],["Marion","KY",37.55,-85.27],["Marshall","KY",36.88,-88.33],
+["Martin","KY",37.8,-82.51],["Mason","KY",38.59,-83.83],["McCracken","KY",37.05,-88.71],["McCreary","KY",36.73,-84.49],
+["McLean","KY",37.53,-87.27],["Meade","KY",37.97,-86.2],["Menifee","KY",37.94,-83.59],["Mercer","KY",37.81,-84.88],
+["Metcalfe","KY",36.99,-85.63],["Monroe","KY",36.71,-85.71],["Montgomery","KY",38.04,-83.91],["Morgan","KY",37.92,-83.26],
+["Muhlenberg","KY",37.21,-87.13],["Nelson","KY",37.8,-85.47],["Nicholas","KY",38.34,-84.03],["Ohio","KY",37.48,-86.84],
+["Oldham","KY",38.4,-85.46],["Owen","KY",38.5,-84.84],["Owsley","KY",37.42,-83.69],["Pendleton","KY",38.7,-84.35],
+["Perry","KY",37.24,-83.22],["Pike","KY",37.49,-82.41],["Powell","KY",37.81,-83.83],["Pulaski","KY",37.11,-84.58],
+["Robertson","KY",38.51,-84.06],["Rockcastle","KY",37.36,-84.31],["Rowan","KY",38.2,-83.43],["Russell","KY",36.99,-85.05],
+["Scott","KY",38.29,-84.58],["Shelby","KY",38.24,-85.23],["Simpson","KY",36.74,-86.58],["Spencer","KY",38.03,-85.32],
+["Taylor","KY",37.37,-85.33],["Todd","KY",36.84,-87.18],["Trigg","KY",36.81,-87.86],["Trimble","KY",38.62,-85.35],
+["Union","KY",37.66,-87.95],["Warren","KY",37,-86.42],["Washington","KY",37.75,-85.18],["Wayne","KY",36.8,-84.83],
+["Webster","KY",37.52,-87.69],["Whitley","KY",36.76,-84.14],["Wolfe","KY",37.74,-83.5],["Woodford","KY",38.04,-84.75],
+["Acadia","LA",30.29,-92.41],["Allen","LA",30.65,-92.82],["Ascension","LA",30.21,-90.91],["Assumption","LA",29.9,-91.07],
+["Avoyelles","LA",31.09,-91.98],["Beauregard","LA",30.65,-93.34],["Bienville","LA",32.34,-93.04],["Bossier","LA",32.7,-93.63],
+["Caddo","LA",32.58,-93.88],["Calcasieu","LA",30.23,-93.36],["Caldwell","LA",32.1,-92.11],["Cameron","LA",29.87,-93.16],
+["Catahoula","LA",31.67,-91.85],["Claiborne","LA",32.83,-92.99],["Concordia","LA",31.47,-91.63],["De Soto","LA",32.06,-93.74],
+["East Baton Rouge","LA",30.54,-91.09],["East Carroll","LA",32.73,-91.23],["East Feliciana","LA",30.84,-91.04],["Evangeline","LA",30.72,-92.4],
+["Franklin","LA",32.14,-91.67],["Grant","LA",31.6,-92.56],["Iberia","LA",29.61,-91.84],["Iberville","LA",30.27,-91.37],
+["Jackson","LA",32.3,-92.56],["Jefferson","LA",29.5,-90.04],["Jefferson Davis","LA",30.27,-92.82],["LaSalle","LA",31.68,-92.16],
+["Lafayette","LA",30.21,-92.06],["Lafourche","LA",29.49,-90.39],["Lincoln","LA",32.6,-92.66],["Livingston","LA",30.44,-90.73],
+["Madison","LA",32.35,-91.23],["Morehouse","LA",32.82,-91.8],["Natchitoches","LA",31.73,-93.08],["Orleans","LA",30.05,-89.93],
+["Ouachita","LA",32.48,-92.15],["Plaquemines","LA",29.28,-89.58],["Pointe Coupee","LA",30.71,-91.6],["Rapides","LA",31.19,-92.54],
+["Red River","LA",32.1,-93.35],["Richland","LA",32.41,-91.75],["Sabine","LA",31.56,-93.56],["St. Bernard","LA",29.92,-89.26],
+["St. Charles","LA",29.91,-90.36],["St. Helena","LA",30.82,-90.71],["St. James","LA",30.02,-90.79],["St. John the Baptist","LA",30.14,-90.49],
+["St. Landry","LA",30.58,-91.99],["St. Martin","LA",30.12,-91.61],["St. Mary","LA",29.63,-91.46],["St. Tammany","LA",30.41,-89.95],
+["Tangipahoa","LA",30.62,-90.41],["Tensas","LA",32,-91.34],["Terrebonne","LA",29.33,-90.84],["Union","LA",32.83,-92.38],
+["Vermilion","LA",29.81,-92.32],["Vernon","LA",31.1,-93.19],["Washington","LA",30.85,-90.05],["Webster","LA",32.73,-93.34],
+["West Baton Rouge","LA",30.46,-91.31],["West Carroll","LA",32.79,-91.45],["West Feliciana","LA",30.87,-91.42],["Winn","LA",31.94,-92.64],
+["Barnstable","MA",41.71,-70.16],["Berkshire","MA",42.37,-73.22],["Bristol","MA",41.75,-71.09],["Dukes","MA",41.38,-70.7],
+["Essex","MA",42.64,-70.86],["Franklin","MA",42.58,-72.59],["Hampden","MA",42.14,-72.64],["Hampshire","MA",42.34,-72.66],
+["Middlesex","MA",42.48,-71.39],["Nantucket","MA",41.29,-70.1],["Norfolk","MA",42.17,-71.18],["Plymouth","MA",41.99,-70.74],
+["Suffolk","MA",42.34,-71.02],["Worcester","MA",42.31,-71.94],["Allegany","MD",39.61,-78.7],["Anne Arundel","MD",38.99,-76.56],
+["Baltimore","MD",39.44,-76.62],["Baltimore~","MD",39.3,-76.61],["Calvert","MD",38.52,-76.53],["Caroline","MD",38.87,-75.83],
+["Carroll","MD",39.56,-77.02],["Cecil","MD",39.56,-75.94],["Charles","MD",38.47,-77.02],["Dorchester","MD",38.43,-76.05],
+["Frederick","MD",39.47,-77.4],["Garrett","MD",39.55,-79.27],["Harford","MD",39.54,-76.3],["Howard","MD",39.25,-76.92],
+["Kent","MD",39.24,-76.13],["Montgomery","MD",39.14,-77.2],["Prince George's","MD",38.83,-76.85],["Queen Anne's","MD",39.04,-76.08],
+["Somerset","MD",38.07,-75.85],["St. Mary's","MD",38.22,-76.53],["Talbot","MD",38.75,-76.18],["Washington","MD",39.6,-77.81],
+["Wicomico","MD",38.37,-75.63],["Worcester","MD",38.22,-75.31],["Androscoggin","ME",44.17,-70.21],["Aroostook","ME",46.71,-68.61],
+["Cumberland","ME",43.81,-70.33],["Franklin","ME",44.98,-70.41],["Hancock","ME",44.56,-68.37],["Kennebec","ME",44.42,-69.77],
+["Knox","ME",44.04,-69.04],["Lincoln","ME",43.99,-69.51],["Oxford","ME",44.49,-70.73],["Penobscot","ME",45.41,-68.67],
+["Piscataquis","ME",45.92,-69.1],["Sagadahoc","ME",43.92,-69.84],["Somerset","ME",45.5,-69.96],["Waldo","ME",44.51,-69.14],
+["Washington","ME",44.97,-67.61],["York","ME",43.43,-70.67],["Alcona","MI",44.66,-83.29],["Alger","MI",46.52,-86.66],
+["Allegan","MI",42.42,-86.26],["Alpena","MI",44.89,-83.43],["Antrim","MI",45.01,-85.18],["Arenac","MI",44.04,-83.74],
+["Baraga","MI",46.7,-88.36],["Barry","MI",42.58,-85.31],["Bay","MI",43.7,-83.98],["Benzie","MI",44.64,-86.23],
+["Berrien","MI",41.79,-86.74],["Branch","MI",41.92,-85.07],["Calhoun","MI",42.24,-85.01],["Cass","MI",41.92,-86],
+["Charlevoix","MI",45.62,-85.54],["Cheboygan","MI",45.48,-84.5],["Chippewa","MI",46.32,-84.52],["Clare","MI",43.99,-84.84],
+["Clinton","MI",42.95,-84.59],["Crawford","MI",44.68,-84.61],["Delta","MI",45.81,-86.9],["Dickinson","MI",46.01,-87.87],
+["Eaton","MI",42.59,-84.85],["Emmet","MI",45.59,-84.99],["Genesee","MI",43.02,-83.71],["Gladwin","MI",43.99,-84.39],
+["Gogebic","MI",46.49,-89.79],["Grand Traverse","MI",44.72,-85.55],["Gratiot","MI",43.29,-84.6],["Hillsdale","MI",41.93,-84.64],
+["Houghton","MI",47,-88.65],["Huron","MI",43.91,-82.86],["Ingham","MI",42.6,-84.37],["Ionia","MI",42.94,-85.07],
+["Iosco","MI",44.39,-83.38],["Iron","MI",46.17,-88.54],["Isabella","MI",43.65,-84.84],["Jackson","MI",42.25,-84.42],
+["Kalamazoo","MI",42.25,-85.53],["Kalkaska","MI",44.68,-85.09],["Kent","MI",43.03,-85.55],["Keweenaw","MI",47.37,-88.35],
+["Lake","MI",44,-85.81],["Lapeer","MI",43.09,-83.22],["Leelanau","MI",45.15,-86.05],["Lenawee","MI",41.9,-84.07],
+["Livingston","MI",42.6,-83.91],["Luce","MI",46.51,-85.52],["Mackinac","MI",46.17,-85.3],["Macomb","MI",42.67,-82.91],
+["Manistee","MI",44.25,-86.33],["Marquette","MI",46.66,-87.58],["Mason","MI",43.96,-86.44],["Mecosta","MI",43.64,-85.33],
+["Menominee","MI",45.54,-87.5],["Midland","MI",43.65,-84.38],["Missaukee","MI",44.33,-85.09],["Monroe","MI",41.92,-83.49],
+["Montcalm","MI",43.31,-85.15],["Montmorency","MI",45.02,-84.13],["Muskegon","MI",43.43,-86.42],["Newaygo","MI",43.56,-85.79],
+["Oakland","MI",42.66,-83.38],["Oceana","MI",43.6,-86.47],["Ogemaw","MI",44.33,-84.13],["Ontonagon","MI",46.84,-89.28],
+["Osceola","MI",44,-85.32],["Oscoda","MI",44.69,-84.13],["Otsego","MI",45.02,-84.58],["Ottawa","MI",43.05,-86.22],
+["Presque Isle","MI",45.25,-83.43],["Roscommon","MI",44.34,-84.61],["Saginaw","MI",43.33,-84.06],["Sanilac","MI",43.45,-82.64],
+["Schoolcraft","MI",46.02,-86.2],["Shiawassee","MI",42.95,-84.15],["St. Clair","MI",42.93,-82.67],["St. Joseph","MI",41.91,-85.52],
+["Tuscola","MI",43.49,-83.44],["Van Buren","MI",42.28,-86.31],["Washtenaw","MI",42.25,-83.84],["Wayne","MI",42.28,-83.26],
+["Wexford","MI",44.33,-85.57],["Aitkin","MN",46.6,-93.42],["Anoka","MN",45.27,-93.24],["Becker","MN",46.94,-95.74],
+["Beltrami","MN",47.88,-95.01],["Benton","MN",45.7,-94],["Big Stone","MN",45.42,-96.4],["Blue Earth","MN",44.03,-94.06],
+["Brown","MN",44.25,-94.73],["Carlton","MN",46.6,-92.67],["Carver","MN",44.82,-93.8],["Cass","MN",46.95,-94.33],
+["Chippewa","MN",45.03,-95.56],["Chisago","MN",45.51,-92.9],["Clay","MN",46.9,-96.49],["Clearwater","MN",47.58,-95.37],
+["Cook","MN",47.76,-90.34],["Cottonwood","MN",44.01,-95.18],["Crow Wing","MN",46.49,-94.07],["Dakota","MN",44.67,-93.06],
+["Dodge","MN",44.02,-92.87],["Douglas","MN",45.94,-95.46],["Faribault","MN",43.68,-93.95],["Fillmore","MN",43.68,-92.09],
+["Freeborn","MN",43.67,-93.35],["Goodhue","MN",44.41,-92.72],["Grant","MN",45.93,-96.01],["Hennepin","MN",45.01,-93.48],
+["Houston","MN",43.67,-91.5],["Hubbard","MN",47.1,-94.91],["Isanti","MN",45.56,-93.3],["Itasca","MN",47.49,-93.61],
+["Jackson","MN",43.67,-95.15],["Kanabec","MN",45.95,-93.3],["Kandiyohi","MN",45.15,-95],["Kittson","MN",48.78,-96.78],
+["Koochiching","MN",48.25,-93.78],["Lac qui Parle","MN",45,-96.18],["Lake","MN",47.52,-91.41],["Lake of the Woods","MN",48.77,-94.9],
+["Le Sueur","MN",44.37,-93.73],["Lincoln","MN",44.41,-96.27],["Lyon","MN",44.41,-95.85],["Mahnomen","MN",47.33,-95.81],
+["Marshall","MN",48.36,-96.36],["Martin","MN",43.68,-94.55],["McLeod","MN",44.82,-94.27],["Meeker","MN",45.12,-94.53],
+["Mille Lacs","MN",45.93,-93.63],["Morrison","MN",46.02,-94.27],["Mower","MN",43.67,-92.76],["Murray","MN",44.02,-95.76],
+["Nicollet","MN",44.36,-94.25],["Nobles","MN",43.68,-95.76],["Norman","MN",47.33,-96.46],["Olmsted","MN",44,-92.41],
+["Otter Tail","MN",46.41,-95.71],["Pennington","MN",48.07,-96.04],["Pine","MN",46.1,-92.76],["Pipestone","MN",44.02,-96.26],
+["Polk","MN",47.77,-96.4],["Pope","MN",45.59,-95.45],["Ramsey","MN",45.02,-93.1],["Red Lake","MN",47.87,-96.09],
+["Redwood","MN",44.4,-95.25],["Renville","MN",44.72,-94.96],["Rice","MN",44.35,-93.3],["Rock","MN",43.67,-96.26],
+["Roseau","MN",48.76,-95.82],["Scott","MN",44.65,-93.53],["Sherburne","MN",45.45,-93.77],["Sibley","MN",44.58,-94.23],
+["St. Louis","MN",47.58,-92.51],["Stearns","MN",45.56,-94.61],["Steele","MN",44.02,-93.22],["Stevens","MN",45.59,-95.99],
+["Swift","MN",45.28,-95.69],["Todd","MN",46.07,-94.9],["Traverse","MN",45.77,-96.47],["Wabasha","MN",44.29,-92.23],
+["Wadena","MN",46.59,-94.99],["Waseca","MN",44.02,-93.59],["Washington","MN",45.04,-92.89],["Watonwan","MN",43.98,-94.61],
+["Wilkin","MN",46.36,-96.48],["Winona","MN",43.98,-91.78],["Wright","MN",45.18,-93.97],["Yellow Medicine","MN",44.72,-95.86],
+["Adair","MO",40.19,-92.6],["Andrew","MO",39.99,-94.8],["Atchison","MO",40.43,-95.44],["Audrain","MO",39.21,-91.84],
+["Barry","MO",36.7,-93.83],["Barton","MO",37.5,-94.34],["Bates","MO",38.26,-94.34],["Benton","MO",38.3,-93.29],
+["Bollinger","MO",37.32,-90.02],["Boone","MO",38.99,-92.31],["Buchanan","MO",39.66,-94.81],["Butler","MO",36.72,-90.4],
+["Caldwell","MO",39.66,-93.98],["Callaway","MO",38.84,-91.92],["Camden","MO",38.03,-92.77],["Cape Girardeau","MO",37.38,-89.69],
+["Carroll","MO",39.43,-93.5],["Carter","MO",36.94,-90.95],["Cass","MO",38.65,-94.35],["Cedar","MO",37.73,-93.85],
+["Chariton","MO",39.52,-92.96],["Christian","MO",36.97,-93.19],["Clark","MO",40.41,-91.73],["Clay","MO",39.32,-94.42],
+["Clinton","MO",39.61,-94.4],["Cole","MO",38.5,-92.28],["Cooper","MO",38.85,-92.81],["Crawford","MO",37.97,-91.31],
+["Dade","MO",37.43,-93.85],["Dallas","MO",37.68,-93.03],["Daviess","MO",39.96,-93.97],["DeKalb","MO",39.89,-94.41],
+["Dent","MO",37.6,-91.49],["Douglas","MO",36.95,-92.52],["Dunklin","MO",36.15,-90.06],["Franklin","MO",38.41,-91.07],
+["Gasconade","MO",38.44,-91.51],["Gentry","MO",40.21,-94.41],["Greene","MO",37.26,-93.34],["Grundy","MO",40.11,-93.57],
+["Harrison","MO",40.35,-93.99],["Henry","MO",38.39,-93.79],["Hickory","MO",37.94,-93.32],["Holt","MO",40.1,-95.22],
+["Howard","MO",39.14,-92.7],["Howell","MO",36.77,-91.89],["Iron","MO",37.63,-90.7],["Jackson","MO",39.01,-94.34],
+["Jasper","MO",37.21,-94.34],["Jefferson","MO",38.26,-90.54],["Johnson","MO",38.74,-93.81],["Knox","MO",40.14,-92.15],
+["Laclede","MO",37.66,-92.59],["Lafayette","MO",39.07,-93.8],["Lawrence","MO",37.11,-93.83],["Lewis","MO",40.08,-91.73],
+["Lincoln","MO",39.06,-90.96],["Linn","MO",39.86,-93.11],["Livingston","MO",39.78,-93.55],["Macon","MO",39.83,-92.56],
+["Madison","MO",37.47,-90.34],["Maries","MO",38.16,-91.92],["Marion","MO",39.81,-91.64],["McDonald","MO",36.63,-94.34],
+["Mercer","MO",40.42,-93.57],["Miller","MO",38.22,-92.43],["Mississippi","MO",36.83,-89.3],["Moniteau","MO",38.63,-92.58],
+["Monroe","MO",39.5,-92.01],["Montgomery","MO",38.94,-91.47],["Morgan","MO",38.42,-92.87],["New Madrid","MO",36.59,-89.66],
+["Newton","MO",36.91,-94.34],["Nodaway","MO",40.36,-94.88],["Oregon","MO",36.69,-91.4],["Osage","MO",38.46,-91.86],
+["Ozark","MO",36.65,-92.46],["Pemiscot","MO",36.21,-89.79],["Perry","MO",37.71,-89.8],["Pettis","MO",38.73,-93.29],
+["Phelps","MO",37.87,-91.79],["Pike","MO",39.34,-91.17],["Platte","MO",39.38,-94.76],["Polk","MO",37.62,-93.4],
+["Pulaski","MO",37.82,-92.21],["Putnam","MO",40.48,-93.01],["Ralls","MO",39.55,-91.52],["Randolph","MO",39.44,-92.49],
+["Ray","MO",39.31,-94],["Reynolds","MO",37.37,-90.97],["Ripley","MO",36.65,-90.87],["Saline","MO",39.14,-93.2],
+["Schuyler","MO",40.47,-92.52],["Scotland","MO",40.45,-92.14],["Scott","MO",37.05,-89.57],["Shannon","MO",37.15,-91.39],
+["Shelby","MO",39.8,-92.09],["St. Charles","MO",38.78,-90.67],["St. Clair","MO",38.04,-93.78],["St. Francois","MO",37.81,-90.47],
+["St. Louis","MO",38.64,-90.45],["St. Louis~","MO",38.64,-90.24],["Ste. Genevieve","MO",37.89,-90.16],["Stoddard","MO",36.85,-89.95],
+["Stone","MO",36.75,-93.46],["Sullivan","MO",40.21,-93.11],["Taney","MO",36.65,-93.04],["Texas","MO",37.31,-91.96],
+["Vernon","MO",37.85,-94.34],["Warren","MO",38.76,-91.16],["Washington","MO",37.94,-90.9],["Wayne","MO",37.11,-90.45],
+["Webster","MO",37.28,-92.88],["Worth","MO",40.48,-94.42],["Wright","MO",37.27,-92.48],["Adams","MS",31.49,-91.35],
+["Alcorn","MS",34.89,-88.58],["Amite","MS",31.2,-90.8],["Attala","MS",33.09,-89.59],["Benton","MS",34.81,-89.2],
+["Bolivar","MS",33.8,-90.88],["Calhoun","MS",33.94,-89.34],["Carroll","MS",33.44,-89.92],["Chickasaw","MS",33.93,-88.95],
+["Choctaw","MS",33.35,-89.25],["Claiborne","MS",31.97,-90.92],["Clarke","MS",32.05,-88.69],["Clay","MS",33.66,-88.78],
+["Coahoma","MS",34.23,-90.6],["Copiah","MS",31.87,-90.45],["Covington","MS",31.63,-89.55],["DeSoto","MS",34.87,-89.99],
+["Forrest","MS",31.19,-89.26],["Franklin","MS",31.48,-90.9],["George","MS",30.86,-88.64],["Greene","MS",31.21,-88.63],
+["Grenada","MS",33.77,-89.8],["Hancock","MS",30.39,-89.48],["Harrison","MS",30.42,-89.08],["Hinds","MS",32.27,-90.47],
+["Holmes","MS",33.13,-90.09],["Humphreys","MS",33.13,-90.52],["Issaquena","MS",32.76,-91],["Itawamba","MS",34.28,-88.36],
+["Jackson","MS",30.46,-88.63],["Jasper","MS",32.02,-89.12],["Jefferson","MS",31.73,-91.04],["Jefferson Davis","MS",31.56,-89.83],
+["Jones","MS",31.62,-89.17],["Kemper","MS",32.75,-88.63],["Lafayette","MS",34.35,-89.49],["Lamar","MS",31.2,-89.51],
+["Lauderdale","MS",32.4,-88.66],["Lawrence","MS",31.55,-90.11],["Leake","MS",32.76,-89.52],["Lee","MS",34.29,-88.68],
+["Leflore","MS",33.55,-90.29],["Lincoln","MS",31.54,-90.45],["Lowndes","MS",33.47,-88.44],["Madison","MS",32.63,-90.03],
+["Marion","MS",31.23,-89.82],["Marshall","MS",34.77,-89.5],["Monroe","MS",33.89,-88.49],["Montgomery","MS",33.5,-89.64],
+["Neshoba","MS",32.75,-89.12],["Newton","MS",32.4,-89.12],["Noxubee","MS",33.11,-88.57],["Oktibbeha","MS",33.42,-88.88],
+["Panola","MS",34.37,-89.96],["Pearl River","MS",30.77,-89.59],["Perry","MS",31.17,-88.99],["Pike","MS",31.18,-90.4],
+["Pontotoc","MS",34.23,-89.04],["Prentiss","MS",34.62,-88.52],["Quitman","MS",34.25,-90.29],["Rankin","MS",32.27,-89.95],
+["Scott","MS",32.41,-89.53],["Sharkey","MS",32.89,-90.83],["Simpson","MS",31.9,-89.92],["Smith","MS",32.02,-89.49],
+["Stone","MS",30.79,-89.11],["Sunflower","MS",33.61,-90.6],["Tallahatchie","MS",33.95,-90.17],["Tate","MS",34.65,-89.94],
+["Tippah","MS",34.76,-88.92],["Tishomingo","MS",34.74,-88.23],["Tunica","MS",34.65,-90.37],["Union","MS",34.49,-89],
+["Walthall","MS",31.16,-90.1],["Warren","MS",32.36,-90.85],["Washington","MS",33.27,-90.94],["Wayne","MS",31.64,-88.68],
+["Webster","MS",33.61,-89.28],["Wilkinson","MS",31.16,-91.32],["Winston","MS",33.08,-89.04],["Yalobusha","MS",34.03,-89.7],
+["Yazoo","MS",32.77,-90.39],["Beaverhead","MT",45.13,-112.89],["Big Horn","MT",45.41,-107.52],["Blaine","MT",48.43,-108.97],
+["Broadwater","MT",46.33,-111.5],["Carbon","MT",45.22,-109.03],["Carter","MT",45.52,-104.52],["Cascade","MT",47.32,-111.35],
+["Chouteau","MT",47.89,-110.44],["Custer","MT",46.26,-105.55],["Daniels","MT",48.79,-105.54],["Dawson","MT",47.27,-104.9],
+["Deer Lodge","MT",46.09,-113.14],["Fallon","MT",46.32,-104.41],["Fergus","MT",47.22,-109.23],["Flathead","MT",48.3,-114.05],
+["Gallatin","MT",45.52,-111.16],["Garfield","MT",47.27,-107],["Glacier","MT",48.71,-112.99],["Golden Valley","MT",46.38,-109.17],
+["Granite","MT",46.4,-113.43],["Hill","MT",48.63,-110.11],["Jefferson","MT",46.12,-112.06],["Judith Basin","MT",47.03,-110.31],
+["Lake","MT",47.64,-114.08],["Lewis and Clark","MT",47.13,-112.37],["Liberty","MT",48.56,-111.04],["Lincoln","MT",48.55,-115.46],
+["Madison","MT",45.33,-111.91],["McCone","MT",47.63,-105.76],["Meagher","MT",46.59,-110.92],["Mineral","MT",47.13,-115.09],
+["Missoula","MT",47.03,-113.89],["Musselshell","MT",46.51,-108.44],["Park","MT",45.46,-110.53],["Petroleum","MT",47.14,-108.23],
+["Phillips","MT",48.25,-107.93],["Pondera","MT",48.23,-112.22],["Powder River","MT",45.41,-105.56],["Powell","MT",46.84,-112.93],
+["Prairie","MT",46.81,-105.5],["Ravalli","MT",46.08,-114.11],["Richland","MT",47.79,-104.56],["Roosevelt","MT",48.28,-105],
+["Rosebud","MT",46.17,-106.67],["Sanders","MT",47.76,-115.18],["Sheridan","MT",48.71,-104.53],["Silver Bow","MT",45.9,-112.66],
+["Stillwater","MT",45.66,-109.38],["Sweet Grass","MT",45.81,-109.94],["Teton","MT",47.82,-112.28],["Toole","MT",48.65,-111.73],
+["Treasure","MT",46.23,-107.28],["Valley","MT",48.35,-106.67],["Wheatland","MT",46.5,-109.86],["Wibaux","MT",46.96,-104.27],
+["Yellowstone","MT",45.94,-108.28],["Alamance","NC",36.04,-79.4],["Alexander","NC",35.92,-81.18],["Alleghany","NC",36.49,-81.13],
+["Anson","NC",34.97,-80.11],["Ashe","NC",36.44,-81.5],["Avery","NC",36.07,-81.92],["Beaufort","NC",35.48,-76.84],
+["Bertie","NC",36.06,-76.96],["Bladen","NC",34.59,-78.54],["Brunswick","NC",34.04,-78.23],["Buncombe","NC",35.61,-82.53],
+["Burke","NC",35.75,-81.71],["Cabarrus","NC",35.39,-80.55],["Caldwell","NC",35.97,-81.51],["Camden","NC",36.34,-76.16],
+["Carteret","NC",34.86,-76.54],["Caswell","NC",36.39,-79.34],["Catawba","NC",35.66,-81.21],["Chatham","NC",35.7,-79.25],
+["Cherokee","NC",35.14,-84.06],["Chowan","NC",36.13,-76.6],["Clay","NC",35.05,-83.75],["Cleveland","NC",35.33,-81.56],
+["Columbus","NC",34.26,-78.64],["Craven","NC",35.12,-77.08],["Cumberland","NC",35.05,-78.83],["Currituck","NC",36.37,-75.94],
+["Dare","NC",35.61,-75.77],["Davidson","NC",35.8,-80.21],["Davie","NC",35.93,-80.54],["Duplin","NC",34.93,-77.93],
+["Durham","NC",36.03,-78.88],["Edgecombe","NC",35.92,-77.6],["Forsyth","NC",36.13,-80.26],["Franklin","NC",36.09,-78.28],
+["Gaston","NC",35.29,-81.18],["Gates","NC",36.44,-76.7],["Graham","NC",35.35,-83.83],["Granville","NC",36.3,-78.66],
+["Greene","NC",35.48,-77.68],["Guilford","NC",36.08,-79.79],["Halifax","NC",36.25,-77.64],["Harnett","NC",35.37,-78.87],
+["Haywood","NC",35.56,-82.98],["Henderson","NC",35.34,-82.48],["Hertford","NC",36.36,-76.98],["Hoke","NC",35.02,-79.24],
+["Hyde","NC",35.41,-76.15],["Iredell","NC",35.81,-80.87],["Jackson","NC",35.29,-83.12],["Johnston","NC",35.51,-78.37],
+["Jones","NC",35.03,-77.36],["Lee","NC",35.48,-79.17],["Lenoir","NC",35.24,-77.64],["Lincoln","NC",35.49,-81.23],
+["Macon","NC",35.15,-83.42],["Madison","NC",35.86,-82.71],["Martin","NC",35.85,-77.12],["McDowell","NC",35.68,-82.05],
+["Mecklenburg","NC",35.25,-80.83],["Mitchell","NC",36.01,-82.16],["Montgomery","NC",35.33,-79.91],["Moore","NC",35.31,-79.49],
+["Nash","NC",35.97,-77.99],["New Hanover","NC",34.18,-77.86],["Northampton","NC",36.42,-77.4],["Onslow","NC",34.76,-77.5],
+["Orange","NC",36.06,-79.12],["Pamlico","NC",35.15,-76.67],["Pasquotank","NC",36.27,-76.26],["Pender","NC",34.51,-77.89],
+["Perquimans","NC",36.18,-76.4],["Person","NC",36.39,-78.97],["Pitt","NC",35.59,-77.37],["Polk","NC",35.28,-82.17],
+["Randolph","NC",35.71,-79.81],["Richmond","NC",35,-79.76],["Robeson","NC",34.64,-79.1],["Rockingham","NC",36.38,-79.78],
+["Rowan","NC",35.64,-80.52],["Rutherford","NC",35.4,-81.92],["Sampson","NC",34.99,-78.37],["Scotland","NC",34.84,-79.48],
+["Stanly","NC",35.31,-80.25],["Stokes","NC",36.39,-80.27],["Surry","NC",36.42,-80.69],["Swain","NC",35.57,-83.47],
+["Transylvania","NC",35.21,-82.82],["Tyrrell","NC",35.87,-76.17],["Union","NC",34.99,-80.53],["Vance","NC",36.37,-78.41],
+["Wake","NC",35.79,-78.65],["Warren","NC",36.4,-78.1],["Washington","NC",35.84,-76.57],["Watauga","NC",36.24,-81.71],
+["Wayne","NC",35.35,-78.01],["Wilkes","NC",36.21,-81.17],["Wilson","NC",35.7,-77.92],["Yadkin","NC",36.16,-80.67],
+["Yancey","NC",35.89,-82.3],["Adams","ND",46.1,-102.53],["Barnes","ND",46.94,-98.07],["Benson","ND",48.07,-99.35],
+["Billings","ND",47.01,-103.36],["Bottineau","ND",48.79,-100.83],["Bowman","ND",46.11,-103.51],["Burke","ND",48.79,-102.52],
+["Burleigh","ND",46.98,-100.47],["Cass","ND",46.93,-97.25],["Cavalier","ND",48.77,-98.46],["Dickey","ND",46.11,-98.5],
+["Divide","ND",48.81,-103.51],["Dunn","ND",47.35,-102.61],["Eddy","ND",47.72,-98.9],["Emmons","ND",46.28,-100.24],
+["Foster","ND",47.47,-98.87],["Golden Valley","ND",46.94,-103.84],["Grand Forks","ND",47.93,-97.45],["Grant","ND",46.36,-101.64],
+["Griggs","ND",47.46,-98.23],["Hettinger","ND",46.44,-102.45],["Kidder","ND",46.94,-99.73],["LaMoure","ND",46.46,-98.53],
+["Logan","ND",46.47,-99.5],["McHenry","ND",48.23,-100.63],["McIntosh","ND",46.11,-99.42],["McKenzie","ND",47.74,-103.4],
+["McLean","ND",47.65,-101.42],["Mercer","ND",47.31,-101.83],["Morton","ND",46.71,-101.31],["Mountrail","ND",48.21,-102.36],
+["Nelson","ND",47.92,-98.2],["Oliver","ND",47.12,-101.33],["Pembina","ND",48.77,-97.55],["Pierce","ND",48.24,-99.97],
+["Ramsey","ND",48.27,-98.74],["Ransom","ND",46.45,-97.65],["Renville","ND",48.71,-101.66],["Richland","ND",46.27,-96.94],
+["Rolette","ND",48.77,-99.84],["Sargent","ND",46.11,-97.63],["Sheridan","ND",47.58,-100.33],["Sioux","ND",46.11,-101.06],
+["Slope","ND",46.45,-103.46],["Stark","ND",46.82,-102.66],["Steele","ND",47.45,-97.72],["Stutsman","ND",46.97,-98.96],
+["Towner","ND",48.68,-99.25],["Traill","ND",47.45,-97.16],["Walsh","ND",48.38,-97.72],["Ward","ND",48.22,-101.54],
+["Wells","ND",47.58,-99.68],["Williams","ND",48.36,-103.5],["Adams","NE",40.52,-98.5],["Antelope","NE",42.18,-98.06],
+["Arthur","NE",41.57,-101.7],["Banner","NE",41.54,-103.73],["Blaine","NE",41.93,-100],["Boone","NE",41.7,-98.07],
+["Box Butte","NE",42.21,-103.08],["Boyd","NE",42.89,-98.77],["Brown","NE",42.36,-99.92],["Buffalo","NE",40.86,-99.07],
+["Burt","NE",41.85,-96.34],["Butler","NE",41.23,-97.13],["Cass","NE",40.91,-96.14],["Cedar","NE",42.6,-97.26],
+["Chase","NE",40.53,-101.69],["Cherry","NE",42.57,-101.05],["Cheyenne","NE",41.21,-103.01],["Clay","NE",40.52,-98.05],
+["Colfax","NE",41.57,-97.09],["Cuming","NE",41.92,-96.79],["Custer","NE",41.39,-99.73],["Dakota","NE",42.39,-96.56],
+["Dawes","NE",42.71,-103.14],["Dawson","NE",40.87,-99.82],["Deuel","NE",41.11,-102.33],["Dixon","NE",42.49,-96.86],
+["Dodge","NE",41.58,-96.65],["Douglas","NE",41.3,-96.15],["Dundy","NE",40.18,-101.68],["Fillmore","NE",40.53,-97.6],
+["Franklin","NE",40.18,-98.96],["Frontier","NE",40.53,-100.41],["Furnas","NE",40.19,-99.91],["Gage","NE",40.26,-96.68],
+["Garden","NE",41.63,-102.3],["Garfield","NE",41.91,-98.95],["Gosper","NE",40.51,-99.82],["Grant","NE",41.91,-101.76],
+["Greeley","NE",41.57,-98.53],["Hall","NE",40.87,-98.5],["Hamilton","NE",40.87,-98.02],["Harlan","NE",40.18,-99.4],
+["Hayes","NE",40.54,-101.05],["Hitchcock","NE",40.18,-101.04],["Holt","NE",42.46,-98.78],["Hooker","NE",41.92,-101.12],
+["Howard","NE",41.22,-98.51],["Jefferson","NE",40.18,-97.14],["Johnson","NE",40.39,-96.27],["Kearney","NE",40.51,-98.95],
+["Keith","NE",41.19,-101.64],["Keya Paha","NE",42.88,-99.72],["Kimball","NE",41.2,-103.7],["Knox","NE",42.63,-97.89],
+["Lancaster","NE",40.78,-96.69],["Lincoln","NE",41.05,-100.74],["Logan","NE",41.54,-100.44],["Loup","NE",41.9,-99.51],
+["Madison","NE",41.91,-97.61],["McPherson","NE",41.65,-101.12],["Merrick","NE",41.17,-98.03],["Morrill","NE",41.73,-102.99],
+["Nance","NE",41.4,-97.99],["Nemaha","NE",40.39,-95.85],["Nuckolls","NE",40.18,-98.05],["Otoe","NE",40.64,-96.13],
+["Pawnee","NE",40.14,-96.25],["Perkins","NE",40.86,-101.63],["Phelps","NE",40.52,-99.41],["Pierce","NE",42.27,-97.61],
+["Platte","NE",41.58,-97.51],["Polk","NE",41.19,-97.57],["Red Willow","NE",40.17,-100.47],["Richardson","NE",40.12,-95.72],
+["Rock","NE",42.39,-99.42],["Saline","NE",40.52,-97.13],["Sarpy","NE",41.12,-96.11],["Saunders","NE",41.22,-96.64],
+["Scotts Bluff","NE",41.85,-103.7],["Seward","NE",40.87,-97.14],["Sheridan","NE",42.51,-102.37],["Sherman","NE",41.22,-98.97],
+["Sioux","NE",42.47,-103.73],["Stanton","NE",41.91,-97.18],["Thayer","NE",40.17,-97.6],["Thomas","NE",41.86,-100.52],
+["Thurston","NE",42.15,-96.53],["Valley","NE",41.56,-98.98],["Washington","NE",41.53,-96.22],["Wayne","NE",42.21,-97.13],
+["Webster","NE",40.18,-98.5],["Wheeler","NE",41.92,-98.52],["York","NE",40.87,-97.6],["Belknap","NH",43.52,-71.43],
+["Carroll","NH",43.87,-71.2],["Cheshire","NH",42.93,-72.25],["Coos","NH",44.65,-71.29],["Grafton","NH",43.93,-71.84],
+["Hillsborough","NH",42.91,-71.72],["Merrimack","NH",43.3,-71.68],["Rockingham","NH",42.99,-71.1],["Strafford","NH",43.29,-71.04],
+["Sullivan","NH",43.36,-72.22],["Atlantic","NJ",39.47,-74.63],["Bergen","NJ",40.96,-74.07],["Burlington","NJ",39.88,-74.66],
+["Camden","NJ",39.8,-74.96],["Cape May","NJ",39.09,-74.85],["Cumberland","NJ",39.33,-75.12],["Essex","NJ",40.79,-74.25],
+["Gloucester","NJ",39.72,-75.15],["Hudson","NJ",40.73,-74.08],["Hunterdon","NJ",40.57,-74.91],["Mercer","NJ",40.28,-74.7],
+["Middlesex","NJ",40.44,-74.41],["Monmouth","NJ",40.29,-74.15],["Morris","NJ",40.86,-74.55],["Ocean","NJ",39.87,-74.26],
+["Passaic","NJ",41.04,-74.3],["Salem","NJ",39.57,-75.36],["Somerset","NJ",40.57,-74.62],["Sussex","NJ",41.14,-74.69],
+["Union","NJ",40.66,-74.31],["Warren","NJ",40.85,-75.01],["Bernalillo","NM",35.05,-106.67],["Catron","NM",33.9,-108.39],
+["Chaves","NM",33.36,-104.47],["Cibola","NM",34.93,-107.99],["Colfax","NM",36.61,-104.64],["Curry","NM",34.57,-103.35],
+["De Baca","NM",34.36,-104.37],["Do\u00f1a Ana","NM",32.35,-106.83],["Eddy","NM",32.46,-104.31],["Grant","NM",32.73,-108.38],
+["Guadalupe","NM",34.87,-104.78],["Harding","NM",35.86,-103.85],["Hidalgo","NM",31.9,-108.75],["Lea","NM",32.8,-103.41],
+["Lincoln","NM",33.74,-105.45],["Los Alamos","NM",35.87,-106.31],["Luna","NM",32.18,-107.75],["McKinley","NM",35.58,-108.25],
+["Mora","NM",35.98,-104.92],["Otero","NM",32.62,-105.75],["Quay","NM",35.11,-103.55],["Rio Arriba","NM",36.51,-106.69],
+["Roosevelt","NM",34.02,-103.48],["San Juan","NM",36.51,-108.32],["San Miguel","NM",35.48,-104.8],["Sandoval","NM",35.69,-106.88],
+["Santa Fe","NM",35.51,-105.96],["Sierra","NM",33.12,-107.19],["Socorro","NM",33.99,-106.94],["Taos","NM",36.58,-105.64],
+["Torrance","NM",34.55,-105.89],["Union","NM",36.49,-103.48],["Valencia","NM",34.72,-106.81],["Carson City","NV",39.15,-119.75],
+["Churchill","NV",39.54,-118.26],["Clark","NV",36.21,-115.01],["Douglas","NV",38.91,-119.61],["Elko","NV",41.14,-115.35],
+["Esmeralda","NV",37.78,-117.63],["Eureka","NV",39.98,-116.27],["Humboldt","NV",41.41,-118.13],["Lander","NV",39.9,-117.05],
+["Lincoln","NV",37.63,-114.86],["Lyon","NV",39.02,-119.2],["Mineral","NV",38.52,-118.42],["Nye","NV",37.97,-116.46],
+["Pershing","NV",40.44,-118.41],["Storey","NV",39.44,-119.52],["Washoe","NV",40.73,-119.66],["White Pine","NV",39.42,-114.9],
+["Albany","NY",42.59,-73.97],["Allegany","NY",42.25,-78.03],["Bronx","NY",40.85,-73.85],["Broome","NY",42.16,-75.83],
+["Cattaraugus","NY",42.24,-78.66],["Cayuga","NY",43.01,-76.57],["Chautauqua","NY",42.3,-79.41],["Chemung","NY",42.15,-76.75],
+["Chenango","NY",42.48,-75.6],["Clinton","NY",44.75,-73.71],["Columbia","NY",42.25,-73.63],["Cortland","NY",42.59,-76.08],
+["Delaware","NY",42.19,-74.97],["Dutchess","NY",41.75,-73.74],["Erie","NY",42.75,-78.78],["Essex","NY",44.11,-73.78],
+["Franklin","NY",44.59,-74.31],["Fulton","NY",43.12,-74.42],["Genesee","NY",43,-78.19],["Greene","NY",42.29,-74.15],
+["Hamilton","NY",43.66,-74.5],["Herkimer","NY",43.57,-74.84],["Jefferson","NY",44,-76.05],["Kings","NY",40.64,-73.95],
+["Lewis","NY",43.78,-75.44],["Livingston","NY",42.73,-77.78],["Madison","NY",42.91,-75.66],["Monroe","NY",43.25,-77.7],
+["Montgomery","NY",42.9,-74.44],["Nassau","NY",40.73,-73.59],["New York","NY",40.78,-73.97],["Niagara","NY",43.27,-78.81],
+["Oneida","NY",43.24,-75.43],["Onondaga","NY",43.01,-76.2],["Ontario","NY",42.86,-77.3],["Orange","NY",41.4,-74.31],
+["Orleans","NY",43.34,-78.21],["Oswego","NY",43.46,-76.21],["Otsego","NY",42.63,-75.03],["Putnam","NY",41.43,-73.74],
+["Queens","NY",40.65,-73.84],["Rensselaer","NY",42.71,-73.51],["Richmond","NY",40.56,-74.14],["Rockland","NY",41.15,-74.02],
+["Saratoga","NY",43.11,-73.86],["Schenectady","NY",42.82,-74.04],["Schoharie","NY",42.59,-74.44],["Schuyler","NY",42.42,-76.94],
+["Seneca","NY",42.78,-76.83],["St. Lawrence","NY",44.49,-75.07],["Steuben","NY",42.27,-77.39],["Suffolk","NY",40.94,-72.69],
+["Sullivan","NY",41.72,-74.77],["Tioga","NY",42.18,-76.3],["Tompkins","NY",42.45,-76.47],["Ulster","NY",41.95,-74.27],
+["Warren","NY",43.56,-73.84],["Washington","NY",43.31,-73.44],["Wayne","NY",43.22,-77.05],["Westchester","NY",41.15,-73.75],
+["Wyoming","NY",42.7,-78.23],["Yates","NY",42.64,-77.1],["Adams","OH",38.83,-83.48],["Allen","OH",40.77,-84.11],
+["Ashland","OH",40.84,-82.27],["Ashtabula","OH",41.91,-80.75],["Athens","OH",39.33,-82.05],["Auglaize","OH",40.56,-84.22],
+["Belmont","OH",40.02,-80.97],["Brown","OH",38.93,-83.87],["Butler","OH",39.44,-84.57],["Carroll","OH",40.58,-81.09],
+["Champaign","OH",40.13,-83.77],["Clark","OH",39.92,-83.78],["Clermont","OH",39.05,-84.15],["Clinton","OH",39.42,-83.8],
+["Columbiana","OH",40.77,-80.78],["Coshocton","OH",40.3,-81.93],["Crawford","OH",40.85,-82.92],["Cuyahoga","OH",41.56,-81.6],
+["Darke","OH",40.13,-84.62],["Defiance","OH",41.32,-84.49],["Delaware","OH",40.28,-83.01],["Erie","OH",41.39,-82.59],
+["Fairfield","OH",39.75,-82.63],["Fayette","OH",39.56,-83.46],["Franklin","OH",39.97,-83.01],["Fulton","OH",41.6,-84.12],
+["Gallia","OH",38.82,-82.3],["Geauga","OH",41.5,-81.17],["Greene","OH",39.69,-83.89],["Guernsey","OH",40.06,-81.5],
+["Hamilton","OH",39.2,-84.54],["Hancock","OH",41,-83.67],["Hardin","OH",40.66,-83.66],["Harrison","OH",40.29,-81.09],
+["Henry","OH",41.33,-84.07],["Highland","OH",39.18,-83.6],["Hocking","OH",39.49,-82.48],["Holmes","OH",40.57,-81.93],
+["Huron","OH",41.15,-82.59],["Jackson","OH",39.01,-82.61],["Jefferson","OH",40.4,-80.76],["Knox","OH",40.4,-82.42],
+["Lake","OH",41.78,-81.2],["Lawrence","OH",38.6,-82.52],["Licking","OH",40.09,-82.48],["Logan","OH",40.39,-83.77],
+["Lorain","OH",41.44,-82.18],["Lucas","OH",41.68,-83.47],["Madison","OH",39.9,-83.4],["Mahoning","OH",41.01,-80.77],
+["Marion","OH",40.59,-83.17],["Medina","OH",41.12,-81.9],["Meigs","OH",39.09,-82.03],["Mercer","OH",40.54,-84.63],
+["Miami","OH",40.05,-84.23],["Monroe","OH",39.73,-81.09],["Montgomery","OH",39.75,-84.29],["Morgan","OH",39.62,-81.86],
+["Morrow","OH",40.53,-82.8],["Muskingum","OH",39.97,-81.94],["Noble","OH",39.77,-81.45],["Ottawa","OH",41.55,-83.01],
+["Paulding","OH",41.12,-84.58],["Perry","OH",39.74,-82.24],["Pickaway","OH",39.65,-83.05],["Pike","OH",39.07,-83.05],
+["Portage","OH",41.17,-81.2],["Preble","OH",39.74,-84.64],["Putnam","OH",41.02,-84.13],["Richland","OH",40.77,-82.54],
+["Ross","OH",39.32,-83.06],["Sandusky","OH",41.36,-83.14],["Scioto","OH",38.81,-83],["Seneca","OH",41.12,-83.13],
+["Shelby","OH",40.34,-84.2],["Stark","OH",40.81,-81.37],["Summit","OH",41.12,-81.53],["Trumbull","OH",41.31,-80.77],
+["Tuscarawas","OH",40.45,-81.47],["Union","OH",40.3,-83.37],["Van Wert","OH",40.86,-84.59],["Vinton","OH",39.25,-82.49],
+["Warren","OH",39.43,-84.17],["Washington","OH",39.45,-81.49],["Wayne","OH",40.83,-81.89],["Williams","OH",41.56,-84.58],
+["Wood","OH",41.36,-83.62],["Wyandot","OH",40.84,-83.31],["Adair","OK",35.9,-94.65],["Alfalfa","OK",36.73,-98.32],
+["Atoka","OK",34.39,-96.04],["Beaver","OK",36.75,-100.48],["Beckham","OK",35.27,-99.69],["Blaine","OK",35.88,-98.43],
+["Bryan","OK",33.96,-96.27],["Caddo","OK",35.17,-98.38],["Canadian","OK",35.54,-97.98],["Carter","OK",34.25,-97.29],
+["Cherokee","OK",35.9,-95],["Choctaw","OK",34.03,-95.55],["Cimarron","OK",36.75,-102.52],["Cleveland","OK",35.21,-97.32],
+["Coal","OK",34.58,-96.29],["Comanche","OK",34.66,-98.48],["Cotton","OK",34.29,-98.37],["Craig","OK",36.76,-95.2],
+["Creek","OK",35.91,-96.38],["Custer","OK",35.65,-99],["Delaware","OK",36.39,-94.81],["Dewey","OK",35.98,-99.01],
+["Ellis","OK",36.22,-99.75],["Garfield","OK",36.38,-97.79],["Garvin","OK",34.71,-97.31],["Grady","OK",35.02,-97.89],
+["Grant","OK",36.79,-97.79],["Greer","OK",34.93,-99.55],["Harmon","OK",34.75,-99.84],["Harper","OK",36.8,-99.66],
+["Haskell","OK",35.23,-95.11],["Hughes","OK",35.05,-96.25],["Jackson","OK",34.59,-99.41],["Jefferson","OK",34.11,-97.84],
+["Johnston","OK",34.31,-96.65],["Kay","OK",36.81,-97.14],["Kingfisher","OK",35.95,-97.93],["Kiowa","OK",34.92,-98.98],
+["Latimer","OK",34.88,-95.27],["Le Flore","OK",34.9,-94.7],["Lincoln","OK",35.7,-96.88],["Logan","OK",35.91,-97.45],
+["Love","OK",33.96,-97.25],["Major","OK",36.31,-98.54],["Marshall","OK",34.03,-96.77],["Mayes","OK",36.3,-95.24],
+["McClain","OK",35.02,-97.45],["McCurtain","OK",34.12,-94.77],["McIntosh","OK",35.37,-95.67],["Murray","OK",34.49,-97.07],
+["Muskogee","OK",35.62,-95.38],["Noble","OK",36.38,-97.24],["Nowata","OK",36.79,-95.61],["Okfuskee","OK",35.47,-96.33],
+["Oklahoma","OK",35.55,-97.41],["Okmulgee","OK",35.64,-95.97],["Osage","OK",36.62,-96.41],["Ottawa","OK",36.84,-94.8],
+["Pawnee","OK",36.31,-96.7],["Payne","OK",36.08,-96.98],["Pittsburg","OK",34.93,-95.75],["Pontotoc","OK",34.72,-96.69],
+["Pottawatomie","OK",35.21,-96.96],["Pushmataha","OK",34.38,-95.41],["Roger Mills","OK",35.71,-99.74],["Rogers","OK",36.38,-95.6],
+["Seminole","OK",35.16,-96.6],["Sequoyah","OK",35.5,-94.75],["Stephens","OK",34.48,-97.86],["Texas","OK",36.75,-101.48],
+["Tillman","OK",34.37,-98.93],["Tulsa","OK",36.12,-95.94],["Wagoner","OK",35.96,-95.51],["Washington","OK",36.7,-95.91],
+["Washita","OK",35.29,-98.99],["Woods","OK",36.73,-98.86],["Woodward","OK",36.43,-99.27],["Baker","OR",44.7,-117.69],
+["Benton","OR",44.49,-123.42],["Clackamas","OR",45.16,-122.2],["Clatsop","OR",46.02,-123.71],["Columbia","OR",45.94,-123.08],
+["Coos","OR",43.19,-124.09],["Crook","OR",44.16,-120.37],["Curry","OR",42.47,-124.21],["Deschutes","OR",43.92,-121.23],
+["Douglas","OR",43.29,-123.15],["Gilliam","OR",45.38,-120.28],["Grant","OR",44.5,-119.01],["Harney","OR",43.06,-118.99],
+["Hood River","OR",45.51,-121.66],["Jackson","OR",42.41,-122.68],["Jefferson","OR",44.65,-121.18],["Josephine","OR",42.39,-123.57],
+["Klamath","OR",42.68,-121.65],["Lake","OR",42.79,-120.39],["Lane","OR",43.93,-122.9],["Lincoln","OR",44.64,-123.91],
+["Linn","OR",44.49,-122.54],["Malheur","OR",43.19,-117.6],["Marion","OR",44.9,-122.58],["Morrow","OR",45.43,-119.6],
+["Multnomah","OR",45.55,-122.42],["Polk","OR",44.9,-123.4],["Sherman","OR",45.4,-120.68],["Tillamook","OR",45.46,-123.76],
+["Umatilla","OR",45.59,-118.73],["Union","OR",45.3,-118],["Wallowa","OR",45.59,-117.19],["Wasco","OR",45.16,-121.17],
+["Washington","OR",45.55,-123.1],["Wheeler","OR",44.74,-120.03],["Yamhill","OR",45.25,-123.32],["Adams","PA",39.87,-77.22],
+["Allegheny","PA",40.47,-79.98],["Armstrong","PA",40.81,-79.46],["Beaver","PA",40.68,-80.35],["Bedford","PA",40,-78.49],
+["Berks","PA",40.41,-75.93],["Blair","PA",40.5,-78.31],["Bradford","PA",41.79,-76.5],["Bucks","PA",40.34,-75.11],
+["Butler","PA",40.91,-79.92],["Cambria","PA",40.51,-78.71],["Cameron","PA",41.44,-78.2],["Carbon","PA",40.92,-75.71],
+["Centre","PA",40.91,-77.85],["Chester","PA",39.97,-75.75],["Clarion","PA",41.2,-79.42],["Clearfield","PA",41.01,-78.48],
+["Clinton","PA",41.24,-77.63],["Columbia","PA",41.05,-76.4],["Crawford","PA",41.69,-80.11],["Cumberland","PA",40.16,-77.26],
+["Dauphin","PA",40.41,-76.79],["Delaware","PA",39.92,-75.4],["Elk","PA",41.43,-78.65],["Erie","PA",42.12,-80.1],
+["Fayette","PA",39.92,-79.64],["Forest","PA",41.51,-79.25],["Franklin","PA",39.93,-77.72],["Fulton","PA",39.91,-78.12],
+["Greene","PA",39.85,-80.23],["Huntingdon","PA",40.42,-77.97],["Indiana","PA",40.65,-79.09],["Jefferson","PA",41.14,-79.01],
+["Juniata","PA",40.53,-77.4],["Lackawanna","PA",41.44,-75.61],["Lancaster","PA",40.04,-76.25],["Lawrence","PA",40.99,-80.33],
+["Lebanon","PA",40.37,-76.46],["Lehigh","PA",40.61,-75.59],["Luzerne","PA",41.17,-75.98],["Lycoming","PA",41.34,-77.06],
+["McKean","PA",41.81,-78.57],["Mercer","PA",41.3,-80.25],["Mifflin","PA",40.6,-77.65],["Monroe","PA",41.06,-75.33],
+["Montgomery","PA",40.21,-75.37],["Montour","PA",41.03,-76.67],["Northampton","PA",40.75,-75.31],["Northumberland","PA",40.85,-76.71],
+["Perry","PA",40.4,-77.27],["Philadelphia","PA",40.01,-75.13],["Pike","PA",41.33,-75.03],["Potter","PA",41.75,-77.89],
+["Schuylkill","PA",40.7,-76.22],["Snyder","PA",40.76,-77.07],["Somerset","PA",39.98,-79.03],["Sullivan","PA",41.44,-76.51],
+["Susquehanna","PA",41.82,-75.8],["Tioga","PA",41.77,-77.26],["Union","PA",40.96,-77.06],["Venango","PA",41.4,-79.77],
+["Warren","PA",41.83,-79.3],["Washington","PA",40.2,-80.25],["Wayne","PA",41.65,-75.29],["Westmoreland","PA",40.31,-79.47],
+["Wyoming","PA",41.53,-76.01],["York","PA",39.92,-76.73],["Adjuntas","PR",18.18,-66.76],["Aguada","PR",18.38,-67.19],
+["Aguadilla","PR",18.48,-67.14],["Aguas Buenas","PR",18.26,-66.13],["Aibonito","PR",18.13,-66.26],["Arecibo","PR",18.43,-66.67],
+["Arroyo","PR",17.97,-66.04],["A\u00f1asco","PR",18.29,-67.13],["Barceloneta","PR",18.47,-66.56],["Barranquitas","PR",18.2,-66.31],
+["Bayam\u00f3n","PR",18.35,-66.17],["Cabo Rojo","PR",18,-67.18],["Caguas","PR",18.21,-66.05],["Camuy","PR",18.45,-66.86],
+["Can\u00f3vanas","PR",18.33,-65.89],["Carolina","PR",18.4,-65.97],["Cata\u00f1o","PR",18.44,-66.15],["Cayey","PR",18.1,-66.15],
+["Ceiba","PR",18.25,-65.62],["Ciales","PR",18.3,-66.52],["Cidra","PR",18.17,-66.16],["Coamo","PR",18.1,-66.36],
+["Comer\u00edo","PR",18.23,-66.22],["Corozal","PR",18.3,-66.33],["Culebra","PR",18.33,-65.31],["Dorado","PR",18.47,-66.26],
+["Fajardo","PR",18.39,-65.59],["Florida","PR",18.37,-66.56],["Guayama","PR",17.97,-66.14],["Guayanilla","PR",18.01,-66.8],
+["Guaynabo","PR",18.34,-66.11],["Gurabo","PR",18.27,-65.98],["Gu\u00e1nica","PR",17.95,-66.92],["Hatillo","PR",18.44,-66.8],
+["Hormigueros","PR",18.13,-67.12],["Humacao","PR",18.14,-65.79],["Isabela","PR",18.48,-67.01],["Jayuya","PR",18.21,-66.59],
+["Juana D\u00edaz","PR",18,-66.49],["Juncos","PR",18.22,-65.91],["Lajas","PR",17.98,-67.04],["Lares","PR",18.28,-66.87],
+["Las Mar\u00edas","PR",18.23,-66.98],["Las Piedras","PR",18.19,-65.87],["Lo\u00edza","PR",18.45,-65.94],["Luquillo","PR",18.37,-65.71],
+["Manat\u00ed","PR",18.44,-66.49],["Maricao","PR",18.17,-66.94],["Maunabo","PR",18,-65.9],["Mayag\u00fcez","PR",18.08,-67.89],
+["Moca","PR",18.38,-67.08],["Morovis","PR",18.32,-66.42],["Naguabo","PR",18.21,-65.74],["Naranjito","PR",18.29,-66.25],
+["Orocovis","PR",18.22,-66.44],["Patillas","PR",18,-65.99],["Pe\u00f1uelas","PR",18.03,-66.73],["Ponce","PR",18,-66.61],
+["Quebradillas","PR",18.47,-66.93],["Rinc\u00f3n","PR",18.34,-67.25],["R\u00edo Grande","PR",18.38,-65.8],["Sabana Grande","PR",18.08,-66.95],
+["Salinas","PR",17.97,-66.26],["San Germ\u00e1n","PR",18.11,-67.04],["San Juan","PR",18.42,-66.07],["San Lorenzo","PR",18.15,-65.98],
+["San Sebasti\u00e1n","PR",18.33,-66.97],["Santa Isabel","PR",17.95,-66.39],["Toa Alta","PR",18.36,-66.24],["Toa Baja","PR",18.46,-66.19],
+["Trujillo Alto","PR",18.34,-66],["Utuado","PR",18.27,-66.7],["Vega Alta","PR",18.44,-66.34],["Vega Baja","PR",18.46,-66.4],
+["Vieques","PR",18.13,-65.43],["Villalba","PR",18.13,-66.47],["Yabucoa","PR",18.06,-65.86],["Yauco","PR",18.09,-66.86],
+["Bristol","RI",41.71,-71.29],["Kent","RI",41.68,-71.58],["Newport","RI",41.5,-71.28],["Providence","RI",41.87,-71.58],
+["Washington","RI",41.4,-71.62],["Abbeville","SC",34.23,-82.45],["Aiken","SC",33.55,-81.63],["Allendale","SC",32.98,-81.36],
+["Anderson","SC",34.52,-82.64],["Bamberg","SC",33.2,-81.05],["Barnwell","SC",33.26,-81.43],["Beaufort","SC",32.36,-80.69],
+["Berkeley","SC",33.21,-79.95],["Calhoun","SC",33.67,-80.78],["Charleston","SC",32.8,-79.94],["Cherokee","SC",35.05,-81.61],
+["Chester","SC",34.69,-81.16],["Chesterfield","SC",34.64,-80.16],["Clarendon","SC",33.66,-80.22],["Colleton","SC",32.85,-80.66],
+["Darlington","SC",34.33,-79.96],["Dillon","SC",34.39,-79.38],["Dorchester","SC",33.08,-80.4],["Edgefield","SC",33.78,-81.96],
+["Fairfield","SC",34.4,-81.13],["Florence","SC",34.03,-79.71],["Georgetown","SC",33.42,-79.3],["Greenville","SC",34.89,-82.37],
+["Greenwood","SC",34.16,-82.13],["Hampton","SC",32.78,-81.14],["Horry","SC",33.91,-78.98],["Jasper","SC",32.43,-81.02],
+["Kershaw","SC",34.34,-80.59],["Lancaster","SC",34.69,-80.7],["Laurens","SC",34.48,-82.01],["Lee","SC",34.16,-80.25],
+["Lexington","SC",33.89,-81.27],["Marion","SC",34.08,-79.35],["Marlboro","SC",34.6,-79.68],["McCormick","SC",33.9,-82.32],
+["Newberry","SC",34.29,-81.6],["Oconee","SC",34.75,-83.06],["Orangeburg","SC",33.44,-80.8],["Pickens","SC",34.89,-82.72],
+["Richland","SC",34.03,-80.9],["Saluda","SC",34.01,-81.73],["Spartanburg","SC",34.93,-81.99],["Sumter","SC",33.92,-80.38],
+["Union","SC",34.69,-81.62],["Williamsburg","SC",33.63,-79.72],["York","SC",34.97,-81.18],["Aurora","SD",43.72,-98.58],
+["Beadle","SD",44.42,-98.28],["Bennett","SD",43.19,-101.68],["Bon Homme","SD",42.99,-97.88],["Brookings","SD",44.38,-96.8],
+["Brown","SD",45.59,-98.35],["Brule","SD",43.73,-99.09],["Buffalo","SD",44.04,-99.2],["Butte","SD",44.9,-103.5],
+["Campbell","SD",45.79,-100],["Charles Mix","SD",43.21,-98.6],["Clark","SD",44.86,-97.72],["Clay","SD",42.92,-96.98],
+["Codington","SD",44.97,-97.2],["Corson","SD",45.69,-101.18],["Custer","SD",43.68,-103.46],["Davison","SD",43.68,-98.16],
+["Day","SD",45.36,-97.58],["Deuel","SD",44.76,-96.69],["Dewey","SD",45.15,-100.84],["Douglas","SD",43.39,-98.36],
+["Edmunds","SD",45.41,-99.21],["Fall River","SD",43.22,-103.51],["Faulk","SD",45.07,-99.15],["Grant","SD",45.17,-96.77],
+["Gregory","SD",43.18,-99.21],["Haakon","SD",44.29,-101.54],["Hamlin","SD",44.68,-97.18],["Hand","SD",44.55,-99],
+["Hanson","SD",43.68,-97.8],["Harding","SD",45.6,-103.47],["Hughes","SD",44.38,-99.98],["Hutchinson","SD",43.34,-97.75],
+["Hyde","SD",44.54,-99.47],["Jackson","SD",43.68,-101.63],["Jerauld","SD",44.06,-98.62],["Jones","SD",43.95,-100.69],
+["Kingsbury","SD",44.36,-97.5],["Lake","SD",44.03,-97.12],["Lawrence","SD",44.35,-103.81],["Lincoln","SD",43.28,-96.72],
+["Lyman","SD",43.89,-99.84],["Marshall","SD",45.74,-97.58],["McCook","SD",43.68,-97.36],["McPherson","SD",45.78,-99.21],
+["Meade","SD",44.61,-102.71],["Mellette","SD",43.58,-100.76],["Miner","SD",44.02,-97.61],["Minnehaha","SD",43.67,-96.8],
+["Moody","SD",44.01,-96.68],["Oglala Lakota","SD",43.33,-102.56],["Pennington","SD",44,-102.82],["Perkins","SD",45.48,-102.47],
+["Potter","SD",45.05,-99.96],["Roberts","SD",45.62,-96.95],["Sanborn","SD",44.02,-98.09],["Spink","SD",44.92,-98.34],
+["Stanley","SD",44.41,-100.75],["Sully","SD",44.72,-100.13],["Todd","SD",43.21,-100.71],["Tripp","SD",43.35,-99.88],
+["Turner","SD",43.31,-97.15],["Union","SD",42.83,-96.65],["Walworth","SD",45.43,-100.03],["Yankton","SD",43.01,-97.39],
+["Ziebach","SD",44.99,-101.66],["Anderson","TN",36.12,-84.2],["Bedford","TN",35.51,-86.46],["Benton","TN",36.07,-88.07],
+["Bledsoe","TN",35.59,-85.21],["Blount","TN",35.69,-83.92],["Bradley","TN",35.15,-84.86],["Campbell","TN",36.4,-84.16],
+["Cannon","TN",35.81,-86.06],["Carroll","TN",35.97,-88.45],["Carter","TN",36.28,-82.13],["Cheatham","TN",36.26,-87.1],
+["Chester","TN",35.42,-88.61],["Claiborne","TN",36.5,-83.66],["Clay","TN",36.55,-85.55],["Cocke","TN",35.92,-83.12],
+["Coffee","TN",35.49,-86.08],["Crockett","TN",35.82,-89.13],["Cumberland","TN",35.95,-84.99],["Davidson","TN",36.17,-86.78],
+["DeKalb","TN",35.98,-85.83],["Decatur","TN",35.6,-88.11],["Dickson","TN",36.15,-87.36],["Dyer","TN",36.05,-89.4],
+["Fayette","TN",35.2,-89.41],["Fentress","TN",36.37,-84.94],["Franklin","TN",35.16,-86.1],["Gibson","TN",35.99,-88.93],
+["Giles","TN",35.2,-87.04],["Grainger","TN",36.28,-83.51],["Greene","TN",36.18,-82.85],["Grundy","TN",35.39,-85.71],
+["Hamblen","TN",36.22,-83.27],["Hamilton","TN",35.16,-85.2],["Hancock","TN",36.52,-83.23],["Hardeman","TN",35.22,-88.99],
+["Hardin","TN",35.2,-88.19],["Hawkins","TN",36.45,-82.93],["Haywood","TN",35.59,-89.28],["Henderson","TN",35.65,-88.39],
+["Henry","TN",36.33,-88.3],["Hickman","TN",35.8,-87.47],["Houston","TN",36.29,-87.71],["Humphreys","TN",36.04,-87.79],
+["Jackson","TN",36.35,-85.67],["Jefferson","TN",36.05,-83.44],["Johnson","TN",36.45,-81.86],["Knox","TN",35.99,-83.94],
+["Lake","TN",36.33,-89.49],["Lauderdale","TN",35.76,-89.63],["Lawrence","TN",35.22,-87.4],["Lewis","TN",35.52,-87.5],
+["Lincoln","TN",35.14,-86.59],["Loudon","TN",35.74,-84.31],["Macon","TN",36.54,-86],["Madison","TN",35.61,-88.83],
+["Marion","TN",35.13,-85.62],["Marshall","TN",35.47,-86.77],["Maury","TN",35.62,-87.08],["McMinn","TN",35.42,-84.62],
+["McNairy","TN",35.18,-88.56],["Meigs","TN",35.51,-84.82],["Monroe","TN",35.45,-84.25],["Montgomery","TN",36.5,-87.38],
+["Moore","TN",35.29,-86.36],["Morgan","TN",36.14,-84.64],["Obion","TN",36.36,-89.15],["Overton","TN",36.34,-85.28],
+["Perry","TN",35.66,-87.87],["Pickett","TN",36.56,-85.08],["Polk","TN",35.11,-84.54],["Putnam","TN",36.14,-85.5],
+["Rhea","TN",35.6,-84.95],["Roane","TN",35.85,-84.52],["Robertson","TN",36.52,-86.87],["Rutherford","TN",35.84,-86.42],
+["Scott","TN",36.43,-84.5],["Sequatchie","TN",35.37,-85.41],["Sevier","TN",35.79,-83.52],["Shelby","TN",35.18,-89.89],
+["Smith","TN",36.26,-85.94],["Stewart","TN",36.46,-87.81],["Sullivan","TN",36.51,-82.3],["Sumner","TN",36.47,-86.46],
+["Tipton","TN",35.5,-89.75],["Trousdale","TN",36.39,-86.16],["Unicoi","TN",36.1,-82.42],["Union","TN",36.28,-83.84],
+["Van Buren","TN",35.7,-85.46],["Warren","TN",35.68,-85.78],["Washington","TN",36.3,-82.5],["Wayne","TN",35.24,-87.82],
+["Weakley","TN",36.3,-88.72],["White","TN",35.93,-85.46],["Williamson","TN",35.89,-86.9],["Wilson","TN",36.15,-86.29],
+["Anderson","TX",31.84,-95.66],["Andrews","TX",32.31,-102.64],["Angelina","TX",31.25,-94.61],["Aransas","TX",28.12,-96.97],
+["Archer","TX",33.62,-98.69],["Armstrong","TX",34.96,-101.36],["Atascosa","TX",28.89,-98.54],["Austin","TX",29.89,-96.27],
+["Bailey","TX",34.07,-102.83],["Bandera","TX",29.76,-99.25],["Bastrop","TX",30.1,-97.31],["Baylor","TX",33.62,-99.21],
+["Bee","TX",28.42,-97.74],["Bell","TX",31.04,-97.48],["Bexar","TX",29.45,-98.52],["Blanco","TX",30.27,-98.4],
+["Borden","TX",32.74,-101.44],["Bosque","TX",31.9,-97.64],["Bowie","TX",33.45,-94.42],["Brazoria","TX",29.17,-95.43],
+["Brazos","TX",30.66,-96.3],["Brewster","TX",29.81,-103.25],["Briscoe","TX",34.53,-101.21],["Brooks","TX",27.03,-98.22],
+["Brown","TX",31.76,-99],["Burleson","TX",30.49,-96.62],["Burnet","TX",30.79,-98.2],["Caldwell","TX",29.83,-97.63],
+["Calhoun","TX",28.44,-96.58],["Callahan","TX",32.29,-99.37],["Cameron","TX",26.1,-97.48],["Camp","TX",32.97,-94.98],
+["Carson","TX",35.41,-101.36],["Cass","TX",33.08,-94.36],["Castro","TX",34.53,-102.26],["Chambers","TX",29.7,-94.67],
+["Cherokee","TX",31.84,-95.16],["Childress","TX",34.52,-100.21],["Clay","TX",33.79,-98.21],["Cochran","TX",33.61,-102.83],
+["Coke","TX",31.88,-100.64],["Coleman","TX",31.91,-99.35],["Collin","TX",33.19,-96.58],["Collingsworth","TX",34.96,-100.27],
+["Colorado","TX",29.6,-96.51],["Comal","TX",29.81,-98.26],["Comanche","TX",31.95,-98.55],["Concho","TX",31.32,-99.86],
+["Cooke","TX",33.64,-97.21],["Coryell","TX",31.39,-97.8],["Cottle","TX",34.09,-100.28],["Crane","TX",31.42,-102.49],
+["Crockett","TX",30.72,-101.4],["Crosby","TX",33.61,-101.3],["Culberson","TX",31.45,-104.53],["Dallam","TX",36.29,-102.59],
+["Dallas","TX",32.77,-96.78],["Dawson","TX",32.74,-101.95],["DeWitt","TX",29.08,-97.36],["Deaf Smith","TX",34.94,-102.61],
+["Delta","TX",33.39,-95.67],["Denton","TX",33.21,-97.12],["Dickens","TX",33.62,-100.79],["Dimmit","TX",28.42,-99.77],
+["Donley","TX",34.96,-100.82],["Duval","TX",27.68,-98.5],["Eastland","TX",32.32,-98.84],["Ector","TX",31.87,-102.54],
+["Edwards","TX",29.99,-100.31],["El Paso","TX",31.77,-106.24],["Ellis","TX",32.35,-96.8],["Erath","TX",32.24,-98.22],
+["Falls","TX",31.25,-96.93],["Fannin","TX",33.59,-96.1],["Fayette","TX",29.88,-96.92],["Fisher","TX",32.74,-100.4],
+["Floyd","TX",34.07,-101.3],["Foard","TX",33.96,-99.82],["Fort Bend","TX",29.53,-95.77],["Franklin","TX",33.18,-95.22],
+["Freestone","TX",31.7,-96.14],["Frio","TX",28.87,-99.11],["Gaines","TX",32.74,-102.63],["Galveston","TX",29.23,-94.89],
+["Garza","TX",33.18,-101.3],["Gillespie","TX",30.33,-98.94],["Glasscock","TX",31.87,-101.52],["Goliad","TX",28.66,-97.43],
+["Gonzales","TX",29.46,-97.49],["Gray","TX",35.4,-100.81],["Grayson","TX",33.62,-96.68],["Gregg","TX",32.49,-94.82],
+["Grimes","TX",30.54,-95.99],["Guadalupe","TX",29.58,-97.95],["Hale","TX",34.07,-101.82],["Hall","TX",34.45,-100.58],
+["Hamilton","TX",31.71,-98.11],["Hansford","TX",36.27,-101.36],["Hardeman","TX",34.29,-99.75],["Hardin","TX",30.33,-94.39],
+["Harris","TX",29.86,-95.39],["Harrison","TX",32.55,-94.37],["Hartley","TX",35.84,-102.61],["Haskell","TX",33.18,-99.73],
+["Hays","TX",30.06,-98.03],["Hemphill","TX",35.82,-100.28],["Henderson","TX",32.21,-95.85],["Hidalgo","TX",26.4,-98.18],
+["Hill","TX",31.98,-97.13],["Hockley","TX",33.61,-102.34],["Hood","TX",32.43,-97.83],["Hopkins","TX",33.15,-95.57],
+["Houston","TX",31.32,-95.42],["Howard","TX",32.3,-101.44],["Hudspeth","TX",31.45,-105.38],["Hunt","TX",33.12,-96.08],
+["Hutchinson","TX",35.84,-101.36],["Irion","TX",31.3,-100.98],["Jack","TX",33.23,-98.17],["Jackson","TX",28.96,-96.59],
+["Jasper","TX",30.75,-94.02],["Jeff Davis","TX",30.63,-104.19],["Jefferson","TX",29.85,-94.15],["Jim Hogg","TX",27.05,-98.75],
+["Jim Wells","TX",27.73,-98.09],["Johnson","TX",32.38,-97.36],["Jones","TX",32.74,-99.87],["Karnes","TX",28.91,-97.85],
+["Kaufman","TX",32.6,-96.29],["Kendall","TX",29.94,-98.71],["Kenedy","TX",26.89,-97.59],["Kent","TX",33.18,-100.77],
+["Kerr","TX",30.06,-99.35],["Kimble","TX",30.48,-99.75],["King","TX",33.61,-100.25],["Kinney","TX",29.35,-100.42],
+["Kleberg","TX",27.44,-97.66],["Knox","TX",33.61,-99.73],["La Salle","TX",28.35,-99.1],["Lamar","TX",33.67,-95.57],
+["Lamb","TX",34.07,-102.35],["Lampasas","TX",31.2,-98.24],["Lavaca","TX",29.38,-96.92],["Lee","TX",30.32,-96.98],
+["Leon","TX",31.3,-96],["Liberty","TX",30.16,-94.84],["Limestone","TX",31.55,-96.59],["Lipscomb","TX",36.28,-100.27],
+["Live Oak","TX",28.35,-98.13],["Llano","TX",30.71,-98.68],["Loving","TX",31.84,-103.56],["Lubbock","TX",33.61,-101.82],
+["Lynn","TX",33.18,-101.82],["Madison","TX",30.97,-95.93],["Marion","TX",32.8,-94.36],["Martin","TX",32.31,-101.96],
+["Mason","TX",30.7,-99.24],["Matagorda","TX",28.77,-96],["Maverick","TX",28.73,-100.32],["McCulloch","TX",31.21,-99.36],
+["McLennan","TX",31.55,-97.2],["McMullen","TX",28.38,-98.58],["Medina","TX",29.35,-99.11],["Menard","TX",30.89,-99.86],
+["Midland","TX",31.81,-102],["Milam","TX",30.79,-96.98],["Mills","TX",31.49,-98.59],["Mitchell","TX",32.3,-100.92],
+["Montague","TX",33.68,-97.73],["Montgomery","TX",30.3,-95.5],["Moore","TX",35.84,-101.89],["Morris","TX",33.12,-94.73],
+["Motley","TX",34.06,-100.79],["Nacogdoches","TX",31.62,-94.62],["Navarro","TX",32.05,-96.48],["Newton","TX",30.79,-93.74],
+["Nolan","TX",32.31,-100.42],["Nueces","TX",27.74,-97.52],["Ochiltree","TX",36.28,-100.82],["Oldham","TX",35.4,-102.6],
+["Orange","TX",30.12,-93.89],["Palo Pinto","TX",32.75,-98.32],["Panola","TX",32.16,-94.31],["Parker","TX",32.78,-97.81],
+["Parmer","TX",34.53,-102.78],["Pecos","TX",30.77,-102.72],["Polk","TX",30.78,-94.84],["Potter","TX",35.4,-101.89],
+["Presidio","TX",30.01,-104.26],["Rains","TX",32.87,-95.8],["Randall","TX",34.96,-101.9],["Reagan","TX",31.38,-101.51],
+["Real","TX",29.83,-99.81],["Red River","TX",33.62,-95.05],["Reeves","TX",31.31,-103.71],["Refugio","TX",28.32,-97.16],
+["Roberts","TX",35.84,-100.84],["Robertson","TX",31.03,-96.51],["Rockwall","TX",32.9,-96.41],["Runnels","TX",31.85,-99.98],
+["Rusk","TX",32.11,-94.76],["Sabine","TX",31.34,-93.85],["San Augustine","TX",31.38,-94.16],["San Jacinto","TX",30.57,-95.16],
+["San Patricio","TX",28.01,-97.52],["San Saba","TX",31.16,-98.82],["Schleicher","TX",30.9,-100.53],["Scurry","TX",32.74,-100.91],
+["Shackelford","TX",32.74,-99.35],["Shelby","TX",31.79,-94.14],["Sherman","TX",36.28,-101.9],["Smith","TX",32.38,-95.27],
+["Somervell","TX",32.22,-97.77],["Starr","TX",26.53,-98.74],["Stephens","TX",32.74,-98.84],["Sterling","TX",31.84,-101.05],
+["Stonewall","TX",33.18,-100.25],["Sutton","TX",30.52,-100.51],["Swisher","TX",34.53,-101.74],["Tarrant","TX",32.77,-97.29],
+["Taylor","TX",32.3,-99.89],["Terrell","TX",30.23,-102.07],["Terry","TX",33.17,-102.34],["Throckmorton","TX",33.17,-99.21],
+["Titus","TX",33.21,-94.97],["Tom Green","TX",31.4,-100.46],["Travis","TX",30.24,-97.69],["Trinity","TX",31.1,-95.15],
+["Tyler","TX",30.77,-94.38],["Upshur","TX",32.74,-94.94],["Upton","TX",31.35,-102.04],["Uvalde","TX",29.35,-99.77],
+["Val Verde","TX",29.88,-101.14],["Van Zandt","TX",32.56,-95.84],["Victoria","TX",28.8,-96.97],["Walker","TX",30.74,-95.57],
+["Waller","TX",30.01,-95.98],["Ward","TX",31.51,-103.11],["Washington","TX",30.22,-96.41],["Webb","TX",27.76,-99.34],
+["Wharton","TX",29.28,-96.23],["Wheeler","TX",35.39,-100.25],["Wichita","TX",33.99,-98.71],["Wilbarger","TX",34.08,-99.24],
+["Willacy","TX",26.48,-97.59],["Williamson","TX",30.65,-97.61],["Wilson","TX",29.17,-98.09],["Winkler","TX",31.83,-103.05],
+["Wise","TX",33.22,-97.65],["Wood","TX",32.78,-95.38],["Yoakum","TX",33.16,-102.83],["Young","TX",33.16,-98.68],
+["Zapata","TX",27,-99.18],["Zavala","TX",28.86,-99.76],["Beaver","UT",38.36,-113.24],["Box Elder","UT",41.62,-113.06],
+["Cache","UT",41.73,-111.75],["Carbon","UT",39.67,-110.59],["Daggett","UT",40.89,-109.51],["Davis","UT",41.04,-112.2],
+["Duchesne","UT",40.29,-110.43],["Emery","UT",39.01,-110.72],["Garfield","UT",37.83,-111.45],["Grand","UT",38.97,-109.57],
+["Iron","UT",37.91,-113.31],["Juab","UT",39.71,-112.79],["Kane","UT",37.28,-111.82],["Millard","UT",38.96,-113.13],
+["Morgan","UT",41.09,-111.58],["Piute","UT",38.34,-112.13],["Rich","UT",41.63,-111.24],["Salt Lake","UT",40.67,-111.92],
+["San Juan","UT",37.6,-109.79],["Sanpete","UT",39.37,-111.58],["Sevier","UT",38.75,-111.81],["Summit","UT",40.87,-110.97],
+["Tooele","UT",40.47,-113.12],["Uintah","UT",40.13,-109.52],["Utah","UT",40.12,-111.67],["Wasatch","UT",40.33,-111.16],
+["Washington","UT",37.26,-113.49],["Wayne","UT",38.26,-110.99],["Weber","UT",41.27,-111.88],["Accomack","VA",37.77,-75.76],
+["Albemarle","VA",38.02,-78.55],["Alexandria~","VA",38.82,-77.08],["Alleghany","VA",37.79,-80.01],["Amelia","VA",37.33,-77.98],
+["Amherst","VA",37.63,-79.15],["Appomattox","VA",37.37,-78.81],["Arlington","VA",38.88,-77.1],["Augusta","VA",38.17,-79.14],
+["Bath","VA",38.07,-79.73],["Bedford","VA",37.31,-79.53],["Bland","VA",37.13,-81.13],["Botetourt","VA",37.57,-79.8],
+["Bristol~","VA",36.62,-82.16],["Brunswick","VA",36.76,-77.86],["Buchanan","VA",37.27,-82.04],["Buckingham","VA",37.57,-78.53],
+["Buena Vista~","VA",37.73,-79.36],["Campbell","VA",37.21,-79.1],["Caroline","VA",38.03,-77.35],["Carroll","VA",36.73,-80.73],
+["Charles City","VA",37.36,-77.05],["Charlotte","VA",37.01,-78.66],["Charlottesville~","VA",38.04,-78.49],["Chesapeake~","VA",36.68,-76.3],
+["Chesterfield","VA",37.38,-77.59],["Clarke","VA",39.12,-77.99],["Colonial Heights~","VA",37.26,-77.4],["Covington~","VA",37.78,-79.99],
+["Craig","VA",37.47,-80.23],["Culpeper","VA",38.49,-77.96],["Cumberland","VA",37.52,-78.25],["Danville~","VA",36.58,-79.41],
+["Dickenson","VA",37.14,-82.35],["Dinwiddie","VA",37.07,-77.64],["Emporia~","VA",36.7,-77.54],["Essex","VA",37.94,-76.93],
+["Fairfax","VA",38.83,-77.27],["Fairfax~","VA",38.85,-77.3],["Falls Church~","VA",38.88,-77.18],["Fauquier","VA",38.74,-77.82],
+["Floyd","VA",36.93,-80.35],["Fluvanna","VA",37.83,-78.28],["Franklin","VA",36.99,-79.88],["Franklin~","VA",36.68,-76.94],
+["Frederick","VA",39.2,-78.26],["Fredericksburg~","VA",38.3,-77.49],["Galax~","VA",36.67,-80.91],["Giles","VA",37.32,-80.7],
+["Gloucester","VA",37.4,-76.52],["Goochland","VA",37.72,-77.92],["Grayson","VA",36.65,-81.22],["Greene","VA",38.3,-78.47],
+["Greensville","VA",36.68,-77.56],["Halifax","VA",36.77,-78.94],["Hampton~","VA",37.05,-76.3],["Hanover","VA",37.76,-77.49],
+["Harrisonburg~","VA",38.44,-78.87],["Henrico","VA",37.44,-77.3],["Henry","VA",36.62,-79.98],["Highland","VA",38.37,-79.56],
+["Hopewell~","VA",37.29,-77.3],["Isle of Wight","VA",36.9,-76.71],["James City","VA",37.32,-76.78],["King George","VA",38.28,-77.16],
+["King William","VA",37.71,-77.09],["King and Queen","VA",37.72,-76.91],["Lancaster","VA",37.7,-76.41],["Lee","VA",36.7,-83.13],
+["Lexington~","VA",37.78,-79.44],["Loudoun","VA",39.08,-77.64],["Louisa","VA",37.97,-77.96],["Lunenburg","VA",36.95,-78.24],
+["Lynchburg~","VA",37.4,-79.2],["Madison","VA",38.41,-78.28],["Manassas Park~","VA",38.77,-77.44],["Manassas~","VA",38.75,-77.48],
+["Martinsville~","VA",36.68,-79.86],["Mathews","VA",37.43,-76.27],["Mecklenburg","VA",36.69,-78.37],["Middlesex","VA",37.61,-76.53],
+["Montgomery","VA",37.18,-80.39],["Nelson","VA",37.79,-78.88],["New Kent","VA",37.51,-77],["Newport News~","VA",37.08,-76.52],
+["Norfolk~","VA",36.92,-76.24],["Northampton","VA",37.3,-75.92],["Northumberland","VA",37.86,-76.38],["Norton~","VA",36.93,-82.63],
+["Nottoway","VA",37.14,-78.05],["Orange","VA",38.25,-78.01],["Page","VA",38.62,-78.49],["Patrick","VA",36.67,-80.29],
+["Petersburg~","VA",37.2,-77.39],["Pittsylvania","VA",36.82,-79.4],["Poquoson~","VA",37.13,-76.3],["Portsmouth~","VA",36.86,-76.36],
+["Powhatan","VA",37.55,-77.91],["Prince Edward","VA",37.22,-78.43],["Prince George","VA",37.19,-77.22],["Prince William","VA",38.7,-77.48],
+["Pulaski","VA",37.06,-80.71],["Radford~","VA",37.12,-80.56],["Rappahannock","VA",38.68,-78.17],["Richmond","VA",37.94,-76.73],
+["Richmond~","VA",37.53,-77.48],["Roanoke","VA",37.33,-80.19],["Roanoke~","VA",37.28,-79.96],["Rockbridge","VA",37.81,-79.45],
+["Rockingham","VA",38.51,-78.89],["Russell","VA",36.93,-82.1],["Salem~","VA",37.29,-80.06],["Scott","VA",36.71,-82.61],
+["Shenandoah","VA",38.86,-78.57],["Smyth","VA",36.84,-81.54],["Southampton","VA",36.72,-77.1],["Spotsylvania","VA",38.18,-77.66],
+["Stafford","VA",38.42,-77.46],["Staunton~","VA",38.16,-79.06],["Suffolk~","VA",36.7,-76.63],["Surry","VA",37.12,-76.88],
+["Sussex","VA",36.93,-77.26],["Tazewell","VA",37.13,-81.56],["Virginia Beach~","VA",36.78,-76.03],["Warren","VA",38.91,-78.21],
+["Washington","VA",36.75,-81.95],["Waynesboro~","VA",38.07,-78.9],["Westmoreland","VA",38.11,-76.8],["Williamsburg~","VA",37.27,-76.71],
+["Winchester~","VA",39.17,-78.18],["Wise","VA",36.97,-82.62],["Wythe","VA",36.9,-81.08],["York","VA",37.22,-76.4],
+["Addison","VT",44.03,-73.14],["Bennington","VT",43.04,-73.11],["Caledonia","VT",44.47,-72.11],["Chittenden","VT",44.46,-73.07],
+["Essex","VT",44.72,-71.73],["Franklin","VT",44.86,-72.91],["Grand Isle","VT",44.8,-73.3],["Lamoille","VT",44.61,-72.63],
+["Orange","VT",44,-72.37],["Orleans","VT",44.83,-72.25],["Rutland","VT",43.61,-73.06],["Washington","VT",44.27,-72.61],
+["Windham","VT",43,-72.72],["Windsor","VT",43.57,-72.6],["Adams","WA",47.01,-118.51],["Asotin","WA",46.18,-117.23],
+["Benton","WA",46.23,-119.52],["Chelan","WA",47.86,-120.62],["Clallam","WA",48.11,-123.89],["Clark","WA",45.77,-122.49],
+["Columbia","WA",46.29,-117.91],["Cowlitz","WA",46.2,-122.68],["Douglas","WA",47.74,-119.69],["Ferry","WA",48.47,-118.53],
+["Franklin","WA",46.54,-118.9],["Garfield","WA",46.43,-117.54],["Grant","WA",47.21,-119.47],["Grays Harbor","WA",47.11,-123.83],
+["Island","WA",48.16,-122.67],["Jefferson","WA",47.81,-123.53],["King","WA",47.49,-121.83],["Kitsap","WA",47.64,-122.65],
+["Kittitas","WA",47.12,-120.68],["Klickitat","WA",45.87,-120.78],["Lewis","WA",46.58,-122.38],["Lincoln","WA",47.58,-118.42],
+["Mason","WA",47.35,-123.17],["Okanogan","WA",48.55,-119.74],["Pacific","WA",46.56,-123.78],["Pend Oreille","WA",48.54,-117.23],
+["Pierce","WA",47.05,-122.15],["San Juan","WA",48.51,-123.1],["Skagit","WA",48.49,-121.82],["Skamania","WA",46.02,-121.95],
+["Snohomish","WA",48.05,-121.77],["Spokane","WA",47.62,-117.4],["Stevens","WA",48.39,-117.85],["Thurston","WA",46.94,-122.83],
+["Wahkiakum","WA",46.29,-123.42],["Walla Walla","WA",46.25,-118.48],["Whatcom","WA",48.84,-121.84],["Whitman","WA",46.91,-117.54],
+["Yakima","WA",46.46,-120.74],["Adams","WI",43.97,-89.77],["Ashland","WI",46.54,-90.68],["Barron","WI",45.44,-91.85],
+["Bayfield","WI",46.63,-91.18],["Brown","WI",44.47,-88],["Buffalo","WI",44.39,-91.76],["Burnett","WI",45.87,-92.38],
+["Calumet","WI",44.08,-88.21],["Chippewa","WI",45.07,-91.28],["Clark","WI",44.74,-90.61],["Columbia","WI",43.47,-89.33],
+["Crawford","WI",43.24,-90.94],["Dane","WI",43.07,-89.42],["Dodge","WI",43.43,-88.7],["Door","WI",45.09,-87.05],
+["Douglas","WI",46.46,-91.89],["Dunn","WI",44.95,-91.9],["Eau Claire","WI",44.73,-91.29],["Florence","WI",45.87,-88.41],
+["Fond du Lac","WI",43.75,-88.49],["Forest","WI",45.67,-88.77],["Grant","WI",42.87,-90.69],["Green","WI",42.68,-89.61],
+["Green Lake","WI",43.78,-88.97],["Iowa","WI",43,-90.13],["Iron","WI",46.33,-90.26],["Jackson","WI",44.32,-90.8],
+["Jefferson","WI",43.01,-88.77],["Juneau","WI",43.93,-90.11],["Kenosha","WI",42.59,-87.88],["Kewaunee","WI",44.61,-87.45],
+["La Crosse","WI",43.91,-91.11],["Lafayette","WI",42.66,-90.13],["Langlade","WI",45.25,-89.07],["Lincoln","WI",45.33,-89.73],
+["Manitowoc","WI",44.16,-87.58],["Marathon","WI",44.9,-89.76],["Marinette","WI",45.35,-87.99],["Marquette","WI",43.83,-89.41],
+["Menominee","WI",44.99,-88.67],["Milwaukee","WI",42.91,-87.86],["Monroe","WI",43.95,-90.62],["Oconto","WI",45,-88.21],
+["Oneida","WI",45.72,-89.53],["Outagamie","WI",44.42,-88.46],["Ozaukee","WI",43.5,-87.85],["Pepin","WI",44.63,-91.83],
+["Pierce","WI",44.73,-92.43],["Polk","WI",45.46,-92.45],["Portage","WI",44.48,-89.5],["Price","WI",45.68,-90.36],
+["Racine","WI",42.78,-87.77],["Richland","WI",43.38,-90.44],["Rock","WI",42.67,-89.08],["Rusk","WI",45.47,-91.14],
+["Sauk","WI",43.43,-89.94],["Sawyer","WI",45.86,-91.15],["Shawano","WI",44.79,-88.76],["Sheboygan","WI",43.74,-87.73],
+["St. Croix","WI",45.03,-92.45],["Taylor","WI",45.21,-90.5],["Trempealeau","WI",44.3,-91.36],["Vernon","WI",43.6,-90.82],
+["Vilas","WI",46.05,-89.5],["Walworth","WI",42.67,-88.54],["Washburn","WI",45.89,-91.8],["Washington","WI",43.39,-88.23],
+["Waukesha","WI",43.02,-88.3],["Waupaca","WI",44.48,-88.97],["Waushara","WI",44.11,-89.24],["Winnebago","WI",44.09,-88.67],
+["Wood","WI",44.46,-90.04],["Barbour","WV",39.14,-80],["Berkeley","WV",39.45,-78.04],["Boone","WV",38.02,-81.71],
+["Braxton","WV",38.7,-80.73],["Brooke","WV",40.27,-80.58],["Cabell","WV",38.42,-82.24],["Calhoun","WV",38.84,-81.12],
+["Clay","WV",38.46,-81.08],["Doddridge","WV",39.26,-80.71],["Fayette","WV",38.03,-81.09],["Gilmer","WV",38.92,-80.85],
+["Grant","WV",39.11,-79.2],["Greenbrier","WV",37.92,-80.45],["Hampshire","WV",39.31,-78.61],["Hancock","WV",40.52,-80.57],
+["Hardy","WV",39.01,-78.84],["Harrison","WV",39.28,-80.39],["Jackson","WV",38.83,-81.68],["Jefferson","WV",39.31,-77.86],
+["Kanawha","WV",38.33,-81.52],["Lewis","WV",38.99,-80.5],["Lincoln","WV",38.17,-82.08],["Logan","WV",37.83,-81.94],
+["Marion","WV",39.51,-80.24],["Marshall","WV",39.85,-80.67],["Mason","WV",38.77,-82.03],["McDowell","WV",37.38,-81.66],
+["Mercer","WV",37.4,-81.11],["Mineral","WV",39.4,-78.96],["Mingo","WV",37.72,-82.16],["Monongalia","WV",39.63,-80.06],
+["Monroe","WV",37.55,-80.55],["Morgan","WV",39.56,-78.26],["Nicholas","WV",38.29,-80.8],["Ohio","WV",40.1,-80.62],
+["Pendleton","WV",38.67,-79.34],["Pleasants","WV",39.37,-81.16],["Pocahontas","WV",38.33,-80.01],["Preston","WV",39.47,-79.67],
+["Putnam","WV",38.51,-81.91],["Raleigh","WV",37.76,-81.26],["Randolph","WV",38.78,-79.87],["Ritchie","WV",39.18,-81.07],
+["Roane","WV",38.74,-81.35],["Summers","WV",37.66,-80.86],["Taylor","WV",39.33,-80.05],["Tucker","WV",39.11,-79.56],
+["Tyler","WV",39.47,-80.88],["Upshur","WV",38.9,-80.23],["Wayne","WV",38.14,-82.42],["Webster","WV",38.48,-80.45],
+["Wetzel","WV",39.6,-80.64],["Wirt","WV",39.02,-81.38],["Wood","WV",39.21,-81.52],["Wyoming","WV",37.6,-81.55],
+["Albany","WY",41.67,-105.72],["Big Horn","WY",44.53,-107.99],["Campbell","WY",44.19,-105.52],["Carbon","WY",41.7,-106.93],
+["Converse","WY",42.98,-105.52],["Crook","WY",44.59,-104.57],["Fremont","WY",43.05,-108.61],["Goshen","WY",42.09,-104.35],
+["Hot Springs","WY",43.72,-108.44],["Johnson","WY",44.04,-106.59],["Laramie","WY",41.29,-104.66],["Lincoln","WY",42.23,-110.68],
+["Natrona","WY",42.98,-106.77],["Niobrara","WY",43.06,-104.47],["Park","WY",44.49,-109.59],["Platte","WY",42.13,-104.95],
+["Sheridan","WY",44.78,-106.88],["Sublette","WY",42.77,-109.92],["Sweetwater","WY",41.66,-108.88],["Teton","WY",44.05,-110.43],
+["Uinta","WY",41.28,-110.56],["Washakie","WY",43.88,-107.67],["Weston","WY",43.85,-104.57]
+];
+
+/* The spoken phrase for one county-table row: "Johnson
+   county", "East Baton Rouge parish", "Anchorage borough" —
+   the unit word follows the app's standing rule (parishes in
+   Louisiana, boroughs in Alaska, counties elsewhere, per
+   lsrCountyUnit/areaUnitWord); a "~"-marked name speaks bare. */
+function countyPhrase(row) {
+  const name = row[0];
+  if (name.endsWith("~")) return name.slice(0, -1);
+  const unit = row[1] === "LA" ? "parish" : row[1] === "AK" ? "borough" : "county";
+  return name + " " + unit;
+}
+
+/* Counties lying ahead of a storm along its motion vector —
+   the citiesInPath cone generalized (v3.9.48, audit Part C):
+   within a 25-degree cone, 15 to 120 miles out, nearest
+   first, at most two, spoken as hedged projection ("heading
+   toward"), never as a promise: a centroid is not a boundary,
+   and storms turn. Rows carry their coordinates so callers
+   can test them against warning polygons. */
+function countiesInPath(lat, lon, dirDeg) {
+  const hits = [];
+  for (const c of COUNTY_CENTROIDS) {
+    const d = distanceMiles(lat, lon, c[2], c[3]);
+    if (d < 15 || d > 120) continue;
+    let diff = Math.abs(bearingDeg(lat, lon, c[2], c[3]) - dirDeg) % 360;
+    if (diff > 180) diff = 360 - diff;
+    if (diff <= 25) hits.push({ phrase: countyPhrase(c), lat: c[2], lon: c[3], d: d });
+  }
+  hits.sort((a, b) => a.d - b.d);
+  const out = [];
+  for (const h of hits) {
+    if (out.some(o => o.phrase === h.phrase)) continue;
+    out.push(h);
+    if (out.length >= 2) break;
+  }
+  return out;
+}
+
+/* The downstream-warning booster (v3.9.48, audit Part C,
+   route c): the first county in the storm's cone whose
+   centroid already sits inside ANOTHER live warning's
+   polygon — correlation, spoken as fact ("is also under a
+   warning"), distinct from the projection around it. The
+   storm's own alert is excluded (its counties are the
+   warning's own, not downstream news). */
+function warnedCountyAhead(lat, lon, dirDeg, selfFeature) {
+  try {
+    if (typeof currentFeatures === "undefined" || !currentFeatures) return null;
+    const warned = currentFeatures.filter(f => f && f !== selfFeature && f.geometry &&
+      /warning/i.test(((f.properties || {}).event) || ""));
+    if (!warned.length) return null;
+    for (const h of countiesInPath(lat, lon, dirDeg)) {
+      for (const f of warned) {
+        if (pointInGeom(h.lon, h.lat, f.geometry)) return h.phrase;
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
 /* Highways the warning names ("near Interstate 35W"). */
 function extractRoads(desc) {
   const found = [];
@@ -4827,6 +5920,23 @@ function stormDetail(desc, f) {
   if (sm.lat != null && sm.dirDeg != null) {
     const ahead = citiesInPath(sm.lat, sm.lon, sm.dirDeg);
     if (ahead.length) bits.push("tracking toward " + ahead.join(" and "));
+    // Counties ahead (v3.9.48, audit Part C): the projection
+    // names COUNTIES now, not only gazetteer cities — most
+    // warned counties contain no listed city, so rural storms
+    // used to get motion with no destination. Hedged by
+    // construction ("heading toward" — a centroid projection,
+    // never a promise), and suppressed entirely when the
+    // storm is barely moving (under ~5 mph: stationary or
+    // erratic storms have no honest heading) or has no motion
+    // source at all. The booster adds the one downstream fact
+    // that is not a projection: a county ahead that is
+    // already under its own warning.
+    if (sm.speedMph != null && sm.speedMph >= 5) {
+      const counties = countiesInPath(sm.lat, sm.lon, sm.dirDeg);
+      if (counties.length) bits.push("heading toward " + counties.map(c => c.phrase).join(" and "));
+      const warnedAhead = warnedCountyAhead(sm.lat, sm.lon, sm.dirDeg, f);
+      if (warnedAhead) bits.push(warnedAhead + " is also under a warning");
+    }
   }
   // Storm distance: for TORNADO items the distance phrase is
   // spoken only when the warned area is in the user's own state
@@ -4875,10 +5985,27 @@ function recapAlerts() {
   // (v3.9.26) — captured before noteNarrated marks them all as read.
   const recapShort = new Set(top.filter(f => lastNarratedAt.has(f.id)).map(f => f.id));
   for (const f of top) noteNarrated(f);
-  let text = "Recap. " + feats.length + " active alerts in the United States. The most severe: ";
-  text += top.map((f, i) => (i + 1) + ". " + (recapShort.has(f.id) ? buildShortAnnouncement(f.properties || {}, true) : buildAnnouncement(f.properties || {}, f))).join(" ");
-  if (feats.length > 5) text += " Plus " + (feats.length - 5) + " more alerts in the list.";
-  queueSpeech(text, 999, alertMove(feats[0], 7));
+  // v3.9.48 (audit F.5): the recap used to be ONE item built
+  // from up to five full announcements — 4,500+ characters in a
+  // single utterance, over the common 4,000-char engine input
+  // cap, where an engine can truncate silently and still
+  // report completion ("finished in full" for a report nobody
+  // heard the end of). It is now queued the way a mesoscale
+  // discussion is: a head item carrying the map move, then the
+  // announcements packed by chunkText into group-chained items
+  // under one group key, so the recap reads continuously and
+  // no single utterance approaches the cap. (The presenter's
+  // same-group continuation rule in add() is what lets the
+  // chunks join their own head at this score instead of each
+  // one re-interrupting.)
+  const recapGroup = "recap|" + Date.now();
+  queueSpeech("Recap. " + feats.length + " active alerts in the United States. The most severe: ",
+    999, alertMove(feats[0], 7), null, null, null, recapGroup);
+  const parts = top.map((f, i) => (i + 1) + ". " + (recapShort.has(f.id) ? buildShortAnnouncement(f.properties || {}, true) : buildAnnouncement(f.properties || {}, f)));
+  if (feats.length > 5) parts.push("Plus " + (feats.length - 5) + " more alerts in the list.");
+  for (const chunk of chunkText(parts.join(" "), 1100)) {
+    queueSpeech(chunk, 999, null, null, null, null, recapGroup);
+  }
 }
 
 const nextStartupClear = cycler([
@@ -6166,6 +7293,20 @@ function trafficIncidentFingerprint(inc) {
    The reason machinery is shared with the local text; the
    discovering alert rides along for the state-level context
    sentence. */
+/* A state name as SPOKEN text (v3.9.48, audit F.1): title case,
+   never a raw all-caps token. The current caller passes
+   alertStateName's output (already title case), but the text
+   builder guarantees the shape itself now — an all-caps name
+   would be shouted by the voice and misread by expandStates'
+   all-caps guard. Normal input passes through untouched. */
+function trafficStateName(stateName) {
+  if (!stateName) return stateName;
+  if (/^[A-Z][A-Z .'-]*$/.test(stateName) && /[A-Z]{3}/.test(stateName)) {
+    return stateName.toLowerCase().replace(/\b[a-z]/g, (c) => c.toUpperCase());
+  }
+  return stateName;
+}
+
 function trafficNationText(n, stateName, ctxAlert) {
   const p = n.inc.properties || {};
   let text = "Traffic hazard: " + trafficHeadline(n.inc);
@@ -6173,7 +7314,7 @@ function trafficNationText(n, stateName, ctxAlert) {
   if (roads.length) text += " on " + roads.join(" and ");
   if (p.from && p.to) text += ", from " + p.from + " to " + p.to;
   else if (p.from) text += ", near " + p.from;
-  if (stateName) text += ", in " + stateName;
+  if (stateName) text += ", in " + trafficStateName(stateName);
   const reason = trafficReasonSentence(n.inc, n.pt, ctxAlert || null);
   if (reason) text += ". " + reason;
   if (p.delay && p.delay >= 60) {
@@ -6191,7 +7332,7 @@ function trafficBannerLabel(inc, stateName) {
   let s = label.charAt(0).toUpperCase() + label.slice(1);
   const roads = ((p.roadNumbers || []).filter(Boolean)).slice(0, 2);
   if (roads.length) s += " on " + roads.join(" and ");
-  if (stateName) s += " in " + stateName;
+  if (stateName) s += " in " + trafficStateName(stateName);
   return s;
 }
 
@@ -6526,9 +7667,19 @@ function parseMdFull(text) {
 }
 
 /* Split long text into sentence-boundary chunks so urgent alerts can cut in
-   between them in the speech queue. */
+   between them in the speech queue.
+   v3.9.48 (audit B.2): the sentence regex only matches text
+   ending in terminal punctuation, so a trailing fragment — a
+   final clause the source left unpunctuated — used to be
+   discarded silently: the end of a discussion simply never
+   aired. The fragment is kept now: appended to the last chunk
+   when it fits, else carried as a final chunk of its own. */
 function chunkText(text, max) {
-  const sentences = String(text).match(/[^.!?]+[.!?]+/g) || [String(text)];
+  const str = String(text);
+  const re = /[^.!?]+[.!?]+/g;
+  const sentences = [];
+  let m, lastEnd = 0;
+  while ((m = re.exec(str))) { sentences.push(m[0]); lastEnd = re.lastIndex; }
   const chunks = [];
   let cur = "";
   for (const s of sentences) {
@@ -6536,6 +7687,13 @@ function chunkText(text, max) {
     else cur += " " + s;
   }
   if (cur.trim()) chunks.push(cur.trim());
+  const tail = str.slice(lastEnd).trim();
+  if (tail) {
+    if (chunks.length && (chunks[chunks.length - 1] + " " + tail).length <= max) {
+      chunks[chunks.length - 1] += " " + tail;
+    } else chunks.push(tail);
+  }
+  if (!chunks.length && str.trim()) chunks.push(str.trim());
   return chunks;
 }
 
@@ -6570,10 +7728,20 @@ async function fetchMesoscaleDiscussions() {
         if (parsed.areas) head += "Areas affected: " + parsed.areas + ". ";
         if (parsed.prob) head += "Probability of a watch being issued: " + parsed.prob + ". ";
         if (parsed.gust) head += "Most probable peak wind gust: " + parsed.gust + ". ";
-        queueSpeech(head.trim(), 70);
+        // v3.9.48 (audit Part A/B): the head and the body chunks
+        // are ONE discussion, queued under a shared group key.
+        // The presenter chains a group's pieces with the fast
+        // settle (so the discussion reads continuously instead
+        // of in pieces with long pauses) and admits the group
+        // whole or not at all (so the queue cap can never
+        // silently shave off its tail). Chunks are ~1,100
+        // characters now — a typical discussion is a head plus
+        // two or three chunks, not five to seven.
+        const mdGroup = "md|" + id;
+        queueSpeech(head.trim(), 70, null, null, null, null, mdGroup);
         // Then the forecaster's full write-up, in chunks.
         const body = [parsed.summary, parsed.discussion].filter(Boolean).join(" ");
-        for (const chunk of chunkText(body, 550)) queueSpeech(chunk, 70);
+        for (const chunk of chunkText(body, 1100)) queueSpeech(chunk, 70, null, null, null, null, mdGroup);
       } catch (e2) {}
     }
   } catch (e) {}
@@ -6651,10 +7819,14 @@ async function spcOutlookText() {
         "There's " + levelWord + " risk of " + headline.area + ". ";
       if (summary) {
         let s = summary;
-        if (s.length > 300) s = s.slice(0, 300) + ".";
+        // v3.9.48 (audit B.3/F.5): was a raw slice(0, 300) + "."
+        // — the same mid-phrase stapled-period cut family.
+        if (s.length > 300) {
+          s = sentenceCut(s, 300);
+          if (!/[.!?]$/.test(s)) s += ".";
+        }
         speech += s + " ";
       }
-      speech += nextAside();
       out.push(speech);
     } catch (e) {}
   }
@@ -6679,27 +7851,32 @@ function computeWIS() {
   return Math.min(999, Math.round(s));
 }
 
+/* v3.9.48 (audit Part D.2): the flavor glaze on the national
+   score ("The whole country's on its best behavior.", "All
+   hands on deck, weather-wise.", ...) is replaced with
+   straight descriptors under Justin's jokes-out order — the
+   second of the two flagged wording-policy changes. The
+   score itself, and when it speaks, are unchanged. */
 const _wisQuiet = cycler([
-  "Pretty quiet across the country right now.",
-  "Barely a blip on the national radar.",
-  "The whole country's on its best behavior.",
+  "It is quiet nationwide.",
+  "Very little severe weather is happening across the country.",
+  "Conditions are calm across the country right now.",
 ]);
 const _wisActive = cycler([
-  "Things are active out there.",
-  "There's some weather making noise around the country.",
-  "A few things popping on the national map.",
-  "A little rumble here and there.",
-  "The map's got some color on it.",
+  "Storm activity is scattered around the country.",
+  "Some severe weather is occurring around the country.",
+  "A few areas are seeing active weather.",
+  "Storms are affecting parts of the country.",
 ]);
 const _wisHeating = cycler([
-  "It's heating up nationwide.",
-  "Plenty of action on the national map right now.",
-  "The radar's earning its keep today.",
+  "Storm activity is elevated nationwide.",
+  "A lot of active weather is happening across the country.",
+  "Many areas are seeing storms right now.",
 ]);
 const _wisPopping = cycler([
-  "The whole country's lit up. Keep your eyes open.",
-  "Serious weather day nationwide. Stay sharp, y'all.",
-  "All hands on deck, weather-wise.",
+  "Storm activity is very high nationwide.",
+  "Severe weather is widespread across the country today.",
+  "This is a very active weather day nationwide.",
 ]);
 function wisFlavor(score) {
   if (score < 50) return _wisQuiet();
@@ -6747,22 +7924,28 @@ function wisText() {
 /* Random pick from a list — for varied reactions. */
 function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
 
-/* A human reaction to the report — gives it character. */
+/* A reaction to the report.
+   v3.9.48 (audit Part D.1): the joke entries ("windshield-
+   killer hail", "knock-the-trash-cans-over wind", "Hot cocoa
+   weather", ...) are removed under Justin's jokes-out order.
+   What remains is the safety content and the straight
+   observations — the flood lines and the tornado lines were
+   never jokes and are untouched. */
 function reportReaction(type, mag) {
   const t = (type || "").toLowerCase();
   const m = (mag || "").toLowerCase();
-  if (/tornado/.test(t)) return pick(["This is the real deal, folks.", "Okay, that's the one we never joke about. Take it seriously.", "That's the big one. If you're near there, shelter now."]);
-  if (/funnel/.test(t)) return pick(["That's how tornadoes get started.", "Funnel clouds are nature's way of saying 'pay attention.'"]);
+  if (/tornado/.test(t)) return pick(["This is the real deal, folks.", "That's the big one. If you're near there, shelter now."]);
+  if (/funnel/.test(t)) return pick(["That's how tornadoes get started."]);
   const inches = parseFloat(m);
-  if (/hail/.test(t) && inches >= 1.75) return pick(["That's gonna do some damage.", "That's windshield-killer hail right there.", "Ouch. That's the kind of hail that totals cars."]);
-  if (/hail/.test(t) && inches >= 1) return pick(["That's big enough to dent cars.", "Quarter-size and up — that's no joke.", "Your car just felt that one."]);
-  if (/hail/.test(t)) return pick(["Even small hail can mess up a garden.", "Small hail, big attitude."]);
-  if (/wind|gust/.test(t) && inches >= 70) return pick(["That's hurricane-force, no joke.", "Seventy-plus mile an hour wind. That's serious.", "That'll rearrange your patio furniture. Permanently."]);
-  if (/wind|gust/.test(t)) return pick(["Strong enough to knock things around.", "Hold onto your hats, literally.", "That's knock-the-trash-cans-over wind."]);
+  if (/hail/.test(t) && inches >= 1.75) return pick(["That's gonna do some damage."]);
+  if (/hail/.test(t) && inches >= 1) return pick(["That's big enough to dent cars.", "Quarter-size and up — that's no joke."]);
+  if (/hail/.test(t)) return pick(["Even small hail can mess up a garden."]);
+  if (/wind|gust/.test(t) && inches >= 70) return pick(["That's hurricane-force, no joke.", "Seventy-plus mile an hour wind. That's serious."]);
+  if (/wind|gust/.test(t)) return pick(["Strong enough to knock things around."]);
   if (/flood|flash/.test(t)) return pick(["Water is no joke, stay out of it.", "Six inches of moving water can knock you down. Respect it.", "Turn around, don't drown — ever."]);
-  if (/snow|ice|blizzard/.test(t)) return pick(["Bundle up out there.", "Hot cocoa weather. Stay home if you can.", "Drive like your grandma's in the passenger seat."]);
+  if (/snow|ice|blizzard/.test(t)) return pick(["Bundle up out there."]);
   if (/fire|smoke/.test(t)) return pick(["Stay clear of that area.", "If you smell smoke, don't wait around to investigate."]);
-  return pick(["Wild stuff.", "The spotters don't miss much.", "Good eyes on the ground right there."]);
+  return pick(["The spotters don't miss much.", "Good eyes on the ground right there."]);
 }
 
 /* Police-scanner framing when the report comes from law enforcement. */
@@ -6882,7 +8065,13 @@ function onNewStormReport(f) {
   if (reaction) text += " " + reaction;
   const roadLine = reportRoadLine(type, p.remark || "", city);
   if (roadLine) text += " " + roadLine;
-  if (text.length > 450) text = text.slice(0, 450) + ".";
+  // v3.9.48 (audit B.3/F.5): was a raw slice(0, 450) + "." —
+  // proven to cut MID-WORD ("...power l."). sentenceCut ends
+  // the report at a sentence or clause boundary instead.
+  if (text.length > 450) {
+    text = sentenceCut(text, 450);
+    if (!/[.!?]$/.test(text)) text += ".";
+  }
   // The presenter flies the radar to the report first, then tells the story.
   // v3.9.35: storm reports carry a banner payload too, in the
   // shape setThreatBanner/formatArea read (an event name plus a
