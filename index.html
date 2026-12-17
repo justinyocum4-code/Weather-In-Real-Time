@@ -961,8 +961,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.52";
-const WRT_VERSION_CODE = 110;
+const WRT_VERSION = "3.9.53";
+const WRT_VERSION_CODE = 111;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1284,7 +1284,8 @@ const pvIdMap = {}; // native utterance id -> our speaker id
    resolves late can never start playing a stale report. */
 const DEEPGRAM_KEY = "%%DEEPGRAM_KEY%%";
 const DG_MODELS = { orion: "aura-2-orion-en", zeus: "aura-2-zeus-en", athena: "aura-2-athena-en" };
-const DG_FETCH_TIMEOUT_MS = 10000; // a healthy fetch lands in ~0.2-2 s; 10 s is a hang, not a wait
+const DG_FETCH_TIMEOUT_MS = 10000; // fetch phase only (connect + response headers): a healthy fetch lands in ~0.2-2 s; 10 s is a hang, not a wait
+const DG_BLOB_TIMEOUT_MS = 10000; // v3.9.53 (audit item 6): the body — download + blob materialization — gets its OWN 10 s; the two phases used to share the fetch timer, so a fast fetch with a slow body under TV load was scored as a hang
 const DG_SPLIT_CHARS = 1400; // utterances longer than this are fetched in sentence-boundary pieces
 const DG_MAX_FAILURES = 3; // consecutive failures before the session falls back for good
 let dgFailCount = 0;
@@ -1347,13 +1348,32 @@ function dgInvalidate() {
   dgReleaseAudio();
 }
 
-function dgNoteFailure() {
+/* v3.9.53 (audit item 4): a failure now carries its REASON —
+   which phase failed, and what the service answered — because
+   the TV's Dec 16 drop was undiagnosable from Reports by
+   design: fail() knew the cause at the failure point and threw
+   it away, and failures 1-2 of a streak wrote nothing at all.
+   Now the first failure of a streak writes one entry naming
+   the reason, and the latch entry names the last reason. A
+   success (or a hand re-pick of Deepgram, item 1) starts a new
+   streak. */
+let dgLastFailReason = "";
+function dgErrName(e) {
+  try { if (e && e.name) return String(e.name); } catch (x) {}
+  return "unknown error";
+}
+function dgNoteFailure(reason) {
   dgFailCount++;
+  const r = reason || "an unknown error";
+  dgLastFailReason = r;
+  if (dgFailCount === 1) {
+    try { addReport("Voice: Deepgram failed (" + r + "), so the device voice read that report. Deepgram will be tried again with the next report."); } catch (e) {}
+  }
   if (dgFailCount >= DG_MAX_FAILURES && !dgSessionOff) {
     dgSessionOff = true;
     if (!dgFallbackReported) {
       dgFallbackReported = true;
-      try { addReport("Voice: the Deepgram voice was unavailable, so the device voice has taken over for the rest of this session."); } catch (e) {}
+      try { addReport("Voice: the Deepgram voice was unavailable, so the device voice has taken over for the rest of this session. The last failure was: " + r + "."); } catch (e) {}
     }
   }
 }
@@ -1387,12 +1407,12 @@ function dgSpeak(id, text, score) {
     dgReleaseAudio();
     try { presenter.onUtteranceDone(id); } catch (e) {}
   };
-  const fail = () => {
+  const fail = (reason) => {
     if (!live()) return;
     finished = true;
     dgLiveId = null;
     dgReleaseAudio();
-    dgNoteFailure();
+    dgNoteFailure(reason);
     // This utterance no longer ends on an exact media event —
     // clear the exact-end flag doSpeak set, so the settle floor
     // distrusts the native callback in full again.
@@ -1411,21 +1431,34 @@ function dgSpeak(id, text, score) {
       try { presenter.onUtteranceDone(id); } catch (e) {}
     }
   };
+  /* v3.9.53 (audit items 4 + 6): the fetch and the body run
+     under SEPARATE budgets, and every failure names its phase.
+     The old single 10 s timer covered connect + headers + the
+     whole resp.blob() download, so on the TV — one renderer
+     busy decoding tour tiles and radar — a healthy fetch
+     followed by a slow body was scored as a hang, three in a
+     row latched the session, and the reason was discarded.
+     Each phase now gets the full 10 s the two used to share:
+     the worst case before the device voice takes the utterance
+     is 20 s, which still lands inside the presenter's
+     reconcile bound (max(30 s, length x 100 ms + 15 s)) at
+     every utterance length, so the extra patience can never
+     trip the lost-signal safeguard by itself. */
   const playChunk = () => {
     if (!live()) return;
     if (idx >= chunks.length) { finishOk(); return; }
     const chunk = chunks[idx];
     let settled = false;
     let ctl = null;
-    const to = setTimeout(() => {
+    try { if (typeof AbortController !== "undefined") ctl = new AbortController(); } catch (e) {}
+    const fetchTo = setTimeout(() => {
       if (settled) return;
       settled = true;
       try { if (ctl && ctl.abort) ctl.abort(); } catch (e) {}
-      fail();
+      fail("the voice fetch timed out after " + Math.round(DG_FETCH_TIMEOUT_MS / 1000) + " seconds");
     }, DG_FETCH_TIMEOUT_MS);
     let fetchPromise;
     try {
-      if (typeof AbortController !== "undefined") ctl = new AbortController();
       fetchPromise = fetch("https://api.deepgram.com/v1/speak?model=" + dgModel() + "&encoding=mp3", {
         method: "POST",
         headers: { "Authorization": "Token " + DEEPGRAM_KEY, "Content-Type": "application/json" },
@@ -1433,36 +1466,66 @@ function dgSpeak(id, text, score) {
         signal: ctl ? ctl.signal : undefined
       });
     } catch (e) {
-      clearTimeout(to);
-      fail();
+      clearTimeout(fetchTo);
+      fail("the voice service could not be reached (" + dgErrName(e) + ")");
       return;
     }
     Promise.resolve(fetchPromise).then((resp) => {
       if (settled) return null;
-      if (!resp || !resp.ok) { settled = true; clearTimeout(to); fail(); return null; }
-      return resp.blob();
+      clearTimeout(fetchTo);
+      if (!resp || !resp.ok) {
+        settled = true;
+        fail("the voice service answered with error " + (resp ? resp.status : "no response"));
+        return null;
+      }
+      // Phase 2: the body. The audio download + materialization
+      // runs under its own timer, with its own reason.
+      const blobTo = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { if (ctl && ctl.abort) ctl.abort(); } catch (e) {}
+        fail("the voice audio download timed out after " + Math.round(DG_BLOB_TIMEOUT_MS / 1000) + " seconds");
+      }, DG_BLOB_TIMEOUT_MS);
+      let blobPromise;
+      try { blobPromise = resp.blob(); } catch (e) {
+        clearTimeout(blobTo);
+        settled = true;
+        fail("the voice audio download failed (" + dgErrName(e) + ")");
+        return null;
+      }
+      return Promise.resolve(blobPromise).then((blob) => {
+        clearTimeout(blobTo);
+        return blob;
+      }, (e) => {
+        clearTimeout(blobTo);
+        if (!settled) {
+          settled = true;
+          fail("the voice audio download failed (" + dgErrName(e) + ")");
+        }
+        return null;
+      });
     }).then((blob) => {
       if (settled) return;
       settled = true;
-      clearTimeout(to);
+      if (blob == null) return; // a phase above already failed this utterance
       if (!live()) return; // interrupted while fetching: discard, never play
-      if (!blob || typeof URL === "undefined" || !URL.createObjectURL) { fail(); return; }
+      if (!blob || typeof URL === "undefined" || !URL.createObjectURL) { fail("the voice audio could not be prepared for playback"); return; }
       dgReleaseAudio();
       if (!dgAudio) {
-        try { dgAudio = new Audio(); } catch (e) { fail(); return; }
+        try { dgAudio = new Audio(); } catch (e) { fail("the voice audio player could not start"); return; }
       }
-      try { dgBlobUrl = URL.createObjectURL(blob); } catch (e) { fail(); return; }
+      try { dgBlobUrl = URL.createObjectURL(blob); } catch (e) { fail("the voice audio could not be prepared for playback"); return; }
       dgAudio.onended = () => { idx++; playChunk(); };
-      dgAudio.onerror = () => { fail(); };
+      dgAudio.onerror = () => { fail("the voice audio failed to play"); };
       dgAudio.src = dgBlobUrl;
       let playResult = null;
-      try { playResult = dgAudio.play(); } catch (e) { fail(); return; }
-      if (playResult && typeof playResult.catch === "function") playResult.catch(() => { fail(); });
-    }).catch(() => {
+      try { playResult = dgAudio.play(); } catch (e) { fail("the voice audio failed to play"); return; }
+      if (playResult && typeof playResult.catch === "function") playResult.catch((e) => { fail("the voice audio was refused (" + dgErrName(e) + ")"); });
+    }).catch((e) => {
       if (settled) return;
       settled = true;
-      clearTimeout(to);
-      fail();
+      clearTimeout(fetchTo);
+      fail("the voice service could not be reached (" + dgErrName(e) + ")");
     });
   };
   playChunk();
@@ -2757,6 +2820,45 @@ function fetchWithTimeout(url, ms) {
   return fetch(url, { signal: ctl.signal }).finally(() => clearTimeout(to));
 }
 
+/* v3.9.53 (audit item 7): one deadline across the WHOLE page
+   fetch — headers AND body. fetchWithTimeout's timer clears
+   the moment the fetch promise settles (at headers), so a body
+   that stalled mid-download left the caller's await r.json()
+   pending forever; on the TV that wedged the boot walk — and
+   the loading line that retires with it — for minutes at a
+   time, repeatably. Here the AbortController stays armed until
+   the JSON is in hand, so a stall in either phase fails the
+   page into the caller's existing error handling, at the same
+   15 s ceiling every other feed fetch uses. */
+async function fetchFeedPage(url, ms) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => { try { ctl.abort(); } catch (e) {} }, ms || 15000);
+  try {
+    const r = await fetch(url, { signal: ctl.signal });
+    if (!r.ok) return { ok: false, status: r.status, data: null };
+    const data = await r.json();
+    return { ok: true, status: r.status, data };
+  } finally {
+    clearTimeout(to);
+  }
+}
+
+/* v3.9.53 (audit item 7): the same body bound for the feeds
+   that fetch through fetchWithTimeout (storm cells, storm
+   reports, the radar fallback) — their header fetch was capped
+   but the body read was not. The download itself is not
+   cancelled (that controller is out of reach here), but the
+   await can no longer wedge a poll: at the ceiling the read
+   loses the race and the caller's catch treats it exactly like
+   a failed fetch. */
+function jsonBodyWithTimeout(r, ms) {
+  let to = null;
+  const ceiling = new Promise((resolve, reject) => {
+    to = setTimeout(() => reject(new Error("the reply took too long to arrive")), ms || 15000);
+  });
+  return Promise.race([r.json(), ceiling]).finally(() => clearTimeout(to));
+}
+
 function repeatLast() {
   if (voice.lastSpoken) {
     presenter.clear();
@@ -3179,7 +3281,7 @@ async function loadStormCells() {
     // ceiling as every other feed now.
     const r = await fetchWithTimeout("https://mesonet.agron.iastate.edu/geojson/nexrad_attr.py", 15000);
     if (!r.ok) return;
-    const data = await r.json();
+    const data = await jsonBodyWithTimeout(r, 15000); // v3.9.53: body read bounded too (item 7)
     const feats = data.features || [];
     if (stormCellLayer) { try { map.removeLayer(stormCellLayer); } catch (e) {} }
     stormCellLayer = L.layerGroup();
@@ -3462,7 +3564,7 @@ async function loadRadarNow() {
     // Fallback: RainViewer, if the IEM tiles are unreachable.
     try {
       const r = await fetchWithTimeout("https://api.rainviewer.com/public/weather-maps.json", 15000);
-      const data = await r.json();
+      const data = await jsonBodyWithTimeout(r, 15000); // v3.9.53: body read bounded too (item 7)
       const past = data.radar && data.radar.past;
       if (!past || !past.length) return;
       // RainViewer's feed currently returns no forecast/nowcast frames
@@ -3991,7 +4093,11 @@ function cancelCurrentFlight() {
    here), "still loading, N pictures outstanding" with the count
    of its unloaded tiles, or "painted". With the zoom caps lifted
    the first state should never appear again; if a future layer
-   regresses, the entry convicts it by name. */
+   regresses, the entry convicts it by name. (v3.9.53: the
+   count itself was fiction until now — it tested
+   loaded === false, a value the vendored Leaflet never
+   assigns: a pending tile's loaded is undefined, a finished
+   one is a timestamp. The count is !loaded.) */
 function layerPaintReport(flight) {
   try {
     const z = map ? map.getZoom() : (flight ? flight.zoom : 0);
@@ -4004,7 +4110,7 @@ function layerPaintReport(flight) {
       let n = 0;
       try {
         const tiles = layer._tiles || {};
-        for (const k in tiles) { if (tiles[k] && tiles[k].loaded === false) n++; }
+        for (const k in tiles) { if (tiles[k] && !tiles[k].loaded) n++; }
       } catch (e) {}
       return name + ": still loading, " + n + " pictures outstanding";
     };
@@ -7139,6 +7245,21 @@ let bootOpeningQueued = false;
 let bootFeedReadyAt = 0;
 let bootOpeningQueuedAt = 0;
 let tourStartLogged = false;
+/* v3.9.53 (audit item 5): the boot walk reports itself if it
+   is still running 30 s in — one entry per boot, naming the
+   page it is on — so a "stuck on loading" report carries its
+   own evidence instead of a blank. */
+const BOOT_WALK_SLOW_MS = 30000;
+let bootWalkPage = 0;
+let bootWalkSlowLogged = false;
+/* v3.9.53 (audit item 2): retire the boot loading line. Called
+   when page 1 of the first walk has been processed (the app is
+   demonstrably working, whatever the screen still says) and
+   again at the end of the first poll as the backstop for the
+   error paths — the line must never be a permanent dead end. */
+function retireBootLoading() {
+  try { const bl = document.getElementById("boot-loading"); if (bl) bl.hidden = true; } catch (e) {}
+}
 function flushDeferredBootRenders() {
   if (!bootRendersDeferred) return;
   bootRendersDeferred = false;
@@ -7170,7 +7291,18 @@ async function pollAlerts() {
   // renders). A later-page failure still degrades to the partial
   // feed; a first-page failure is still the offline path.
   const bootPoll = !firstAlertPollDone && !bootOpeningQueued;
-  if (bootPoll) { firstWalkInProgress = true; bootRendersDeferred = true; }
+  let bootWalkSlowTimer = null;
+  if (bootPoll) {
+    firstWalkInProgress = true; bootRendersDeferred = true;
+    // v3.9.53 (item 5): one slow-walk entry if this walk is
+    // still running 30 s in, naming the page it has reached.
+    bootWalkPage = 1;
+    bootWalkSlowTimer = setTimeout(() => {
+      if (!firstWalkInProgress || bootWalkSlowLogged) return;
+      bootWalkSlowLogged = true;
+      try { addReport("App: the first weather download is taking a long time — still on page " + bootWalkPage + " of the alert feed after 30 seconds. The app will keep trying."); } catch (e) {}
+    }, BOOT_WALK_SLOW_MS);
+  }
   try {
     // Follow data.pagination.next to the end of the feed. The
     // old single fetch only ever saw page 1, and which alerts
@@ -7186,12 +7318,18 @@ async function pollAlerts() {
     let page = 0;
     let streamed = false;
     while (nextUrl && page < ALERT_FEED_MAX_PAGES) {
-      const r = await fetchWithTimeout(nextUrl, 15000);
-      if (!r.ok) {
+      if (bootPoll) bootWalkPage = page + 1;
+      // v3.9.53 (item 7): one 15 s deadline covers the headers
+      // AND the body (fetchFeedPage). The old split — a capped
+      // fetch, then an uncapped await r.json() — left the body
+      // read as the one gate that could hold the boot, and the
+      // loading line with it, for minutes.
+      const res = await fetchFeedPage(nextUrl, 15000);
+      if (!res.ok) {
         if (page === 0) throw new Error("bad status");
         break;
       }
-      const data = await r.json();
+      const data = res.data;
       for (const f of (data.features || [])) {
         // The feed can shift mid-walk; an alert straddling a
         // page boundary is kept once.
@@ -7213,6 +7351,11 @@ async function pollAlerts() {
           // (timing audit S1/S2), and the deferred first-poll
           // renders flush right behind it (S4).
           queueBootOpening();
+          // v3.9.53 (item 2): the loading line retires HERE,
+          // with the first page — it used to wait for the whole
+          // walk, so the screen claimed "loading" for minutes
+          // while the app was already narrating.
+          retireBootLoading();
           flushDeferredBootRenders();
         } else if (pollRenderChanged && !bootRendersDeferred) {
           drawAlertPolygons(currentFeatures);
@@ -7233,10 +7376,16 @@ async function pollAlerts() {
   } catch (e) {
     document.getElementById("alert-count").textContent = "feed offline";
   }
-  if (bootPoll) { firstWalkInProgress = false; bootRendersDeferred = false; }
+  if (bootPoll) {
+    firstWalkInProgress = false; bootRendersDeferred = false;
+    if (bootWalkSlowTimer) { clearTimeout(bootWalkSlowTimer); bootWalkSlowTimer = null; }
+  }
   // v3.9.44 (B2): the first poll — success or failure — retires
   // the boot loading line; the pill already carries the outcome.
-  try { const bl = document.getElementById("boot-loading"); if (bl) bl.hidden = true; } catch (e) {}
+  // v3.9.53 (item 2): this call is now the BACKSTOP — the line
+  // normally retires with page 1, far above; a first-page error
+  // still lands here, so the screen can never be a dead end.
+  retireBootLoading();
   // Storm reports (spotters, law enforcement, emergency management) — separate feed.
   pollStormReports();
 }
@@ -7329,7 +7478,7 @@ async function pollStormReports() {
     // plus late-filed reports.
     const r = await fetchWithTimeout("https://mesonet.agron.iastate.edu/geojson/lsr.py?hours=3", 15000);
     if (!r.ok) return;
-    const data = await r.json();
+    const data = await jsonBodyWithTimeout(r, 15000); // v3.9.53: body read bounded too (item 7)
     const feats = data.features || [];
     currentLsrs = feats;
     // v3.9.27: same diffing as the alerts — skip the icon rebuild and the
@@ -9500,6 +9649,17 @@ function syncVoiceEngineToggle() {
 }
 document.getElementById("tgl-voice-engine").addEventListener("click", () => {
   const next = voiceEngineSetting() === "deepgram" ? "device" : "deepgram";
+  // v3.9.53 (audit item 1): a hand re-pick of Deepgram RE-ARMS
+  // it — the session failure state clears, or the toggle
+  // provably could not revive a latched engine (the Dec 16 TV
+  // drop: the setting was flipped off and on and the give-up
+  // survived both flips, because nothing here touched it).
+  // Selecting the device voice needs no reset.
+  if (next === "deepgram") {
+    dgFailCount = 0;
+    dgSessionOff = false;
+    dgFallbackReported = false;
+  }
   store.set("voiceEngine", next);
   syncVoiceEngineToggle();
   syncDgVoiceToggle();
@@ -9805,7 +9965,8 @@ function tickClock() {
    (queued through the presenter before the first poll, so the
    silence is announced instead of unexplained), B2's loading
    state (the markup's pill and #boot-loading line, retired by
-   the first poll), and this section's B5 record — one Reports
+   the first poll — since v3.9.53, the moment its first page
+   lands), and this section's B5 record — one Reports
    entry at the session's first utterance, stamping when the
    shell first painted, when the voice engine reported ready,
    and when the first report was handed to it. The presenter's
