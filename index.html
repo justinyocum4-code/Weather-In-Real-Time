@@ -953,8 +953,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.60";
-const WRT_VERSION_CODE = 118;
+const WRT_VERSION = "3.9.61";
+const WRT_VERSION_CODE = 119;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -9398,18 +9398,26 @@ function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
    report becomes a catchphrase. Unmatched reports now end
    with the report itself; the one caller appends a
    reaction only when one is returned. The specific safety
-   branches above are untouched. */
+   branches above are untouched.
+   v3.9.61: the four SINGLE-LINE branches are removed, at
+   Justin's order (his choice: remove all the reaction
+   closers, keep the rotating safety lines). Funnel
+   clouds, the largest hail, small hail, and sub-70 wind
+   each had exactly one closer, so it landed word for
+   word on every such report; those types now fall
+   through to the null default and end with the report
+   itself. Every branch that rotates between two or
+   more lines stays exactly as it was; the kept hail
+   branch carries the deleted branch's upper bound, so
+   the largest hail falls through to the null default
+   instead of inheriting the quarter-hail lines. */
 function reportReaction(type, mag) {
   const t = (type || "").toLowerCase();
   const m = (mag || "").toLowerCase();
   if (/tornado/.test(t)) return pick(["This is the real deal, folks.", "That's the big one. If you're near there, shelter now."]);
-  if (/funnel/.test(t)) return pick(["That's how tornadoes get started."]);
   const inches = parseFloat(m);
-  if (/hail/.test(t) && inches >= 1.75) return pick(["That's gonna do some damage."]);
-  if (/hail/.test(t) && inches >= 1) return pick(["That's big enough to dent cars.", "Quarter-size and up — that's no joke."]);
-  if (/hail/.test(t)) return pick(["Even small hail can mess up a garden."]);
+  if (/hail/.test(t) && inches >= 1 && inches < 1.75) return pick(["That's big enough to dent cars.", "Quarter-size and up — that's no joke."]);
   if (/wind|gust/.test(t) && inches >= 70) return pick(["That's hurricane-force, no joke.", "Seventy-plus mile an hour wind. That's serious."]);
-  if (/wind|gust/.test(t)) return pick(["Strong enough to knock things around."]);
   if (/flood|flash/.test(t)) return pick(["Water is no joke, stay out of it.", "Six inches of moving water can knock you down. Respect it.", "Turn around, don't drown — ever."]);
   if (/fire|smoke/.test(t)) return pick(["Stay clear of that area.", "If you smell smoke, don't wait around to investigate."]);
   return null;
