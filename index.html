@@ -888,11 +888,11 @@ svg.leaflet-image-layer.leaflet-interactive path {
     </div>
     <div class="setting-row">
       <span>Voice (device voice or Deepgram)</span>
-      <button type="button" class="toggle" id="tgl-voice-engine" aria-pressed="false" style="min-width:140px;">Device</button>
+      <button type="button" class="toggle" id="tgl-voice-engine" aria-pressed="true" style="min-width:140px;">Deepgram</button>
     </div>
     <div class="setting-row">
       <span>Deepgram voice</span>
-      <button type="button" class="toggle" id="tgl-dg-voice" aria-pressed="false" style="min-width:140px;">Orion</button>
+      <button type="button" class="toggle" id="tgl-dg-voice" aria-pressed="true" style="min-width:140px;">Orion</button>
     </div>
     <div class="setting-row">
       <span>Quiet hours (10pm–7am, major warnings only)</span>
@@ -961,8 +961,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.51";
-const WRT_VERSION_CODE = 109;
+const WRT_VERSION = "3.9.52";
+const WRT_VERSION_CODE = 110;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1304,7 +1304,7 @@ function dgKeyPresent() {
 function voiceEngineSetting() {
   try {
     if (typeof store !== "undefined" && store.get) {
-      return store.get("voiceEngine", "device") === "deepgram" ? "deepgram" : "device";
+      return store.get("voiceEngine", "deepgram") === "deepgram" ? "deepgram" : "device";
     }
   } catch (e) {}
   return "device";
@@ -9485,7 +9485,8 @@ document.getElementById("tgl-music").addEventListener("click", () => {
 
 /* Deepgram meantime voice (v3.9.51): the engine choice and the
    Deepgram voice choice, persisted through the store like every
-   other setting. The engine defaults to the device voice; the
+   other setting. The engine defaults to Deepgram (v3.9.52; it
+   defaulted to the device voice through v3.9.51); the
    Deepgram voice row cycles Orion / Zeus / Athena and only
    matters while the Deepgram engine is selected. Switching the
    engine writes one Reports entry (the session-fallback entry
