@@ -961,8 +961,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.54";
-const WRT_VERSION_CODE = 112;
+const WRT_VERSION = "3.9.55";
+const WRT_VERSION_CODE = 113;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1306,6 +1306,45 @@ const DEEPGRAM_KEY = "%%DEEPGRAM_KEY%%";
 const DG_MODELS = { orion: "aura-2-orion-en", zeus: "aura-2-zeus-en", athena: "aura-2-athena-en" };
 const DG_FETCH_TIMEOUT_MS = 10000; // fetch phase only (connect + response headers): a healthy fetch lands in ~0.2-2 s; 10 s is a hang, not a wait
 const DG_BLOB_TIMEOUT_MS = 10000; // v3.9.53 (audit item 6): the body — download + blob materialization — gets its OWN 10 s; the two phases used to share the fetch timer, so a fast fetch with a slow body under TV load was scored as a hang
+/* v3.9.55 (items 4+5): the retry and the startup grace. The
+   retry re-runs a stalled or broken DOWNLOAD once, immediately,
+   with fresh budgets of its own (10 s per phase — the standard
+   budgets above). The grace widens the FIRST attempt's budgets
+   to 15 s per phase during the first 60 s after this page
+   loaded: both of the phone's v3.9.54 skips were 10 s download
+   timeouts inside the boot minute, when the WebView is also
+   parsing the page, building the map and walking the first
+   alert pages. Bound math: the worst pre-playback stack inside
+   the grace window is 15 s (grace fetch timeout) + 20 s (the
+   retry's two phases) = 35 s. The reconcile safeguard's first
+   look comes at max(30 s, len x 100 ms + 15 s) — for a short
+   report that can land mid-retry, which is exactly why item 7
+   makes the safeguard judge a Deepgram utterance by its STATE
+   (still fetching / downloading / playing) and re-arm instead
+   of resolving; the absolute cap behind it (max(45 s,
+   len x 800 ms)) still bounds the whole attempt. After the
+   grace window the stack is 10 + 20 = 30 s. DG_BOOT_T0 is
+   stamped HERE, with the voice constants — not in the Boot
+   section — so the window is measured from the moment the
+   voice machinery exists. */
+const DG_RETRY_TIMEOUT_MS = 10000; // per phase, for the one retry
+const DG_GRACE_FETCH_MS = 15000;
+const DG_GRACE_BLOB_MS = 15000;
+const DG_GRACE_WINDOW_MS = 60000;
+const DG_BOOT_T0 = Date.now();
+/* v3.9.55 (items 7 + 11a): where the live Deepgram utterance
+   stands — "" when none is in flight, else "fetch" (waiting on
+   the speak request), "download" (waiting on the audio body)
+   or "playing". reconcileUtterance reads it to judge liveness;
+   the lost-signal entry names it. Only the LIVE path writes it
+   (the item-6 prefetch deliberately does not). */
+let dgPhase = "";
+/* v3.9.55 (item 6): the gate-time audio prefetch — a single
+   slot holding chunk blobs fetched while the map flies, keyed
+   by the exact utterance text. dgSpeak consumes and clears
+   it; a prefetch that fails leaves no slot, and dgSpeak simply
+   fetches for itself, exactly as before. */
+let dgAudioCache = null;
 const DG_SPLIT_CHARS = 1400; // utterances longer than this are fetched in sentence-boundary pieces
 const DG_MAX_FAILURES = 3; // v3.9.51–53: consecutive failures before the session fell back for good — v3.9.54 has no latch; kept as the record of the old threshold
 let dgFailCount = 0; // consecutive-failure streak — in v3.9.54 pure logging state (the streak's first failure writes one Reports entry; a success resets it)
@@ -1370,6 +1409,10 @@ function dgReleaseAudio() {
 function dgInvalidate() {
   dgToken++;
   dgLiveId = null;
+  // v3.9.55: the phase and any prefetched audio die with the
+  // utterance — a later report must never inherit either.
+  dgPhase = "";
+  dgAudioCache = null;
   dgReleaseAudio();
 }
 
@@ -1419,6 +1462,172 @@ function noteNoVoiceKey() {
   try { addReport("Voice: this build has no Deepgram key in it, so it has no voice — reports are still gathered and shown, they just cannot be read aloud."); } catch (e) {}
 }
 
+/* v3.9.55 (item 5): the budgets for a first attempt right
+   now — the grace pair inside the startup window, the
+   standard pair after it. */
+function dgBudgets() {
+  if (Date.now() - DG_BOOT_T0 < DG_GRACE_WINDOW_MS) {
+    return { fetchMs: DG_GRACE_FETCH_MS, blobMs: DG_GRACE_BLOB_MS };
+  }
+  return { fetchMs: DG_FETCH_TIMEOUT_MS, blobMs: DG_BLOB_TIMEOUT_MS };
+}
+
+/* v3.9.55 (items 4+5): one chunk's audio acquisition — the
+   fetch phase and the body phase under SEPARATE budgets (the
+   v3.9.53 split, preserved), resolving with the blob and
+   rejecting with an Error whose message IS the spoken-form
+   reason the failure entry has always carried. A rejection
+   from a phase that can stall or break mid-transfer (either
+   timeout, or a body that fails) is tagged retryable: the
+   caller re-runs the whole acquisition once (item 4). A
+   definitive answer from the service (an HTTP error) or a
+   request that never reached it is NOT retried — it would
+   fail identically, and a hard-down service must not see
+   double traffic for every report. trackPhase is true only
+   for the live utterance's own acquisition; the item-6
+   prefetch passes false so it never impersonates the live
+   utterance's state. */
+function dgFetchChunkAudio(chunk, budgets, trackPhase) {
+  return new Promise((resolve, reject) => {
+    let ctl = null;
+    try { if (typeof AbortController !== "undefined") ctl = new AbortController(); } catch (e) {}
+    if (trackPhase) dgPhase = "fetch";
+    const fetchTo = setTimeout(() => {
+      try { if (ctl && ctl.abort) ctl.abort(); } catch (e) {}
+      const err = new Error("the voice fetch timed out after " + Math.round(budgets.fetchMs / 1000) + " seconds");
+      err.retryable = true;
+      reject(err);
+    }, budgets.fetchMs);
+    let fetchPromise;
+    try {
+      fetchPromise = fetch("https://api.deepgram.com/v1/speak?model=" + dgModel() + "&encoding=mp3", {
+        method: "POST",
+        headers: { "Authorization": "Token " + DEEPGRAM_KEY, "Content-Type": "application/json" },
+        body: JSON.stringify({ text: chunk }),
+        signal: ctl ? ctl.signal : undefined
+      });
+    } catch (e) {
+      clearTimeout(fetchTo);
+      reject(new Error("the voice service could not be reached (" + dgErrName(e) + ")"));
+      return;
+    }
+    Promise.resolve(fetchPromise).then((resp) => {
+      clearTimeout(fetchTo);
+      if (!resp || !resp.ok) {
+        reject(new Error("the voice service answered with error " + (resp ? resp.status : "no response")));
+        return;
+      }
+      if (trackPhase) dgPhase = "download";
+      const blobTo = setTimeout(() => {
+        try { if (ctl && ctl.abort) ctl.abort(); } catch (e) {}
+        const err = new Error("the voice audio download timed out after " + Math.round(budgets.blobMs / 1000) + " seconds");
+        err.retryable = true;
+        reject(err);
+      }, budgets.blobMs);
+      let blobPromise;
+      try { blobPromise = resp.blob(); } catch (e) {
+        clearTimeout(blobTo);
+        const err = new Error("the voice audio download failed (" + dgErrName(e) + ")");
+        err.retryable = true;
+        reject(err);
+        return;
+      }
+      Promise.resolve(blobPromise).then((blob) => {
+        clearTimeout(blobTo);
+        resolve(blob);
+      }, (e) => {
+        clearTimeout(blobTo);
+        const err = new Error("the voice audio download failed (" + dgErrName(e) + ")");
+        err.retryable = true;
+        reject(err);
+      });
+    }, (e) => {
+      clearTimeout(fetchTo);
+      reject(new Error("the voice service could not be reached (" + dgErrName(e) + ")"));
+    });
+  });
+}
+
+/* v3.9.55 (item 6): voice-first sequencing. The boot line
+   already speaks first by construction (it is queued before
+   the map exists), and the opening summary has no gate — the
+   utterance whose Deepgram fetch used to wait was the first
+   LOCATED report: its fetch began only after the boot
+   pre-flight and tile wait settled, seconds into the report's
+   turn, straight into the contention that made downloads time
+   out. The presenter's gate now calls this the moment a gated
+   item is taken: the chunk fetches run DURING the flight, so
+   by the time the gate settles the audio is in hand (or the
+   failure already known) and dgSpeak plays from the slot
+   instead of fetching. Failures are silent here — a missing
+   or partial slot just means dgSpeak fetches for itself,
+   with its retry, exactly as before. */
+function dgPrefetchAudio(text) {
+  try {
+    if (!dgShouldTry() || !text) return;
+    if (dgAudioCache && dgAudioCache.text === text &&
+        Date.now() - dgAudioCache.at < 120000) return;
+    let chunks = [text];
+    if (text.length > DG_SPLIT_CHARS && typeof chunkText === "function") {
+      try {
+        const c = chunkText(text, DG_SPLIT_CHARS);
+        if (c && c.length) chunks = c;
+      } catch (e) {}
+    }
+    const budgets = dgBudgets();
+    const slot = { text: text, chunks: [], at: Date.now() };
+    dgAudioCache = slot;
+    (async () => {
+      try {
+        for (let i = 0; i < chunks.length; i++) {
+          if (dgAudioCache !== slot) return; // consumed or superseded
+          slot.chunks[i] = await dgFetchChunkAudio(chunks[i], budgets, false);
+        }
+      } catch (e) {
+        if (dgAudioCache === slot) dgAudioCache = null;
+      }
+    })();
+  } catch (e) {}
+}
+
+/* v3.9.55 (item 7): is the Deepgram utterance for id genuinely
+   in flight — acquiring its audio, or the element audibly
+   playing it? This, not the native engine's isSpeaking, is
+   the liveness reconcileUtterance judges for a Deepgram
+   utterance. An element that exists but is paused or ended
+   with its finish event never delivered is NOT in flight:
+   the safeguard resolves it (and item 9 invalidates it). */
+function dgUtteranceInFlight(id) {
+  if (dgLiveId !== id) return false;
+  if (dgPhase === "fetch" || dgPhase === "download") return true;
+  if (dgPhase === "playing" && dgAudio) {
+    try { return !dgAudio.paused && !dgAudio.ended; } catch (e) { return false; }
+  }
+  return false;
+}
+
+/* v3.9.55 (item 11a): where a Deepgram utterance stands, in
+   plain words, for the lost-signal entry — the Dec 16 TV
+   entries could not say whether the good voice was still
+   fetching, downloading, playing, or gone. Read BEFORE any
+   invalidation: afterwards the state is wiped by design. */
+function dgStateDescription(id) {
+  if (dgLiveId !== id) return "The good voice was not working on this report anymore.";
+  if (dgPhase === "fetch") return "The good voice was still fetching its audio.";
+  if (dgPhase === "download") return "The good voice was still downloading its audio.";
+  if (dgPhase === "playing") {
+    let extra = "";
+    try {
+      if (dgAudio && isFinite(dgAudio.currentTime) && isFinite(dgAudio.duration) && dgAudio.duration > 0) {
+        extra = " (" + Math.round(dgAudio.currentTime) + " seconds in, of " + Math.round(dgAudio.duration) +
+          " seconds" + (dgAudio.paused ? ", paused" : "") + ")";
+      } else if (dgAudio && dgAudio.paused) extra = " (paused)";
+    } catch (e) {}
+    return "The good voice audio was playing" + extra + ".";
+  }
+  return "The good voice was between steps.";
+}
+
 /* Speak one utterance through Deepgram under the page speaker
    id the presenter already issued. Long utterances are split
    at sentence boundaries (chunkText, the same splitter the
@@ -1439,20 +1648,41 @@ function dgSpeak(id, text, score) {
       if (c && c.length) chunks = c;
     } catch (e) {}
   }
+  /* v3.9.55 (item 6): the gate-time prefetch, if it fetched
+     this exact text, hands its chunk blobs over — playback
+     then starts the moment the gate settles instead of after
+     a fresh download. A chunk the prefetch had not reached
+     (or a slot from a failed prefetch, which leaves none) is
+     fetched here as always. */
+  let cachedChunks = null;
+  if (dgAudioCache && dgAudioCache.text === text) {
+    cachedChunks = dgAudioCache.chunks;
+    dgAudioCache = null;
+  }
   let idx = 0;
   let finished = false;
+  let playTimer = null; // v3.9.55 (item 8): the playback watchdog
+  const clearPlayTimer = () => { if (playTimer) { clearTimeout(playTimer); playTimer = null; } };
   const live = () => !finished && token === dgToken && dgLiveId === id;
   const finishOk = () => {
     if (!live()) return;
     finished = true;
+    clearPlayTimer();
+    dgPhase = "";
     dgFailCount = 0; // a success resets the consecutive-failure count
     dgLiveId = null;
     dgReleaseAudio();
+    // v3.9.55 (item 11c): the boot record learns how the first
+    // utterance resolved (guarded: the boot section is not
+    // part of every extract the narration core runs in).
+    try { noteFirstUtteranceResolution(id, "the good voice (Deepgram — " + dgVoiceLabel() + ") read it in full"); } catch (e) {}
     try { presenter.onUtteranceDone(id); } catch (e) {}
   };
   const fail = (reason) => {
     if (!live()) return;
     finished = true;
+    clearPlayTimer();
+    dgPhase = "";
     dgLiveId = null;
     dgReleaseAudio();
     dgNoteFailure(reason);
@@ -1471,86 +1701,33 @@ function dgSpeak(id, text, score) {
     // settle floor's short exact-end guard is the right
     // treatment: the skip costs about a second of settle,
     // not the full per-character floor.
+    try { noteFirstUtteranceResolution(id, "the good voice (Deepgram — " + dgVoiceLabel() + ") could not read it, so it was skipped (" + reason + ")"); } catch (e) {}
     try { presenter.onUtteranceDone(id); } catch (e) {}
   };
-  /* v3.9.53 (audit items 4 + 6): the fetch and the body run
-     under SEPARATE budgets, and every failure names its phase.
-     The old single 10 s timer covered connect + headers + the
-     whole resp.blob() download, so on the TV — one renderer
-     busy decoding tour tiles and radar — a healthy fetch
-     followed by a slow body was scored as a hang, three in a
-     row latched the session, and the reason was discarded.
-     Each phase now gets the full 10 s the two used to share:
-     the worst case before the utterance resolves (v3.9.54:
-     is skipped; v3.9.53: fell back to the device voice)
-     is 20 s, which still lands inside the presenter's
-     reconcile bound (max(30 s, length x 100 ms + 15 s)) at
-     every utterance length, so the extra patience can never
-     trip the lost-signal safeguard by itself. */
+  /* v3.9.55 (items 4+5): acquisition runs through
+     dgFetchChunkAudio — the v3.9.53 phase split, with the
+     budgets now chosen per attempt: the startup grace pair
+     inside the first minute, the standard pair after, and
+     ONE immediate retry (fresh 10 s budgets) when a download
+     stalls or breaks. The skip, when it comes, carries the
+     FINAL attempt's reason. Interruption still wins over
+     everything: every step re-checks live(), and ttsStop's
+     dgInvalidate kills the token, so a retry in flight when
+     the report is cut can never play stale audio. */
   const playChunk = () => {
     if (!live()) return;
     if (idx >= chunks.length) { finishOk(); return; }
     const chunk = chunks[idx];
-    let settled = false;
-    let ctl = null;
-    try { if (typeof AbortController !== "undefined") ctl = new AbortController(); } catch (e) {}
-    const fetchTo = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try { if (ctl && ctl.abort) ctl.abort(); } catch (e) {}
-      fail("the voice fetch timed out after " + Math.round(DG_FETCH_TIMEOUT_MS / 1000) + " seconds");
-    }, DG_FETCH_TIMEOUT_MS);
-    let fetchPromise;
-    try {
-      fetchPromise = fetch("https://api.deepgram.com/v1/speak?model=" + dgModel() + "&encoding=mp3", {
-        method: "POST",
-        headers: { "Authorization": "Token " + DEEPGRAM_KEY, "Content-Type": "application/json" },
-        body: JSON.stringify({ text: chunk }),
-        signal: ctl ? ctl.signal : undefined
-      });
-    } catch (e) {
-      clearTimeout(fetchTo);
-      fail("the voice service could not be reached (" + dgErrName(e) + ")");
-      return;
-    }
-    Promise.resolve(fetchPromise).then((resp) => {
-      if (settled) return null;
-      clearTimeout(fetchTo);
-      if (!resp || !resp.ok) {
-        settled = true;
-        fail("the voice service answered with error " + (resp ? resp.status : "no response"));
-        return null;
-      }
-      // Phase 2: the body. The audio download + materialization
-      // runs under its own timer, with its own reason.
-      const blobTo = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try { if (ctl && ctl.abort) ctl.abort(); } catch (e) {}
-        fail("the voice audio download timed out after " + Math.round(DG_BLOB_TIMEOUT_MS / 1000) + " seconds");
-      }, DG_BLOB_TIMEOUT_MS);
-      let blobPromise;
-      try { blobPromise = resp.blob(); } catch (e) {
-        clearTimeout(blobTo);
-        settled = true;
-        fail("the voice audio download failed (" + dgErrName(e) + ")");
-        return null;
-      }
-      return Promise.resolve(blobPromise).then((blob) => {
-        clearTimeout(blobTo);
-        return blob;
-      }, (e) => {
-        clearTimeout(blobTo);
-        if (!settled) {
-          settled = true;
-          fail("the voice audio download failed (" + dgErrName(e) + ")");
-        }
-        return null;
-      });
-    }).then((blob) => {
-      if (settled) return;
-      settled = true;
-      if (blob == null) return; // a phase above already failed this utterance
+    const fromCache = cachedChunks && cachedChunks[idx] ? cachedChunks[idx] : null;
+    const acquire = fromCache ? Promise.resolve(fromCache)
+      : dgFetchChunkAudio(chunk, dgBudgets(), true).catch((e1) => {
+          if (!live()) throw e1;
+          if (e1 && e1.retryable) {
+            return dgFetchChunkAudio(chunk, { fetchMs: DG_RETRY_TIMEOUT_MS, blobMs: DG_RETRY_TIMEOUT_MS }, true);
+          }
+          throw e1;
+        });
+    acquire.then((blob) => {
       if (!live()) return; // interrupted while fetching: discard, never play
       if (!blob || typeof URL === "undefined" || !URL.createObjectURL) { fail("the voice audio could not be prepared for playback"); return; }
       dgReleaseAudio();
@@ -1558,21 +1735,41 @@ function dgSpeak(id, text, score) {
         try { dgAudio = new Audio(); } catch (e) { fail("the voice audio player could not start"); return; }
       }
       try { dgBlobUrl = URL.createObjectURL(blob); } catch (e) { fail("the voice audio could not be prepared for playback"); return; }
-      dgAudio.onended = () => { idx++; playChunk(); };
+      dgPhase = "playing";
+      dgAudio.onended = () => { clearPlayTimer(); idx++; playChunk(); };
       dgAudio.onerror = () => { fail("the voice audio failed to play"); };
       dgAudio.src = dgBlobUrl;
+      /* v3.9.55 (item 8): the playback phase gets a budget of
+         its own. Every other phase had a timer; playback had
+         none — an element that starts and then stalls (or
+         never raises "ended" for a blob MP3 on the TV media
+         stack, the lost-signal audit's prime suspect) left
+         the utterance to the reconcile safeguard's wall
+         clock. The bound is generous — Deepgram delivers at
+         roughly 66 ms per character, so 150 ms per character
+         plus 10 s of start-up slack is more than double the
+         expected play time, floored at 8 s — and its expiry
+         resolves through the same skip path with its own
+         named reason. */
+      clearPlayTimer();
+      playTimer = setTimeout(() => {
+        playTimer = null;
+        fail("the voice audio started but never finished");
+      }, Math.max(8000, Math.round(chunk.length * 150) + 10000));
       let playResult = null;
       try { playResult = dgAudio.play(); } catch (e) { fail("the voice audio failed to play"); return; }
       if (playResult && typeof playResult.catch === "function") playResult.catch((e) => { fail("the voice audio was refused (" + dgErrName(e) + ")"); });
-    }).catch((e) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(fetchTo);
-      fail("the voice service could not be reached (" + dgErrName(e) + ")");
+    }, (e) => {
+      if (!live()) return;
+      fail(e && e.message ? e.message : "the voice service could not be reached (unknown error)");
     });
   };
   playChunk();
 }
+
+/* v3.9.55 (item 11c): the session's first utterance id —
+   the boot record matches resolutions against it. */
+let bootFirstId = "";
 
 function ttsSpeak(text, score) {
   // v3.9.44 (B5): the session's first utterance stamps the
@@ -1592,6 +1789,11 @@ function ttsSpeak(text, score) {
   text = normalizeSpokenUnits(text);
   voice.lastSpoken = text;
   const id = "s" + (++utteranceSeq);
+  // v3.9.55 (item 11c): the first utterance's id is remembered
+  // so the boot record can stamp how that utterance resolved.
+  // Declared beside ttsSpeak because ttsSpeak is its only
+  // writer; the boot section only reads it.
+  if (!bootFirstId) bootFirstId = id;
   // v3.9.51: the Deepgram engine, when selected and usable,
   // takes the utterance from here; it returns the id at once
   // and completes (or falls back to the device voice) async.
@@ -1619,6 +1821,8 @@ function ttsSpeak(text, score) {
     dgLiveId = id;
     setTimeout(() => {
       if (dgLiveId === id) dgLiveId = null;
+      // v3.9.55 (item 11c): a no-key skip is a resolution too.
+      try { noteFirstUtteranceResolution(id, "there was no voice to read it, so it was skipped"); } catch (e) {}
       try { presenter.onUtteranceDone(id); } catch (e) {}
     }, 0);
     return id;
@@ -2159,6 +2363,11 @@ const presenter = {
       this.phaseSince = Date.now();
       const token = { cancelled: false };
       this.gateToken = token;
+      // v3.9.55 (item 6): start this item's Deepgram audio NOW,
+      // while the map flies — the fetch overlaps the flight and
+      // the tile wait instead of starting after them (see
+      // dgPrefetchAudio). A no-op without a key.
+      try { dgPrefetchAudio(item.text); } catch (e) {}
       // A flight for this exact stop may already be in the air —
       // since v3.9.34 the only pre-started flight is the boot
       // pre-flight (the head-start camera move is gone; tiles are
@@ -2368,6 +2577,20 @@ const presenter = {
     if (this.softEntryTimer) { clearTimeout(this.softEntryTimer); this.softEntryTimer = null; }
     this.settleQuietSamples = 0;
     const mySeq = ++this.settleSeq;
+    // v3.9.55 (item 11c): the finish signal arrived — if this
+    // was the session's first utterance, the boot record learns
+    // it read in full. (A Deepgram utterance's own hook inside
+    // dgSpeak fires before this one and wins the wording; this
+    // hook is the native path's, and the safety net for any
+    // completion that reaches settle without passing dgSpeak.)
+    try {
+      if (this.currentId) {
+        noteFirstUtteranceResolution(this.currentId,
+          (this.currentItem && this.currentItem.dgExactEnd)
+            ? "the good voice (Deepgram — " + dgVoiceLabel() + ") read it in full"
+            : "the device voice read it in full");
+      }
+    } catch (e) {}
     this.phase = "settle";
     this.phaseSince = Date.now();
     const textLen = this.currentItem ? this.currentItem.text.length : 0;
@@ -2463,7 +2686,25 @@ const presenter = {
     } catch (e) { speaking = false; }
     const hardCapMs = Math.min(600000, Math.max(45000, item.text.length * 800));
     const elapsed = Date.now() - (this.currentSpokeAt || Date.now());
-    if (speaking && elapsed < hardCapMs) {
+    /* v3.9.55 (item 7): for a Deepgram utterance, the native
+       test above is meaningless — the device voice is NEVER
+       speaking while Deepgram reads, so every Deepgram report
+       looked "lost" the moment its reconcile bound passed,
+       however healthy its playback (the Dec 16 TV pattern:
+       the safeguard ending boot lines ~30 s in while the good
+       voice was mid-fetch or mid-report). Liveness for an
+       utterance Deepgram owns (dgLiveId === id) is the
+       Deepgram state instead — still fetching, still
+       downloading, or the element actually playing — and
+       while it reports in flight, inside the same absolute
+       cap, the safeguard re-arms exactly as it does for a
+       talking native voice. The native branch is unchanged:
+       speaking native speech re-arms, and a native engine
+       still "speaking" past the cap falls to the wedged
+       recovery below. */
+    const isDg = dgLiveId === id;
+    const dgFlying = isDg && dgUtteranceInFlight(id);
+    if (((speaking && !isDg) || dgFlying) && elapsed < hardCapMs) {
       const againMs = Math.min(30000, Math.max(5000, item.text.length * 55));
       this.fallbackTimer = setTimeout(() => this.reconcileUtterance(item, id), againMs);
       return;
@@ -2476,8 +2717,19 @@ const presenter = {
       if (typeof LynxosTts !== "undefined" && LynxosTts.abandonUtterance) LynxosTts.abandonUtterance(pid || "");
     } catch (e) {}
     try { if (pid) delete pvIdMap[pid]; } catch (e) {}
+    /* v3.9.55 (items 9 + 11a): when the utterance being
+       resynced is Deepgram's, the resync must invalidate
+       Deepgram too — the old resync touched only the native
+       layer, so a Deepgram fetch still in flight at the
+       resync could resolve afterwards and play its audio
+       OVER the next report, its own finish event then being
+       discarded by the strict id match. The state description
+       is read BEFORE the invalidation wipes it, and rides in
+       the resolution entry below. */
+    const dgDesc = isDg ? dgStateDescription(id) : "";
+    if (isDg) { try { dgInvalidate(); } catch (e) {} }
     const words = reportFirstWords(item.text);
-    if (speaking) {
+    if (speaking && !isDg) {
       addReport("Voice: the voice got stuck on a report (\"" + words + "…\"), so the app stopped it, resynced the voice, and will read that report again.");
       if (!item.resyncRetried) {
         item.resyncRetried = true;
@@ -2486,7 +2738,12 @@ const presenter = {
     } else {
       addReport("Voice: the finish signal for \"" + words + "…\" never arrived, so the app resynced the voice and moved on.");
     }
-    this.logResolution(item, speaking ? "the stuck-voice safeguard" : "the lost-signal safeguard");
+    this.logResolution(item, (speaking && !isDg) ? "the stuck-voice safeguard" : "the lost-signal safeguard", dgDesc);
+    try {
+      noteFirstUtteranceResolution(id, isDg
+        ? "the good voice (Deepgram — " + dgVoiceLabel() + ") was ended by the lost-signal safeguard"
+        : "the device voice was ended by a safeguard");
+    } catch (e) {}
     this.next();
   },
 
@@ -2495,10 +2752,13 @@ const presenter = {
      native side ("finished in full"); page-side resolutions log
      here, so every early ending is accounted for in the log. */
   resolutionLogCount: 0,
-  logResolution(item, how) {
+  logResolution(item, how, detail) {
     if (this.resolutionLogCount >= 5) return;
     this.resolutionLogCount++;
-    try { addReport("Report check: \"" + reportFirstWords(item.text) + "…\" ended by " + how + "."); } catch (e) {}
+    // v3.9.55 (item 11a): an optional second sentence naming
+    // the state the resolver observed (the Deepgram phase, for
+    // a lost Deepgram utterance) rides in the same entry.
+    try { addReport("Report check: \"" + reportFirstWords(item.text) + "…\" ended by " + how + "." + (detail ? " " + detail : "")); } catch (e) {}
   },
 
   /* The presenter watchdog (v3.9.33): a one-second tick that enforces
@@ -2915,12 +3175,37 @@ function fetchWithTimeout(url, ms) {
    15 s ceiling every other feed fetch uses. */
 async function fetchFeedPage(url, ms) {
   const ctl = new AbortController();
-  const to = setTimeout(() => { try { ctl.abort(); } catch (e) {} }, ms || 15000);
-  try {
+  const ceilingMs = ms || 15000;
+  /* v3.9.55 (item 3): the deadline is now a true RACE, not
+     only an abort. The v3.9.53 version armed an AbortController
+     and trusted the fetch to honor it — but a WebView fetch
+     stuck in connect/DNS can ignore the abort signal, leaving
+     the await (and the boot walk, and the loading line behind
+     it) unsettled indefinitely: the boot-stuck audit's rank-2
+     cause. The ceiling promise below rejects at the deadline
+     regardless of what the fetch is doing (and still aborts,
+     as best-effort cleanup), so a stuck page settles into the
+     caller's existing error handling — the construction
+     mirrors jsonBodyWithTimeout, the one read that already
+     raced this way. A rejection mid-walk is caught by
+     pollAlerts like any other page failure: page 1 is the
+     offline path, a later page keeps the pages already
+     gathered. */
+  let to = null;
+  const ceiling = new Promise((resolve, reject) => {
+    to = setTimeout(() => {
+      try { ctl.abort(); } catch (e) {}
+      reject(new Error("the reply took too long to arrive"));
+    }, ceilingMs);
+  });
+  const work = (async () => {
     const r = await fetch(url, { signal: ctl.signal });
     if (!r.ok) return { ok: false, status: r.status, data: null };
     const data = await r.json();
     return { ok: true, status: r.status, data };
+  })();
+  try {
+    return await Promise.race([work, ceiling]);
   } finally {
     clearTimeout(to);
   }
@@ -4127,11 +4412,18 @@ function settleFlight(flight, how) {
   // too (still within the first five) — a supersede was the one
   // settle mode that left no trace, so a screenshot could not
   // distinguish "the flight never happened" from "it was replaced".
-  if (flight.gated && flightLogCount < 5) {
+  /* v3.9.55 (item 11b): a "timeout" settle is EXEMPT from the
+     first-five cap and does not consume a slot. A timeout is
+     precisely the settle a troubleshooter needs to see, and
+     on the starved TV it can first occur on the sixth or
+     sixtieth gated flight — exactly where the old cap had
+     already gone silent (the Dec 16 idle-exit failure left
+     no settle line at all). */
+  if (flight.gated && (how === "timeout" || flightLogCount < 5)) {
     if (flight.alreadyThere && preflightSettledKey === flight.key) {
       preflightSettledKey = null; // the pre-flight line already told this arrival
     } else {
-      flightLogCount++;
+      if (how !== "timeout") flightLogCount++;
       try { addReport("Map: settled on " + flight.lat.toFixed(1) + ", " + flight.lon.toFixed(1) + " (" + settleModeWords + ")."); } catch (e) {}
     }
   }
@@ -4347,8 +4639,51 @@ function startHomeFlight() {
   try { map.on("moveend", flight.moveEndHandler); } catch (e) {}
   return flight;
 }
+/* v3.9.55 (item 12): convert a gliding flight to a cut, in
+   place — the same flight object, gate, promise and deadline;
+   only the travel changes. The glide's animation is stopped,
+   the container dissolves out over FLIGHT_FADE_MS, the view
+   jumps hard to the target while dark, and the landing is
+   verified exactly like a long-distance fade's
+   (verifyFadeLanding: position + picture, then the tile
+   wait). The step timers ride in flight.timers, so a settle
+   or supersede mid-dissolve clears them like the fade path's
+   own steps. */
+function convertFlightToCut(flight) {
+  if (!flight || flight.settled || flight.tileWait || flight.cutConverted) return;
+  flight.cutConverted = true;
+  try { map.stop(); } catch (e) {}
+  const el = document.getElementById("radar-map");
+  try {
+    if (el) {
+      el.style.transition = "opacity " + FLIGHT_FADE_MS + "ms ease-in-out";
+      el.style.opacity = "0";
+    }
+  } catch (e) {}
+  flight.timers.push(setTimeout(() => {
+    if (flight.settled) return;
+    try { map.setView([flight.lat, flight.lon], flight.zoom, { animate: false }); } catch (e) {}
+    try { if (el) el.style.opacity = "1"; } catch (e) {}
+    flight.timers.push(setTimeout(() => {
+      if (flight.settled) return;
+      verifyFadeLanding(flight);
+    }, FLIGHT_FADE_MS));
+  }, FLIGHT_FADE_MS));
+  // Fallback in case a cut step is ever lost: never park the radar.
+  setTimeout(() => { if (!radarAnimTimer) releaseRadarAfterMove(); }, FLIGHT_FADE_MS * 2 + 8000);
+}
 function startPresenterFlight(lat, lon, zoom) {
   if (!map) return null;
+  /* v3.9.55 (item 11b): a presenter flight superseding the
+     idle home view leaves a line. The idle-exit transition
+     was invisible in Reports — the home flight is ungated and
+     writes nothing, and the supersede itself was the one
+     settle mode with no trace — so the Dec 16 "the map stayed
+     home while the report read" failure could not be told
+     apart from a flight that never started. */
+  if (currentFlight && currentFlight.idleHome) {
+    try { addReport("Map: the home view gave way to a report at " + lat.toFixed(1) + ", " + lon.toFixed(1) + "."); } catch (e) {}
+  }
   cancelCurrentFlight(); // one unsettled flight at a time — supersedes cleanly
   pauseDrift(2); // let the alert move finish before the drift resumes
   // No deferred zoom step from an earlier smoothPan may fire mid-flight.
@@ -4366,7 +4701,8 @@ function startPresenterFlight(lat, lon, zoom) {
     deadlineTimer: null, hardTimer: null, timers: [], moveEndHandler: null,
     tileTimer: null, tileWait: false, gated: false, startedAt: Date.now(),
     preflight: false, // v3.9.35: the boot pre-flight marks itself (init block)
-    alreadyThere: false // v3.9.35: settled via the on-target shortcut, no move made
+    alreadyThere: false, // v3.9.35: settled via the on-target shortcut, no move made
+    cutConverted: false // v3.9.55 (item 12): a glide converted to a cut by the renderer probe
   };
   currentFlight = flight;
   const onTarget = () => mapOnTarget(lat, lon, targetZoom);
@@ -4413,8 +4749,9 @@ function startPresenterFlight(lat, lon, zoom) {
     if (onTarget()) {
       // A fade whose verification step was lost but whose jump
       // landed still verifies AS a fade — never as a plain
-      // "arrived" (v3.9.39).
-      if (dist > FLIGHT_FADE_DIST) { verifyFadeLanding(flight); return; }
+      // "arrived" (v3.9.39). A cut-converted glide (item 12)
+      // verifies the same way.
+      if (dist > FLIGHT_FADE_DIST || flight.cutConverted) { verifyFadeLanding(flight); return; }
       beginTileWait(flight, "arrived"); return;
     }
     if (dist > FLIGHT_FADE_DIST) {
@@ -4423,6 +4760,22 @@ function startPresenterFlight(lat, lon, zoom) {
       // leaving the map dark or the gate parked on it.
       try { map.setView([lat, lon], targetZoom, { animate: false }); } catch (e) {}
       restoreMapOpacity();
+    } else {
+      /* v3.9.55 (item 10): a glide that starved past its
+         deadline used to settle "timeout" with the map left
+         wherever the dead animation stopped — the report then
+         spoke over the WRONG place (the lost-signal audit's
+         Q6: the whole-US home view, while a Hawaii report
+         read). The fade path above has always forced its
+         landing; the glide now does the same — stop the dead
+         animation, jump hard to the target — BEFORE the entry
+         and the settle, so the report that starts at this
+         settle is spoken over its own location. A cut that
+         converted (item 12) but never landed gets the same
+         force, with its opacity restored like a fade's. */
+      try { map.stop(); } catch (e) {}
+      try { map.setView([lat, lon], targetZoom, { animate: false }); } catch (e) {}
+      if (flight.cutConverted) restoreMapOpacity();
     }
     try { addReport("Map: a move to a report location did not finish, so the report started anyway."); } catch (e) {}
     settleFlight(flight, "timeout");
@@ -4467,6 +4820,37 @@ function startPresenterFlight(lat, lon, zoom) {
     beginTileWait(flight, "arrived");
     return flight;
   }
+  /* v3.9.55 (item 12): measure the renderer before trusting
+     the glide. flyTo is rAF-driven: on the loaded TV renderer
+     the frames arrive so slowly that a multi-second glide
+     plays as a stutter of long-held frames and can still be
+     mid-route at its deadline (Justin's "a little glitchy and
+     not very smooth" on state-to-state moves, Dec 16). For
+     any glide of 1.5 s or more, count the animation frames
+     delivered in the first 600 ms: a healthy renderer (30–60
+     fps) delivers 18–36; fewer than 9 (under ~15 fps) means
+     the glide cannot play smoothly, so the flight converts
+     to the fade/cut treatment the long-distance path already
+     uses — a 250 ms dissolve, a hard jump, a verified landing
+     — which needs two painted frames instead of hundreds and
+     loads only the target view's tiles. The deadline and its
+     forced landing (item 10) are untouched; the probe only
+     changes HOW the flight travels. Where no rAF exists the
+     probe never runs and the glide proceeds as before. */
+  if (dur >= 1.5 && typeof requestAnimationFrame === "function") {
+    let frames = 0;
+    const probeT0 = Date.now();
+    const probeStep = () => {
+      if (flight.settled || flight.tileWait || flight.cutConverted) return;
+      frames++;
+      if (Date.now() - probeT0 < 600) {
+        try { requestAnimationFrame(probeStep); } catch (e) {}
+      } else if (frames < 9) {
+        convertFlightToCut(flight);
+      }
+    };
+    try { requestAnimationFrame(probeStep); } catch (e) {}
+  }
   // Arrival, verified: this handler hears EVERY moveend — including
   // other animations' (a drift leg landing, a deferred zoom) — and
   // only an on-target one settles the flight. A moveend that finds
@@ -4474,6 +4858,8 @@ function startPresenterFlight(lat, lon, zoom) {
   // its own landing or its deadline.
   flight.moveEndHandler = () => {
     if (flight.settled) return;
+    // A cut-converted flight's landing verifies as a fade's does.
+    if (flight.cutConverted) { if (onTarget()) verifyFadeLanding(flight); return; }
     if (onTarget()) beginTileWait(flight, "arrived");
   };
   try { map.on("moveend", flight.moveEndHandler); } catch (e) {}
@@ -7030,7 +7416,30 @@ try {
     }
   }
 } catch (e) {}
+/* v3.9.55 (item 1): batched read-state saving. saveAlertReads
+   used to run once per alert note — and the boot poll baselines
+   EVERY page-1 alert through noteNarrated, so a 500-alert first
+   page meant 500 full re-serializations of all three maps, each
+   with three synchronous store writes (native
+   SharedPreferences.commit() of the whole prefs file), all
+   inside the one synchronous block the boot-stuck audit found
+   holding the loading screen hostage on the TV. Inside a batch
+   (one poll), saveAlertReads only marks the state dirty; the
+   batch's end performs the single real save — the same three
+   store writes, once per poll, with byte-identical content.
+   Outside a batch, saves stay immediate, exactly as before. */
+let alertReadsBatchDepth = 0;
+let alertReadsDirty = false;
+function beginAlertReadsBatch() { alertReadsBatchDepth++; }
+function endAlertReadsBatch() {
+  if (alertReadsBatchDepth > 0) alertReadsBatchDepth--;
+  if (alertReadsBatchDepth === 0 && alertReadsDirty) {
+    alertReadsDirty = false;
+    saveAlertReads();
+  }
+}
 function saveAlertReads() {
+  if (alertReadsBatchDepth > 0) { alertReadsDirty = true; return; }
   try {
     if (alertReadState.size > ALERT_READ_CAP) {
       const byAge = [...alertReadState.entries()].sort((a, b) => (a[1].at || 0) - (b[1].at || 0));
@@ -7063,9 +7472,32 @@ function noteAlertRead(f) {
   // SNAPSHOT (see alertSnapshot), so a later "changed" verdict
   // can say WHAT changed — the coming-back-to report.
   const snap = alertSnapshot(f);
+  /* v3.9.55 (item 1): an unchanged record is not rewritten.
+     When the stored record already carries this fingerprint
+     and an equal snapshot, and both indexes already hold
+     their entries, the note changes nothing but the read
+     timestamps — so the sets and the save are skipped whole.
+     The timestamps are safe to leave stale: absence pruning
+     measures from alertLastSeenAt (stamped every poll for
+     every live alert, separately), the fingerprint/identity
+     sweeps skip any entry a surviving record still holds,
+     and "at" otherwise feeds only the save-time LRU order. */
+  const existing = alertReadState.get(f.id);
+  const ik = alertIdentityKey(f);
+  if (existing && !existing.legacy && existing.fp === fp && existing.snap &&
+      snap && existing.snap.area === snap.area && existing.snap.exp === snap.exp &&
+      existing.snap.det === snap.det && existing.snap.dh === snap.dh &&
+      alertFpIndex.has(fp) &&
+      (!ik || (alertIdentIndex.has(ik) && alertIdentIndex.get(ik).fp === fp &&
+               alertIdentIndex.get(ik).snap && snap &&
+               alertIdentIndex.get(ik).snap.area === snap.area &&
+               alertIdentIndex.get(ik).snap.exp === snap.exp &&
+               alertIdentIndex.get(ik).snap.det === snap.det &&
+               alertIdentIndex.get(ik).snap.dh === snap.dh))) {
+    return;
+  }
   alertReadState.set(f.id, { fp: fp, at: now, legacy: false, snap: snap });
   alertFpIndex.set(fp, now);
-  const ik = alertIdentityKey(f);
   if (ik) alertIdentIndex.set(ik, { fp: fp, at: now, snap: snap });
   saveAlertReads();
 }
@@ -7383,6 +7815,12 @@ function flushDeferredBootRenders() {
    each page keeps the same 15-second timeout discipline. */
 const ALERT_FEED_MAX_PAGES = 5;
 async function pollAlerts() {
+  // v3.9.55 (item 1): the whole poll — the streamed page-1
+  // processing, the full-feed merge, the baselines, the prune —
+  // runs inside ONE read-state batch: the three store writes
+  // happen once, at the end, not once per alert (see
+  // beginAlertReadsBatch).
+  beginAlertReadsBatch();
   // v3.9.47 (timing audit S1): the walk STREAMS. Page 1 is
   // processed — and, on the boot poll, announced from — as soon
   // as it lands; the remaining pages merge into the same poll
@@ -7447,6 +7885,17 @@ async function pollAlerts() {
       if (!streamed) {
         streamed = true;
         currentFeatures = features.slice();
+        // v3.9.55 (item 2): the loading line retires at page-1
+        // ARRIVAL — the moment the first page's data is in
+        // hand, BEFORE processAlerts runs on it. The v3.9.53
+        // placement (after the opening was queued, below) still
+        // sat behind the whole synchronous processing block in
+        // the same JS task — the boot-stuck audit proved no
+        // timer, not even the slow-walk watch, can fire while
+        // that block runs, so on the TV the line could outlive
+        // the processing by minutes. Retiring is one style
+        // write; the end-of-poll call remains the backstop.
+        if (bootPoll) retireBootLoading();
         processAlerts(currentFeatures);
         scheduleTourNext();
         if (bootPoll) {
@@ -7454,11 +7903,6 @@ async function pollAlerts() {
           // (timing audit S1/S2), and the deferred first-poll
           // renders flush right behind it (S4).
           queueBootOpening();
-          // v3.9.53 (item 2): the loading line retires HERE,
-          // with the first page — it used to wait for the whole
-          // walk, so the screen claimed "loading" for minutes
-          // while the app was already narrating.
-          retireBootLoading();
           flushDeferredBootRenders();
         } else if (pollRenderChanged && !bootRendersDeferred) {
           drawAlertPolygons(currentFeatures);
@@ -7489,6 +7933,9 @@ async function pollAlerts() {
   // normally retires with page 1, far above; a first-page error
   // still lands here, so the screen can never be a dead end.
   retireBootLoading();
+  // v3.9.55 (item 1): the poll's single read-state save lands
+  // here, before the storm-report poll spends its own writes.
+  endAlertReadsBatch();
   // Storm reports (spotters, law enforcement, emergency management) — separate feed.
   pollStormReports();
 }
@@ -10120,6 +10567,28 @@ function tickClock() {
    report, and the first report still waits for its gate. */
 const BOOT_T0 = Date.now();
 let bootPaintAt = 0, bootVoiceReadyAt = 0, bootSpeechAt = 0, bootTimingLogged = false;
+/* v3.9.55 (item 11c): how the session's FIRST utterance
+   resolved — which engine read it and how it ended — recorded
+   by the voice paths as it happens (dgSpeak's finish/skip,
+   the presenter's settle, the reconcile safeguard, the
+   no-key skip). On Dec 16 the first report's fate was the one
+   thing the boot record could not say: the TV's first report
+   dropped to the device voice (v3.9.52) and two boot lines
+   were safeguard-ended (v3.9.53), and neither was visible in
+   the "started in" entry. The entry now waits for the
+   resolution (see maybeLogBootTiming) and appends it as a
+   second sentence. bootTimingForce is the fallback: if a
+   resolution is somehow never recorded (a first item cleared
+   before it could resolve), the entry is written anyway a
+   minute later, without the sentence — never lost. */
+let bootFirstResolution = "";
+let bootTimingForce = false;
+function noteFirstUtteranceResolution(id, how) {
+  if (!bootSpeechAt || bootFirstResolution) return;
+  if (!id || !bootFirstId || id !== bootFirstId) return;
+  bootFirstResolution = how || "";
+  maybeLogBootTiming();
+}
 function bootSecs(t) { return (Math.max(0, t - BOOT_T0) / 1000).toFixed(1); }
 function noteBootPaint() {
   if (bootPaintAt) return;
@@ -10143,6 +10612,13 @@ function maybeLogBootTiming() {
   // before the first paint, defer — noteBootPaint re-invokes
   // this the moment the paint stamp lands.
   if (!bootPaintAt) return;
+  // v3.9.55 (item 11c): the entry also waits for the first
+  // utterance's resolution, so the sentence below can name
+  // the engine and the ending. Every dispatch path resolves
+  // (finish, skip, or safeguard), and noteBootSpeech's
+  // fallback timer forces the entry after a minute
+  // regardless — the wait is bounded, never a lost entry.
+  if (!bootFirstResolution && !bootTimingForce) return;
   bootTimingLogged = true;
   try {
     if (!bootVoiceReadyAt) {
@@ -10155,7 +10631,8 @@ function maybeLogBootTiming() {
     addReport("App: started in " + bootSecs(bootSpeechAt) + " seconds (first picture " +
       bootSecs(bootPaintAt) + " s, voice ready " +
       bootSecs(bootVoiceReadyAt) + " s, first report " +
-      bootSecs(bootSpeechAt) + " s).");
+      bootSecs(bootSpeechAt) + " s)." +
+      (bootFirstResolution ? " First report: " + bootFirstResolution + "." : ""));
   } catch (e) {}
 }
 function armBootTiming() {
@@ -10175,7 +10652,22 @@ function armBootTiming() {
 function noteBootSpeech() {
   if (bootSpeechAt) return;
   bootSpeechAt = Date.now();
+  // Speech is itself proof the voice was ready by now (the
+  // rule maybeLogBootTiming's fallback has always applied):
+  // stamp it here, at dispatch, because v3.9.55's entry is
+  // written at the first utterance's RESOLUTION — by then
+  // the readiness poll may have stamped a later time, and
+  // "voice ready" must keep meaning "ready no later than
+  // the first report", not "whenever the entry landed".
+  if (!bootVoiceReadyAt) bootVoiceReadyAt = bootSpeechAt;
   maybeLogBootTiming();
+  // v3.9.55 (item 11c): the entry now waits for the first
+  // utterance's resolution — this fallback guarantees it is
+  // written anyway if no resolution is ever recorded.
+  setTimeout(() => {
+    bootTimingForce = true;
+    try { maybeLogBootTiming(); } catch (e) {}
+  }, 65000);
 }
 /* B1: one short line, queued once, before the first alert poll.
    It rides the presenter like everything else, so it cannot
