@@ -961,8 +961,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.53";
-const WRT_VERSION_CODE = 111;
+const WRT_VERSION = "3.9.54";
+const WRT_VERSION_CODE = 112;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1158,6 +1158,12 @@ function inAllCapsRun(s, off) {
    is safe whatever case the surrounding prose uses. */
 function expandSpokenAcronyms(text) {
   return String(text || "")
+    // v3.9.54 (Maine audit fix 5): CAA and MCD are proven in
+    // MD 2556's current text ("intensifying low-level CAA
+    // from the upstream air mass", "across much of the MCD
+    // area") and were still being spelled out.
+    .replace(/\bCAA\b/g, "cold air advection")
+    .replace(/\bMCD\b/g, "mesoscale discussion")
     .replace(/\bWFOS\b/g, "weather forecast offices")
     .replace(/\bWFO\b/g, "weather forecast office")
     .replace(/\bNERN\b/g, "northeastern")
@@ -1263,16 +1269,30 @@ const pvIdMap = {}; // native utterance id -> our speaker id
    Aura text-to-speech, fetched as a complete MP3 per utterance
    and played through ONE shared Audio element. It is a MEANTIME
    voice — it covers the weeks while the app's own cloned voice
-   pack is being trained — so it is built to be removable and to
-   fail safe: the engine defaults to the device voice, and ANY
-   Deepgram failure (no key, network down, an error status, an
-   audio error) hands THAT utterance to the device voice instead.
-   Three failures in a row end Deepgram for the session, with one
-   Reports entry; a success resets the count.
+   pack is being trained — so it is built to be removable.
+   The v3.9.51–v3.9.53 fail-safe design: ANY Deepgram failure
+   (no key, network down, an error status, an audio error)
+   handed THAT utterance to the device voice instead, and
+   three failures in a row ended Deepgram for the session,
+   with one Reports entry; a success reset the count.
+   v3.9.54 (NO-FALLBACK TEST BUILD — Justin's experiment,
+   Dec 16, 2026): the device voice is taken out completely.
+   Deepgram is the ONLY voice: the stored engine setting no
+   longer routes anything (the Settings UI stays; dispatch
+   ignores it), there is no session latch, and a failed
+   utterance is SKIPPED — logged once per failure streak,
+   with its reason — while the tour moves on. With no key
+   baked in there is no voice at all: that state is written
+   to Reports once at boot (noteNoVoiceKey) and utterances
+   skip without stalling. The device-voice code stays in
+   the file (ttsSpeakNative and the native readiness
+   machinery), unused by the dispatch, so restoring the
+   fallback is a small build: re-point the ttsSpeak
+   dispatch, restore dgShouldTry's setting/latch conditions
+   and dgSpeak's handover, and drop the pump gate's
+   capability condition.
    The key is injected at build time from the DEEPGRAM_KEY repo
-   secret, exactly like TOMTOM_KEY below; without it the engine
-   can be selected in Settings but every utterance simply uses
-   the device voice. Completion discipline mirrors the native
+   secret, exactly like TOMTOM_KEY below. Completion discipline mirrors the native
    path exactly: a Deepgram utterance finishes by calling
    presenter.onUtteranceDone with its page speaker id, once —
    the media element's own "ended" event is the finish signal,
@@ -1287,10 +1307,10 @@ const DG_MODELS = { orion: "aura-2-orion-en", zeus: "aura-2-zeus-en", athena: "a
 const DG_FETCH_TIMEOUT_MS = 10000; // fetch phase only (connect + response headers): a healthy fetch lands in ~0.2-2 s; 10 s is a hang, not a wait
 const DG_BLOB_TIMEOUT_MS = 10000; // v3.9.53 (audit item 6): the body — download + blob materialization — gets its OWN 10 s; the two phases used to share the fetch timer, so a fast fetch with a slow body under TV load was scored as a hang
 const DG_SPLIT_CHARS = 1400; // utterances longer than this are fetched in sentence-boundary pieces
-const DG_MAX_FAILURES = 3; // consecutive failures before the session falls back for good
-let dgFailCount = 0;
-let dgSessionOff = false; // latched at DG_MAX_FAILURES until relaunch
-let dgFallbackReported = false; // the session fallback writes ONE Reports entry
+const DG_MAX_FAILURES = 3; // v3.9.51–53: consecutive failures before the session fell back for good — v3.9.54 has no latch; kept as the record of the old threshold
+let dgFailCount = 0; // consecutive-failure streak — in v3.9.54 pure logging state (the streak's first failure writes one Reports entry; a success resets it)
+let dgSessionOff = false; // the v3.9.51–53 session latch — never set in v3.9.54; kept because the Settings status line and the toggle handler still read/clear it
+let dgFallbackReported = false; // the v3.9.51–53 latch-entry guard — unused in v3.9.54; the toggle handler still clears it
 let dgLiveId = null; // page speaker id the Deepgram layer currently owns (null = none)
 let dgToken = 0; // bumped on every invalidation: a stale fetch/audio callback checks it and stays silent
 let dgAudio = null; // the ONE shared Audio element
@@ -1320,9 +1340,14 @@ function dgVoiceLabel() {
   return v.charAt(0).toUpperCase() + v.slice(1);
 }
 function dgModel() { return DG_MODELS[dgVoiceSetting()]; }
+/* v3.9.54 (no-fallback test build): the only question left
+   is whether Deepgram can run here — a real key and the
+   platform primitives. The stored engine setting no longer
+   routes anything (even a stored "device" choice speaks
+   through Deepgram in this build), and there is no session
+   latch to consult. dgShouldTry's only caller is ttsSpeak. */
 function dgShouldTry() {
-  return voiceEngineSetting() === "deepgram" && dgKeyPresent() && !dgSessionOff &&
-    typeof fetch === "function" && typeof Audio !== "undefined";
+  return dgKeyPresent() && typeof fetch === "function" && typeof Audio !== "undefined";
 }
 
 function dgReleaseAudio() {
@@ -1356,7 +1381,12 @@ function dgInvalidate() {
    Now the first failure of a streak writes one entry naming
    the reason, and the latch entry names the last reason. A
    success (or a hand re-pick of Deepgram, item 1) starts a new
-   streak. */
+   streak.
+   v3.9.54 (no-fallback test build): the latch is gone — no
+   streak, however long, stops later reports from trying
+   Deepgram — and the first-failure entry now says the report
+   was SKIPPED, because no device voice reads it instead.
+   The reason machinery itself is unchanged. */
 let dgLastFailReason = "";
 function dgErrName(e) {
   try { if (e && e.name) return String(e.name); } catch (x) {}
@@ -1367,15 +1397,26 @@ function dgNoteFailure(reason) {
   const r = reason || "an unknown error";
   dgLastFailReason = r;
   if (dgFailCount === 1) {
-    try { addReport("Voice: Deepgram failed (" + r + "), so the device voice read that report. Deepgram will be tried again with the next report."); } catch (e) {}
+    try { addReport("Voice: Deepgram failed (" + r + "), so that report was skipped. Deepgram will be tried again with the next report."); } catch (e) {}
   }
-  if (dgFailCount >= DG_MAX_FAILURES && !dgSessionOff) {
-    dgSessionOff = true;
-    if (!dgFallbackReported) {
-      dgFallbackReported = true;
-      try { addReport("Voice: the Deepgram voice was unavailable, so the device voice has taken over for the rest of this session. The last failure was: " + r + "."); } catch (e) {}
-    }
-  }
+  // v3.9.54: no latch branch — dgSessionOff is never set in
+  // this build, so every later report gets its own independent
+  // Deepgram attempt. Failures past the first in a streak stay
+  // silent (no per-utterance spam), exactly as before.
+}
+
+/* v3.9.54 (no-fallback test build): with no key baked in
+   there is NO voice in this build at all — the state is
+   written to Reports once at boot (the Boot section calls
+   this), so a silent build is never a mystery, and
+   utterances skip without stalling (see the ttsSpeak
+   dispatch). The guard makes it once per page load however
+   often it is called. */
+let dgNoKeyBootLogged = false;
+function noteNoVoiceKey() {
+  if (dgNoKeyBootLogged || dgKeyPresent()) return;
+  dgNoKeyBootLogged = true;
+  try { addReport("Voice: this build has no Deepgram key in it, so it has no voice — reports are still gathered and shown, they just cannot be read aloud."); } catch (e) {}
 }
 
 /* Speak one utterance through Deepgram under the page speaker
@@ -1383,9 +1424,11 @@ function dgNoteFailure(reason) {
    at sentence boundaries (chunkText, the same splitter the
    mesoscale discussions use) into sequential fetches played
    back-to-back; the utterance completes only after the FINAL
-   piece ends. Any failure hands the not-yet-played remainder
-   to the device voice under the same id — the presenter never
-   sees a stall and never hears silence where a report belongs. */
+   piece ends. Any failure skips the not-yet-played remainder
+   (v3.9.54: there is no device voice to hand it to) and
+   resolves the utterance through the presenter at once — the
+   presenter never sees a stall. (v3.9.51–v3.9.53 handed the
+   remainder to the device voice under the same id instead.) */
 function dgSpeak(id, text, score) {
   const token = ++dgToken;
   dgLiveId = id;
@@ -1413,23 +1456,22 @@ function dgSpeak(id, text, score) {
     dgLiveId = null;
     dgReleaseAudio();
     dgNoteFailure(reason);
-    // This utterance no longer ends on an exact media event —
-    // clear the exact-end flag doSpeak set, so the settle floor
-    // distrusts the native callback in full again.
-    try {
-      if (typeof presenter !== "undefined" && presenter.currentItem && presenter.currentId === id) {
-        delete presenter.currentItem.dgExactEnd;
-      }
-    } catch (e) {}
-    const remaining = chunks.slice(idx).join(" ");
-    const nid = ttsSpeakNative(remaining, score, id);
-    if (!nid) {
-      // The device voice cannot take it either (still warming):
-      // resolve through the presenter rather than leaving the
-      // utterance to the reconcile bound — the report is lost,
-      // but the loop moves on now, not in up to five minutes.
-      try { presenter.onUtteranceDone(id); } catch (e) {}
-    }
+    // v3.9.54 (no-fallback test build): there is no device
+    // voice to hand the not-yet-played remainder to — the
+    // utterance is SKIPPED, and the presenter resolves it
+    // now so the tour moves on to the next report. The
+    // item's exact-end flag (doSpeak set it when this
+    // utterance went to Deepgram) deliberately STAYS set:
+    // the v3.9.51–53 delete existed because the remainder
+    // went to the device engine, whose finish callback can
+    // fire early and must be distrusted in full. Here
+    // nothing was handed anywhere, and no audio is playing
+    // or will play for this utterance — every failure
+    // origin is pre-playback or a stopped element — so the
+    // settle floor's short exact-end guard is the right
+    // treatment: the skip costs about a second of settle,
+    // not the full per-character floor.
+    try { presenter.onUtteranceDone(id); } catch (e) {}
   };
   /* v3.9.53 (audit items 4 + 6): the fetch and the body run
      under SEPARATE budgets, and every failure names its phase.
@@ -1439,7 +1481,8 @@ function dgSpeak(id, text, score) {
      followed by a slow body was scored as a hang, three in a
      row latched the session, and the reason was discarded.
      Each phase now gets the full 10 s the two used to share:
-     the worst case before the device voice takes the utterance
+     the worst case before the utterance resolves (v3.9.54:
+     is skipped; v3.9.53: fell back to the device voice)
      is 20 s, which still lands inside the presenter's
      reconcile bound (max(30 s, length x 100 ms + 15 s)) at
      every utterance length, so the extra patience can never
@@ -1552,8 +1595,32 @@ function ttsSpeak(text, score) {
   // v3.9.51: the Deepgram engine, when selected and usable,
   // takes the utterance from here; it returns the id at once
   // and completes (or falls back to the device voice) async.
+  // v3.9.54 (no-fallback test build): Deepgram is the ONLY
+  // voice — dgShouldTry no longer consults the stored engine
+  // setting or a session latch, so every utterance in a real
+  // build goes through dgSpeak. If Deepgram cannot run on a
+  // platform that HAS the primitives (above all: no key was
+  // baked into this build), the utterance is SKIPPED, never
+  // handed to the device voice: it resolves through the
+  // presenter on the next tick — doSpeak must finish its
+  // bookkeeping first, because onUtteranceDone only accepts
+  // the id the presenter is already tracking — and dgLiveId
+  // is lent to the skip so doSpeak flags the item exact-end
+  // and the settle floor stays at its short guard instead of
+  // charging the full per-character floor for silence. The
+  // native return below is unreachable in a real build (a
+  // WebView always has fetch + Audio); it remains so the
+  // fallback can be restored by re-pointing this dispatch.
   if (dgShouldTry()) {
     dgSpeak(id, text, score);
+    return id;
+  }
+  if (typeof fetch === "function" && typeof Audio !== "undefined") {
+    dgLiveId = id;
+    setTimeout(() => {
+      if (dgLiveId === id) dgLiveId = null;
+      try { presenter.onUtteranceDone(id); } catch (e) {}
+    }, 0);
     return id;
   }
   return ttsSpeakNative(text, score, id);
@@ -1564,7 +1631,11 @@ function ttsSpeak(text, score) {
    a failed utterance over under its ORIGINAL id so the
    presenter's completion discipline never changes). Returns
    the id when the native side accepted the utterance, null
-   when the voice isn't ready yet. */
+   when the voice isn't ready yet.
+   v3.9.54 (no-fallback test build): the dispatch above never
+   reaches this function on any platform with the Deepgram
+   primitives — it stays in the file, unused, so restoring
+   the fallback is a small build. */
 function ttsSpeakNative(text, score, id) {
   try {
     if (typeof LynxosTts !== "undefined" && LynxosTts.speak) {
@@ -1841,8 +1912,20 @@ const presenter = {
     }
     // The device voice can take a moment to initialize on first launch:
     // never drop narration while it is warming up. Wait and retry.
+    // v3.9.54 (no-fallback test build): the gate is conditioned
+    // on the native path being reachable at all. In this build
+    // nothing is ever spoken by the device voice (see the
+    // ttsSpeak dispatch), so on any platform with the Deepgram
+    // primitives the device engine's readiness must not delay
+    // Deepgram speech — on the Dec 16 TV the native engine was
+    // the slow one, and gating the pump on it would hold the
+    // good voice hostage to a voice that never speaks. Where
+    // the primitives are absent, the native path is the only
+    // one left and the original gate applies unchanged.
+    // Restoring the fallback restores the unconditioned gate.
     try {
-      if (typeof LynxosTts !== "undefined" && LynxosTts.isReady && !LynxosTts.isReady()) {
+      if ((typeof fetch !== "function" || typeof Audio === "undefined") &&
+          typeof LynxosTts !== "undefined" && LynxosTts.isReady && !LynxosTts.isReady()) {
         setTimeout(() => this.pump(), 2000);
         return;
       }
@@ -5203,16 +5286,36 @@ function svrHook(area) {
   return _svrHookDeal().split("{A}").join(area || "the warned area");
 }
 
+/* v3.9.54 (Maine audit fix 4): the text of one "* HEADER..."
+   block of an NWS product, WRAPPING INCLUDED. The old
+   captures stopped at the first newline ([^\n*]+), but NWS
+   wraps its text — the Gray Winter Storm Warning's WHAT
+   block ends "between 1 and 3" on line 1 with "inches" on
+   line 2, so the unit never entered the capture and the
+   short form aired the bare number ("between 1 and 3.").
+   The block now runs to the blank line or the next "* "
+   header line, whichever comes first, and the callers'
+   clean() collapses the wrap. Returns null when the header
+   is absent or the block is empty. */
+function nwsBlockCapture(desc, header) {
+  const m = String(desc || "").match(new RegExp("\\*\\s*" + header + "\\.{0,3}\\s*", "i"));
+  if (!m) return null;
+  const rest = String(desc).slice(m.index + m[0].length);
+  const stop = rest.search(/\n[ \t]*\n|\n[ \t]*\*/);
+  const block = (stop < 0 ? rest : rest.slice(0, stop)).trim();
+  return block || null;
+}
+
 /* Special Weather Statements carry their message in "* WHAT... / * IMPACTS..."
    blocks. Read the actual statement instead of just the county and state. */
 function extractStatementSummary(desc) {
   if (!desc) return null;
   const clean = (s) => s.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "");
   const bits = [];
-  const what = desc.match(/\*\s*WHAT\.{0,3}\s*([^\n*]+)/i);
-  const impacts = desc.match(/\*\s*IMPACTS?\.{0,3}\s*([^\n*]+)/i);
-  if (what && clean(what[1])) bits.push(clean(what[1]));
-  if (impacts && clean(impacts[1])) bits.push(clean(impacts[1]));
+  const what = nwsBlockCapture(desc, "WHAT");
+  const impacts = nwsBlockCapture(desc, "IMPACTS?");
+  if (what && clean(what)) bits.push(clean(what));
+  if (impacts && clean(impacts)) bits.push(clean(impacts));
   if (bits.length) return bits.join(". ") + ".";
   const first = clean(desc).split(". ")[0];
   // v3.9.48 (audit B.3/F.5): this fallback used to be a raw
@@ -5467,10 +5570,10 @@ function extractKeyDetail(desc) {
     const cut = sentenceCut(c, 220);
     return /[.!?]$/.test(cut) ? cut : cut + ".";
   };
-  const what = desc.match(/\*\s*WHAT\.{0,3}\s*([^\n*]+)/i);
-  if (what) { const d = finish(what[1]); if (d) return d; }
-  const impacts = desc.match(/\*\s*IMPACTS?\.{0,3}\s*([^\n*]+)/i);
-  if (impacts) { const d = finish(impacts[1]); if (d) return d; }
+  const what = nwsBlockCapture(desc, "WHAT");
+  if (what) { const d = finish(what); if (d) return d; }
+  const impacts = nwsBlockCapture(desc, "IMPACTS?");
+  if (impacts) { const d = finish(impacts); if (d) return d; }
   return finish(clean(desc).split(". ")[0]);
 }
 
@@ -7412,6 +7515,7 @@ const LSR_TYPE_NAMES = {
   "T": "tornado", "H": "hail",
   "G": "damaging wind gust", "M": "damaging wind gust",
   "D": "wind damage", "N": "non-thunderstorm wind gust",
+  "O": "non-thunderstorm wind damage",
   "F": "flash flood", "E": "flood",
   "C": "funnel cloud", "W": "waterspout",
   "R": "heavy rain", "2": "blowing dust", "x": "debris flow"
@@ -7419,7 +7523,21 @@ const LSR_TYPE_NAMES = {
 function lsrTypeName(p) {
   const code = String((p && p.type) || "").trim();
   if (LSR_TYPE_NAMES[code]) return LSR_TYPE_NAMES[code];
-  const tt = String((p && p.typetext) || "").toLowerCase().replace(/_/g, " ").trim();
+  // v3.9.54 (Maine audit fix 2): the fallback used to speak
+  // the raw typetext as-is — an unmapped code whose typetext
+  // carries the NWS abbreviations ("NON-TSTM WND DMG" is code
+  // "O"'s own typetext, and "O" was missing from the map
+  // until this round) aired them raw and the voice spelled
+  // them letter by letter. The standard tokens now expand
+  // before the fallback can return, so no future unmapped
+  // code can air them either. (Fix 1 added "O" to the map;
+  // this is the defense in depth behind it.)
+  const tt = String((p && p.typetext) || "").toUpperCase().replace(/_/g, " ")
+    .replace(/\bTSTM\b/g, "THUNDERSTORM")
+    .replace(/\bWND\b/g, "WIND")
+    .replace(/\bGST\b/g, "GUST")
+    .replace(/\bDMG\b/g, "DAMAGE")
+    .toLowerCase().replace(/\s+/g, " ").trim();
   return tt || "weather report";
 }
 
@@ -8893,10 +9011,34 @@ function lsrCountyUnit(stateCode) {
   return "County";
 }
 
+/* v3.9.54 (Maine audit fix 3): IEM's city field is often
+   "<distance> <direction> <name>" ("6 NE Franklin" = 6 miles
+   northeast of Franklin). Spoken raw, the direction token
+   reached expandStates as a state code — the report aired
+   "6 Nebraska Franklin" — and the direction tokens that are
+   not state codes (NW, W, N) aired as bare initials. The
+   prefix is normalized HERE, at assembly, so the built text
+   already says "6 miles northeast of Franklin" and no later
+   pass can mistake the direction for a state. Plain names
+   ("Byron", "The Forks") do not match the shape and pass
+   through untouched. */
+const LSR_DIR_WORDS = { N: "north", NE: "northeast", E: "east", SE: "southeast",
+  S: "south", SW: "southwest", W: "west", NW: "northwest" };
+function lsrCitySpoken(city) {
+  const m = String(city || "").match(/^(\d+(?:\.\d+)?)\s+(N|NE|E|SE|S|SW|W|NW)\s+(.+)$/);
+  if (!m) return city;
+  const dist = parseFloat(m[1]) === 1 ? "1 mile" : m[1] + " miles";
+  return dist + " " + LSR_DIR_WORDS[m[2]] + " of " + m[3];
+}
+
 function onNewStormReport(f) {
   const p = f.properties || {};
   const type = lsrTypeName(p);
   const city = p.city || "";
+  // v3.9.54 (fix 3): the spoken form of the city, with any
+  // distance/direction prefix already in words. The raw
+  // field is still what the banner and the map read.
+  const citySpoken = lsrCitySpoken(city);
   const county = p.county || "";
   // v3.9.50 (audit fix 5): the structured state field is read by
   // TABLE LOOKUP, not routed through the prose chain — the word
@@ -8907,7 +9049,7 @@ function onNewStormReport(f) {
   const mag = lsrMagText(p, type);
   const remark = p.remark ? " " + p.remark : "";
   let text = "Storm report. " + type + mag +
-    (city ? " over in " + city : "") +
+    (citySpoken ? " over in " + citySpoken : "") +
     (county ? ", " + county + " " + lsrCountyUnit(p.state) : "") +
     (state ? ", " + state : "") + ". ";
   // v3.9.36: the report's own valid time is spoken (deep-dive
@@ -8947,7 +9089,11 @@ function onNewStormReport(f) {
   if (remark) text += remark;
   const reaction = reportReaction(type, p.magnitude || "");
   if (reaction) text += " " + reaction;
-  const roadLine = reportRoadLine(type, p.remark || "", city);
+  // v3.9.54 (fix 3): reportRoadLine's one use of the city is
+  // its spoken "near <city>" line, so it gets the spoken
+  // form too — the raw prefix would re-import the Nebraska
+  // defect through the back door.
+  const roadLine = reportRoadLine(type, p.remark || "", citySpoken);
   if (roadLine) text += " " + roadLine;
   // v3.9.48 (audit B.3/F.5): was a raw slice(0, 450) + "." —
   // proven to cut MID-WORD ("...power l."). sentenceCut ends
@@ -10060,6 +10206,10 @@ setInterval(tickClock, 30000);
 // and the reload entry now precedes the startup line in
 // Reports instead of trailing it.
 try { noteSessionBoot(); } catch (e) {}
+// v3.9.54 (no-fallback test build): a build with no Deepgram
+// key in it has no voice at all — say so once, in Reports,
+// at boot, so the silence is never a mystery.
+try { noteNoVoiceKey(); } catch (e) {}
 // v3.9.44 (B1+B5): the startup line is queued and the boot clock
 // armed BEFORE the map builds and the first poll fires — on a
 // cold TV start these are the first things the app does, not the
