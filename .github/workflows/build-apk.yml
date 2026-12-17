@@ -52,6 +52,24 @@ jobs:
             echo "No TOMTOM_KEY secret set; the traffic layer stays silent."
           fi
 
+      - name: Inject Deepgram key (if the DEEPGRAM_KEY repo secret is set)
+        env:
+          DEEPGRAM_KEY: ${{ secrets.DEEPGRAM_KEY }}
+        run: |
+          if [ -n "$DEEPGRAM_KEY" ]; then
+            python3 - "$DEEPGRAM_KEY" <<'PYEOF'
+          import sys
+          key = sys.argv[1]
+          p = "index.html"
+          s = open(p).read()
+          assert "%%DEEPGRAM_KEY%%" in s, "Deepgram key placeholder missing from index.html"
+          open(p, "w").write(s.replace("%%DEEPGRAM_KEY%%", key))
+          print("Deepgram key injected into index.html.")
+          PYEOF
+          else
+            echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
+          fi
+
       - name: Set up Java 17
         uses: actions/setup-java@v5
         with:
