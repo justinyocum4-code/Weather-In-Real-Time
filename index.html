@@ -953,8 +953,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.59";
-const WRT_VERSION_CODE = 117;
+const WRT_VERSION = "3.9.60";
+const WRT_VERSION_CODE = 118;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1022,7 +1022,11 @@ const STATE_NAMES = {
    "millibars" (engines vary on the raw letters), and
    number-adjacent uppercase SM — statute miles in tropical
    products — becomes plain "miles" (it IS statute miles; no
-   value change). The numeric-adjacency guard is what makes
+   value change). v3.9.60 (item 1): number-adjacent ft becomes
+   "foot"/"feet" under the same guard — the raw token reached
+   the engine and the engine expanded it as the music
+   abbreviation, which Justin heard on surge and seas lines.
+   The numeric-adjacency guard is what makes
    this safe: a genuine state reference ("Santa Fe, NM") has
    no digit before it and is untouched. This runs BEFORE
    expandStates in ttsSpeak: the state expander would
@@ -1061,7 +1065,46 @@ function expandMarineUnits(text) {
   t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*SM\b/g,
     (m, a, b) => a + " to " + b + " miles");
   t = t.replace(/(\d+(?:\.\d+)?)\s*SM\b/g, (m, a) => a + " miles");
+  // v3.9.60 (item 1): feet — storm surge "2 TO 4 FT ABOVE
+  // GROUND", seas "6 TO 9 FT", snow and rain amounts. The
+  // number-adjacency guard is the primary Fort defense: a
+  // place name is never preceded by a bare number the way
+  // the unit is, so "FT WORTH" or "Ft. Myers" standing in
+  // prose never matches. ftIsPlaceName refuses the one
+  // remaining shape — a number-adjacent title-case "Ft"
+  // followed by a capitalized word.
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*(ft)(\.)?/gi,
+    (m, a, b, unit, dot, off, full) => ftIsPlaceName(unit, full, off, m) ? m
+      : a + " to " + b + (parseFloat(b) === 1 ? " foot" : " feet") + ftTrailingDot(dot, full, off, m));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(ft)(\.)?/gi,
+    (m, a, unit, dot, off, full) => ftIsPlaceName(unit, full, off, m) ? m
+      : a + (parseFloat(a) === 1 ? " foot" : " feet") + ftTrailingDot(dot, full, off, m));
+  t = t.replace(/(\d+(?:\.\d+)?)-(ft)(\.)?/gi,
+    (m, a, unit, dot, off, full) => ftIsPlaceName(unit, full, off, m) ? m
+      : a + (parseFloat(a) === 1 ? " foot" : " feet") + ftTrailingDot(dot, full, off, m));
   return t;
+}
+
+/* The Fort guard for the ft expansion (v3.9.60, item 1):
+   title-case "Ft" followed — after an optional period — by
+   a capitalized word is a place name (Ft. Worth, Ft. Myers,
+   Ft. Lauderdale), never the unit, even when a number
+   stands before it. Every other case shape is left to the
+   number-adjacency the ft patterns already require. */
+function ftIsPlaceName(unit, full, off, matched) {
+  if (unit !== "Ft") return false;
+  return /^\.?\s*[A-Z]/.test(full.slice(off + matched.length));
+}
+
+/* The abbreviation dot (v3.9.60, item 1): "ft." carries its
+   own period. When the expansion fires and the text runs
+   on with a lowercase word, that period was the
+   abbreviation's and goes away with it ("2 Ft. above" ->
+   "2 feet above"); anywhere else it is the sentence's
+   period and stays ("WAS 4 FT." -> "was 4 feet."). */
+function ftTrailingDot(dot, full, off, matched) {
+  if (!dot) return "";
+  return /^\s*[a-z]/.test(full.slice(off + matched.length)) ? "" : ".";
 }
 
 /* The sentence-ish segment around offset `off`, bounded by
@@ -1134,7 +1177,9 @@ function inAllCapsRun(s, off) {
   // mixed-case and the guard would miss the very sentence it
   // exists for. (The strip is case-sensitive: a source's own
   // uppercase MILES still counts as caps.)
-  const seg = capsSegment(s, off).replace(/nautical miles?|millibars|\bmiles\b/g, " ");
+  // v3.9.60: the ft expansion's inserted foot/feet join the
+  // strip for the same reason.
+  const seg = capsSegment(s, off).replace(/nautical miles?|millibars|\bmiles\b|\bfeet\b|\bfoot\b/g, " ");
   const letters = seg.replace(/[^A-Za-z]/g, "");
   if (letters.length < 8) return false;
   const upper = seg.replace(/[^A-Z]/g, "").length;
@@ -9345,9 +9390,15 @@ function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
    never jokes and are untouched.
    v3.9.59 (item 2): the snow/ice/blizzard branch's winter
    closer is also removed, at Justin's order — it fired on
-   every winter storm report. Winter reports now fall through
-   to the default closers below, like every other plain
-   report. */
+   every winter storm report.
+   v3.9.60 (item 2): the DEFAULT reaction is removed
+   entirely, at Justin's order — its two lines drew the
+   same complaint in successive rounds, the second named
+   on Dec 17, 2026: a closer that lands on every unmatched
+   report becomes a catchphrase. Unmatched reports now end
+   with the report itself; the one caller appends a
+   reaction only when one is returned. The specific safety
+   branches above are untouched. */
 function reportReaction(type, mag) {
   const t = (type || "").toLowerCase();
   const m = (mag || "").toLowerCase();
@@ -9361,7 +9412,7 @@ function reportReaction(type, mag) {
   if (/wind|gust/.test(t)) return pick(["Strong enough to knock things around."]);
   if (/flood|flash/.test(t)) return pick(["Water is no joke, stay out of it.", "Six inches of moving water can knock you down. Respect it.", "Turn around, don't drown — ever."]);
   if (/fire|smoke/.test(t)) return pick(["Stay clear of that area.", "If you smell smoke, don't wait around to investigate."]);
-  return pick(["The spotters don't miss much.", "Good eyes on the ground right there."]);
+  return null;
 }
 
 /* Police-scanner framing when the report comes from law enforcement. */
