@@ -953,8 +953,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.48";
-const WRT_VERSION_CODE = 106;
+const WRT_VERSION = "3.9.49";
+const WRT_VERSION_CODE = 107;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1029,17 +1029,82 @@ const STATE_NAMES = {
    otherwise read the uppercase unit "NM" as New Mexico. */
 function expandMarineUnits(text) {
   let t = String(text);
+  // v3.9.49 (audit F4.2): a BARE "NM" — no digit anywhere near
+  // it to anchor on — inside an all-caps MARINE segment is the
+  // unit, not the state: "OFFSHORE NM WATERS" used to sail past
+  // the digit-anchored patterns below, reach expandStates, and
+  // come out "OFFSHORE New Mexico WATERS". The gate is the
+  // audit's marine-context rule (marineCapsContext): all-caps
+  // prose AND marine vocabulary in the same segment. Everywhere
+  // else the token is left untouched for expandStates, which
+  // expands the genuine state references ("NWS Albuquerque
+  // NM", "Santa Fe, NM", "NM/OK", SPC discussion prose) —
+  // the audit battery proved those must keep expanding.
+  t = t.replace(/\bNM\b/g, (m, off) => marineCapsContext(t, off) ? "nautical miles" : m);
   t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*nm\b/gi,
     (m, a, b) => a + " to " + b + (parseFloat(b) === 1 ? " nautical mile" : " nautical miles"));
   t = t.replace(/(\d+(?:\.\d+)?)\s*nm\b/gi,
     (m, a) => a + (parseFloat(a) === 1 ? " nautical mile" : " nautical miles"));
+  // v3.9.49 (audit F4.1): hyphen-glued units — "A 20-NM WIDE
+  // BAND OF SHOWERS". The space-anchored patterns cannot see
+  // them (the hyphen sits where the pattern wants the unit),
+  // so the token reached expandStates and became
+  // "20-New Mexico". A digit glued to the unit by a hyphen is
+  // still number-adjacent; the range patterns above cannot
+  // misfire here (they need a second number after the hyphen).
+  t = t.replace(/(\d+(?:\.\d+)?)-nm\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " nautical mile" : " nautical miles"));
   t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*mb\b/gi,
     (m, a, b) => a + " to " + b + " millibars");
   t = t.replace(/(\d+(?:\.\d+)?)\s*mb\b/gi, (m, a) => a + " millibars");
+  t = t.replace(/(\d+(?:\.\d+)?)-mb\b/gi, (m, a) => a + " millibars");
   t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*SM\b/g,
     (m, a, b) => a + " to " + b + " miles");
   t = t.replace(/(\d+(?:\.\d+)?)\s*SM\b/g, (m, a) => a + " miles");
   return t;
+}
+
+/* The sentence-ish segment around offset `off`, bounded by
+   periods and line breaks — EXCEPT that a period flanked by
+   digits on both sides is a decimal point, not a sentence
+   boundary (v3.9.49, audit F4.3: "VISIBILITY 0.5 NM IN FOG"
+   measured as the 5-letter segment "IN FOG", the all-caps
+   guard never engaged, and IN became Indiana). Shared by
+   inAllCapsRun and the marine-context gate. */
+function capsSegment(s, off) {
+  const digitAt = (i) => i >= 0 && i < s.length && s[i] >= "0" && s[i] <= "9";
+  const boundary = (i) => s[i] === "." && !(digitAt(i - 1) && digitAt(i + 1));
+  let a = 0;
+  for (let i = Math.min(off, s.length) - 1; i >= 0; i--) {
+    if (s[i] === "\n" || boundary(i)) { a = i + 1; break; }
+  }
+  let b = s.length;
+  for (let i = Math.max(0, off); i < s.length; i++) {
+    if (boundary(i)) { b = i; break; }
+  }
+  return s.slice(a, b);
+}
+
+/* Marine vocabulary for the bare-NM gate (audit F4.2): the
+   words of coastal products — the class formatArea treats as
+   marine, plus seas / offshore / surf / marine itself. */
+const MARINE_CONTEXT_WORDS = /\b(WATERS|SEAS|COAST|COASTAL|OFFSHORE|SURF|HARBOR|BAY|GULF|SOUND|STRAIT|OCEAN|MARINE)\b/;
+
+/* Is the token at `off` inside an all-caps MARINE segment?
+   The segment must measure as all-caps prose by the same
+   rule the state guard uses (at least 85% of its letters
+   uppercase, at least 8 letters) AND carry marine vocabulary.
+   Both halves are load-bearing: caps alone would catch SPC
+   discussion prose (where NM is the state and must expand);
+   marine words alone would catch mixed-case prose the audit
+   left to the state expander. */
+function marineCapsContext(s, off) {
+  const seg = capsSegment(s, off);
+  const letters = seg.replace(/[^A-Za-z]/g, "");
+  if (letters.length < 8) return false;
+  const upper = seg.replace(/[^A-Z]/g, "").length;
+  if (upper / letters.length < 0.85) return false;
+  return MARINE_CONTEXT_WORDS.test(seg);
 }
 
 /* State-code tokens that are ALSO ordinary English words.
@@ -1058,9 +1123,9 @@ const EXPAND_STATES_STOP = { IN: 1, OR: 1, ME: 1, HI: 1, OK: 1 };
    of the app's own mixed-case sentences or of a headline like
    "Tornado Warning issued by NWS Norman OK". */
 function inAllCapsRun(s, off) {
-  let a = Math.max(s.lastIndexOf(".", off - 1), s.lastIndexOf("\n", off - 1)) + 1;
-  let b = s.indexOf(".", off);
-  if (b < 0) b = s.length;
+  // v3.9.49: the segment comes from capsSegment, whose bounds
+  // ignore digit-flanked periods — a decimal point is not a
+  // sentence boundary (audit F4.3).
   // The marine expansion (which runs just before this in
   // ttsSpeak) inserts LOWERCASE unit words into the string;
   // they are app insertions, not source prose, so they are
@@ -1069,7 +1134,7 @@ function inAllCapsRun(s, off) {
   // mixed-case and the guard would miss the very sentence it
   // exists for. (The strip is case-sensitive: a source's own
   // uppercase MILES still counts as caps.)
-  const seg = s.slice(a, b).replace(/nautical miles?|millibars|\bmiles\b/g, " ");
+  const seg = capsSegment(s, off).replace(/nautical miles?|millibars|\bmiles\b/g, " ");
   const letters = seg.replace(/[^A-Za-z]/g, "");
   if (letters.length < 8) return false;
   const upper = seg.replace(/[^A-Z]/g, "").length;
@@ -2677,15 +2742,31 @@ function compassDir(lat1, lon1, lat2, lon2) {
   return dirs[Math.round(((brng + 360) % 360) / 45) % 8];
 }
 /* The state floor for a storm cell no warning polygon contains
-   (v3.9.47, audit L2). nexrad_attr carries no county, state, or
-   place fields at all, so the floor resolves the state from data
-   the app already holds: the nearest active alert whose centroid
-   and state both resolve, within 300 miles; failing that, the
-   nearest state center within 600 miles. Returns a state CODE
-   or null. It is a nearest-point heuristic: near a state border
-   it can name the neighboring state when no alert geography
-   resolved first (an El Paso cell sits closer to New Mexico's
-   center than to Texas's), and it never invents a county. */
+   (v3.9.47, audit L2; rebuilt v3.9.49, audit F3 + F1A).
+   nexrad_attr carries no county, state, or place fields at
+   all, so the floor resolves the state from data the app
+   already holds, in this order:
+     1. the nearest active alert whose centroid and state both
+        resolve, within 300 miles (live warning geography
+        outranks every static table);
+     2. the state of the nearest COUNTY CENTROID within 150
+        miles (v3.9.49, audit F3 — Justin approved the
+        county-table lookup explicitly). County centroids tile
+        state borders finely, so border towns resolve to their
+        true state: the centers-only floor called El Paso,
+        Dalhart, and Van Horn "New Mexico" and Amarillo
+        "Oklahoma" (audit Part 2.2). This branch resolves a
+        STATE only — it never names the county in speech, so a
+        bare cell still speaks no county;
+     3. the nearest state center OR sub-state anchor
+        (STATE_FLOOR_ANCHORS) within 600 miles — the anchors
+        cover oversized Alaska, whose regions sit beyond 600
+        miles of its single center (audit F1A). The radius
+        itself does not grow: a bigger radius would worsen the
+        border flips branch 2 exists despite.
+   Returns a state CODE or null. It never invents a county,
+   and a cell beyond every reach (open ocean) still resolves
+   to null — silence over a guessed place. */
 function tvsFloorStateCode(lat, lon) {
   let best = null, bestD = 300;
   for (const f of (currentFeatures || [])) {
@@ -2699,11 +2780,21 @@ function tvsFloorStateCode(lat, lon) {
     } catch (e) {}
   }
   if (best) return best;
+  let bestK = null, bestKD = 150;
+  for (const c of COUNTY_CENTROIDS) {
+    const d = distanceMiles(lat, lon, c[2], c[3]);
+    if (isFinite(d) && d < bestKD) { bestKD = d; bestK = c[1]; }
+  }
+  if (bestK && STATE_NAMES[bestK]) return bestK;
   let bestC = null, bestCD = 600;
   for (const code in STATE_CENTERS) {
     const c = STATE_CENTERS[code];
     const d = distanceMiles(lat, lon, c[0], c[1]);
     if (isFinite(d) && d < bestCD) { bestCD = d; bestC = code; }
+  }
+  for (const a of STATE_FLOOR_ANCHORS) {
+    const d = distanceMiles(lat, lon, a[0], a[1]);
+    if (isFinite(d) && d < bestCD) { bestCD = d; bestC = a[2]; }
   }
   return bestC;
 }
@@ -2815,7 +2906,16 @@ async function loadStormCells() {
               const compass8 = ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"];
               const dirWord = compass8[Math.round(((drct % 360) + 360) % 360 / 45) % 8];
               tvsLine += " It is moving " + dirWord + " at " + mph + " miles an hour.";
-              const tvsCounties = countiesInPath(lat, lon, drct);
+              let tvsCounties = countiesInPath(lat, lon, drct);
+              // Second-chance pass, storm cells ONLY (v3.9.49,
+              // audit F2): Alaska borough centroids are few and
+              // far apart, so a cell can sit inside a borough
+              // whose centroid lies beyond the standard cone
+              // reach and get motion with no destination. Only
+              // when the standard pass found nothing does this
+              // caller retry out to ~200 miles; the shared
+              // projection warnings use is NOT widened.
+              if (!tvsCounties.length) tvsCounties = countiesInPath(lat, lon, drct, 200);
               if (tvsCounties.length) {
                 tvsLine += " It is heading toward " + tvsCounties.map(c => c.phrase).join(" and ") + ".";
               }
@@ -4066,6 +4166,28 @@ function setThreatBanner(p) {
 /* ============ Alert geometry ============ */
 const STATE_CENTERS = { AL:[32.7,-86.9], AK:[61.4,-152.3], AZ:[33.7,-111.5], AR:[34.9,-92.3], CA:[36.1,-119.7], CO:[39,-105.5], CT:[41.6,-72.7], DE:[39.3,-75.5], FL:[27.8,-81.7], GA:[32.9,-83.4], GU:[13.4,144.7], HI:[21.1,-157.5], ID:[44.2,-114.5], IL:[40,-89.2], IN:[39.8,-86.1], IA:[42,-93.5], KS:[38.5,-98.4], KY:[37.5,-85.3], LA:[31,-92], ME:[45.3,-69.4], MD:[39.1,-76.6], MA:[42.2,-71.5], MI:[43.9,-84.9], MN:[46.3,-94.2], MS:[32.7,-89.6], MO:[38.4,-92.5], MT:[46.9,-110], NE:[41.1,-99.9], NV:[38.3,-116.4], NH:[43.4,-71.5], NJ:[40.3,-74.5], NM:[34.8,-106.2], NY:[42.1,-74.9], NC:[35.6,-79], ND:[47.4,-100.5], OH:[40.4,-82.9], OK:[35.5,-97.5], OR:[44,-120.5], PA:[41,-77.5], PR:[18.2,-66.3], RI:[41.7,-71.5], SC:[33.8,-80.9], SD:[44.2,-99.4], TN:[35.7,-86.7], TX:[31,-100], UT:[39.5,-111.4], VT:[44.0,-72.7], VA:[37.9,-78.1], WA:[47.4,-120.5], WV:[38.6,-80.6], WI:[44.3,-89.5], WY:[42.8,-107.6], DC:[38.9,-77] };
 
+/* Sub-state anchor points for the storm-cell state floor
+   (v3.9.49, audit F1A): [lat, lon, state code]. One center
+   cannot cover Alaska — it is ~1,400 miles across, and its
+   panhandle, Aleutian, and North Slope county centroids sit
+   604–1,235 miles from the single center, beyond the floor's
+   600-mile reach, so whole regions resolved to silence. The
+   anchors are consulted by the floor's center branch under
+   the same nearest-within-600-miles rule; they name a state
+   only, never a county, and cells genuinely far from every
+   anchor (open ocean) still resolve to silence. Alaska is
+   the only state whose county centroids outrange its center
+   (verified against the centroid table); every other state's
+   populated land is tiled by the county-centroid branch long
+   before this branch is reached. */
+const STATE_FLOOR_ANCHORS = [
+  [58.30, -134.42, "AK"], // Juneau — the panhandle
+  [53.88, -166.54, "AK"], // Dutch Harbor — the Aleutians
+  [64.84, -147.72, "AK"], // Fairbanks — the Interior
+  [71.29, -156.79, "AK"], // Utqiagvik — the North Slope
+  [64.50, -165.40, "AK"], // Nome — the Bering Strait coast
+];
+
 function stateCentroidFromArea(areaDesc) {
   if (!areaDesc) return null;
   const m = areaDesc.match(/\b([A-Z]{2})\b/);
@@ -4442,7 +4564,18 @@ function formatArea(p) {
     const list = uniq.length > 2
       ? uniq.slice(0, -1).join(", ") + ", and " + uniq[uniq.length - 1]
       : uniq.join(" and ");
-    chunks.push(st && STATE_NAMES[st] ? (STATE_NAMES[st] + ": " + list + " " + unitWord) : (list + " " + unitWord));
+    // Never double the unit word (v3.9.49, cosmetic — audit
+    // incidental): an Alaska name that already carries it
+    // ("City and Borough of Juneau", "Juneau Borough and
+    // Northern Admiralty Island") must not gain a trailing
+    // "borough" from the chunk's own unit word. Only the LAST
+    // name is checked — it is the one the unit word attaches
+    // to; an earlier name carrying the word keeps the chunk's
+    // unit word, which then belongs to the last name.
+    const baseUnit = { counties: "county", parishes: "parish", boroughs: "borough", zones: "zone" }[unitWord] || unitWord;
+    const lastName = uniq[uniq.length - 1] || "";
+    const tail = new RegExp("\\b" + baseUnit + "\\b", "i").test(lastName) ? "" : " " + unitWord;
+    chunks.push(st && STATE_NAMES[st] ? (STATE_NAMES[st] + ": " + list + tail) : (list + tail));
   }
   return chunks.join(". ");
 }
@@ -5836,11 +5969,16 @@ function countyPhrase(row) {
    toward"), never as a promise: a centroid is not a boundary,
    and storms turn. Rows carry their coordinates so callers
    can test them against warning polygons. */
-function countiesInPath(lat, lon, dirDeg) {
+function countiesInPath(lat, lon, dirDeg, maxD) {
+  // The standard reach is 15–120 miles. maxD widens ONLY the
+  // far edge, and only the storm-cell caller passes it (the
+  // v3.9.49 second-chance pass, audit F2); warnings keep the
+  // standard cone — DD6 pins their 15–120 behavior.
+  const far = (typeof maxD === "number" && maxD > 120) ? maxD : 120;
   const hits = [];
   for (const c of COUNTY_CENTROIDS) {
     const d = distanceMiles(lat, lon, c[2], c[3]);
-    if (d < 15 || d > 120) continue;
+    if (d < 15 || d > far) continue;
     let diff = Math.abs(bearingDeg(lat, lon, c[2], c[3]) - dirDeg) % 360;
     if (diff > 180) diff = 360 - diff;
     if (diff <= 25) hits.push({ phrase: countyPhrase(c), lat: c[2], lon: c[3], d: d });
@@ -8442,6 +8580,12 @@ const SESSION_ALIVE_KEY = "session_alive";
 const SESSION_CLEAN_KEY = "session_clean_exit";
 const SESSION_COUNT_KEY = "session_boot_count";
 const SESSION_RELOAD_WINDOW_MS = 10 * 60 * 1000;
+/* The boot's reload verdict, stashed by noteSessionBoot
+   (v3.9.49, audit F5): the B5 boot-timing entry consults it —
+   a warm reload is not a startup and must not print a
+   "started in 0.0 seconds" scorecard. One source of truth:
+   only noteSessionBoot sets this. */
+let sessionWasReload = false;
 function noteSessionBoot() {
   let wrote = false;
   try {
@@ -8456,6 +8600,7 @@ function noteSessionBoot() {
       addReport("App: the screen reloaded and the tour restarted.");
       wrote = true;
     }
+    sessionWasReload = wrote;
   } catch (e) {}
   try {
     setInterval(() => {
@@ -9000,17 +9145,40 @@ function tickClock() {
 const BOOT_T0 = Date.now();
 let bootPaintAt = 0, bootVoiceReadyAt = 0, bootSpeechAt = 0, bootTimingLogged = false;
 function bootSecs(t) { return (Math.max(0, t - BOOT_T0) / 1000).toFixed(1); }
-function noteBootPaint() { if (!bootPaintAt) bootPaintAt = Date.now(); }
+function noteBootPaint() {
+  if (bootPaintAt) return;
+  bootPaintAt = Date.now();
+  // v3.9.49 (audit F5): if the first speech beat the first
+  // paint, the timing entry was deferred — log it now that
+  // both stamps exist, so the entry can never print a "?".
+  maybeLogBootTiming();
+}
 function maybeLogBootTiming() {
   if (bootTimingLogged || !bootSpeechAt) return;
+  // v3.9.49 (audit F5): on a warm reload only the page died —
+  // the native voice engine survives, so every milestone
+  // collapses into the first tick and the entry printed one
+  // measurement three times ("started in 0.0 seconds"). A
+  // reload is not a startup: the session record already wrote
+  // its own truthful entry for the event, so the scorecard is
+  // suppressed here and written only for genuine starts.
+  if (sessionWasReload) { bootTimingLogged = true; return; }
+  // Never print a missing stamp: if speech somehow fired
+  // before the first paint, defer — noteBootPaint re-invokes
+  // this the moment the paint stamp lands.
+  if (!bootPaintAt) return;
   bootTimingLogged = true;
   try {
-    if (!bootVoiceReadyAt && typeof LynxosTts !== "undefined" && LynxosTts.isReady && LynxosTts.isReady()) {
+    if (!bootVoiceReadyAt) {
+      // Speech is itself proof the voice was ready by now:
+      // the readiness poll normally stamps this long before
+      // the first utterance on a cold start; if it has not,
+      // the speech time is the honest bound, not a "?".
       bootVoiceReadyAt = bootSpeechAt;
     }
     addReport("App: started in " + bootSecs(bootSpeechAt) + " seconds (first picture " +
-      (bootPaintAt ? bootSecs(bootPaintAt) : "?") + " s, voice ready " +
-      (bootVoiceReadyAt ? bootSecs(bootVoiceReadyAt) : "?") + " s, first report " +
+      bootSecs(bootPaintAt) + " s, voice ready " +
+      bootSecs(bootVoiceReadyAt) + " s, first report " +
       bootSecs(bootSpeechAt) + " s).");
   } catch (e) {}
 }
@@ -9055,6 +9223,13 @@ syncMusicToggle();
 updateLocStatus();
 tickClock();
 setInterval(tickClock, 30000);
+// v3.9.39: record an unclean reload (a killed page, a dead
+// renderer) before anything else writes to Reports this session.
+// v3.9.49 (audit F5): hoisted above the startup line — its
+// verdict (sessionWasReload) gates the B5 boot-timing entry,
+// and the reload entry now precedes the startup line in
+// Reports instead of trailing it.
+try { noteSessionBoot(); } catch (e) {}
 // v3.9.44 (B1+B5): the startup line is queued and the boot clock
 // armed BEFORE the map builds and the first poll fires — on a
 // cold TV start these are the first things the app does, not the
@@ -9075,9 +9250,6 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
     } catch (e) {}
   }, 3000);
 }
-  // v3.9.39: record an unclean reload (a killed page, a dead
-  // renderer) before anything else writes to Reports this session.
-  try { noteSessionBoot(); } catch (e) {}
   // If anything went wrong last run, say so out loud (one short line) before
   // the normal startup — native crashes come from getLastCrash(), script
   // errors from the last_js_error key.
