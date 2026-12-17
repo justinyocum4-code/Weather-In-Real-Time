@@ -887,14 +887,6 @@ svg.leaflet-image-layer.leaflet-interactive path {
       <button type="button" class="toggle" id="tgl-voice" aria-pressed="true">On</button>
     </div>
     <div class="setting-row">
-      <span>Voice (device voice or Deepgram)</span>
-      <button type="button" class="toggle" id="tgl-voice-engine" aria-pressed="true" style="min-width:140px;">Deepgram</button>
-    </div>
-    <div class="setting-row">
-      <span>Deepgram voice</span>
-      <button type="button" class="toggle" id="tgl-dg-voice" aria-pressed="true" style="min-width:140px;">Orion</button>
-    </div>
-    <div class="setting-row">
       <span>Quiet hours (10pm–7am, major warnings only)</span>
       <button type="button" class="toggle" id="tgl-quiet" aria-pressed="true">On</button>
     </div>
@@ -961,8 +953,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.56";
-const WRT_VERSION_CODE = 114;
+const WRT_VERSION = "3.9.57";
+const WRT_VERSION_CODE = 115;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1264,509 +1256,14 @@ function normalizeSpokenUnits(text) {
 let utteranceSeq = 0;
 const pvIdMap = {}; // native utterance id -> our speaker id
 
-/* ============ Deepgram meantime voice (v3.9.51) ============
-   A second voice engine beside the device voice: Deepgram's
-   Aura text-to-speech, fetched as a complete MP3 per utterance
-   and played through ONE shared Audio element. It is a MEANTIME
-   voice — it covers the weeks while the app's own cloned voice
-   pack is being trained — so it is built to be removable.
-   The v3.9.51–v3.9.53 fail-safe design: ANY Deepgram failure
-   (no key, network down, an error status, an audio error)
-   handed THAT utterance to the device voice instead, and
-   three failures in a row ended Deepgram for the session,
-   with one Reports entry; a success reset the count.
-   v3.9.54 (NO-FALLBACK TEST BUILD — Justin's experiment,
-   Dec 16, 2026): the device voice is taken out completely.
-   Deepgram is the ONLY voice: the stored engine setting no
-   longer routes anything (the Settings UI stays; dispatch
-   ignores it), there is no session latch, and a failed
-   utterance is SKIPPED — logged once per failure streak,
-   with its reason — while the tour moves on. With no key
-   baked in there is no voice at all: that state is written
-   to Reports once at boot (noteNoVoiceKey) and utterances
-   skip without stalling. The device-voice code stays in
-   the file (ttsSpeakNative and the native readiness
-   machinery), unused by the dispatch, so restoring the
-   fallback is a small build: re-point the ttsSpeak
-   dispatch, restore dgShouldTry's setting/latch conditions
-   and dgSpeak's handover, and drop the pump gate's
-   capability condition.
-   The key is injected at build time from the DEEPGRAM_KEY repo
-   secret, exactly like TOMTOM_KEY below. Completion discipline mirrors the native
-   path exactly: a Deepgram utterance finishes by calling
-   presenter.onUtteranceDone with its page speaker id, once —
-   the media element's own "ended" event is the finish signal,
-   and unlike the device engine's callback (see settleThenNext)
-   it cannot fire early: it fires when the media timeline
-   reaches the end of the file, never before. Interruption runs
-   through ttsStop like everything else: the shared element is
-   paused and the utterance token invalidated, so a fetch that
-   resolves late can never start playing a stale report. */
-const DEEPGRAM_KEY = "%%DEEPGRAM_KEY%%";
-const DG_MODELS = { orion: "aura-2-orion-en", zeus: "aura-2-zeus-en", athena: "aura-2-athena-en" };
-const DG_FETCH_TIMEOUT_MS = 10000; // fetch phase only (connect + response headers): a healthy fetch lands in ~0.2-2 s; 10 s is a hang, not a wait
-const DG_BLOB_TIMEOUT_MS = 10000; // v3.9.53 (audit item 6): the body — download + blob materialization — gets its OWN 10 s; the two phases used to share the fetch timer, so a fast fetch with a slow body under TV load was scored as a hang
-/* v3.9.55 (items 4+5): the retry and the startup grace. The
-   retry re-runs a stalled or broken DOWNLOAD once, immediately,
-   with fresh budgets of its own (10 s per phase — the standard
-   budgets above). The grace widens the FIRST attempt's budgets
-   to 15 s per phase during the first 60 s after this page
-   loaded: both of the phone's v3.9.54 skips were 10 s download
-   timeouts inside the boot minute, when the WebView is also
-   parsing the page, building the map and walking the first
-   alert pages. Bound math: the worst pre-playback stack inside
-   the grace window is 15 s (grace fetch timeout) + 20 s (the
-   retry's two phases) = 35 s. The reconcile safeguard's first
-   look comes at max(30 s, len x 100 ms + 15 s) — for a short
-   report that can land mid-retry, which is exactly why item 7
-   makes the safeguard judge a Deepgram utterance by its STATE
-   (still fetching / downloading / playing) and re-arm instead
-   of resolving; the absolute cap behind it (max(45 s,
-   len x 800 ms)) still bounds the whole attempt. After the
-   grace window the stack is 10 + 20 = 30 s. DG_BOOT_T0 is
-   stamped HERE, with the voice constants — not in the Boot
-   section — so the window is measured from the moment the
-   voice machinery exists. */
-const DG_RETRY_TIMEOUT_MS = 10000; // per phase, for the one retry
-const DG_GRACE_FETCH_MS = 15000;
-const DG_GRACE_BLOB_MS = 15000;
-const DG_GRACE_WINDOW_MS = 60000;
-const DG_BOOT_T0 = Date.now();
-/* v3.9.55 (items 7 + 11a): where the live Deepgram utterance
-   stands — "" when none is in flight, else "fetch" (waiting on
-   the speak request), "download" (waiting on the audio body)
-   or "playing". reconcileUtterance reads it to judge liveness;
-   the lost-signal entry names it. Only the LIVE path writes it
-   (the item-6 prefetch deliberately does not). */
-let dgPhase = "";
-/* v3.9.55 (item 6): the gate-time audio prefetch — a single
-   slot holding chunk blobs fetched while the map flies, keyed
-   by the exact utterance text. dgSpeak consumes and clears
-   it; a prefetch that fails leaves no slot, and dgSpeak simply
-   fetches for itself, exactly as before. */
-let dgAudioCache = null;
-const DG_SPLIT_CHARS = 1400; // utterances longer than this are fetched in sentence-boundary pieces
-const DG_MAX_FAILURES = 3; // v3.9.51–53: consecutive failures before the session fell back for good — v3.9.54 has no latch; kept as the record of the old threshold
-let dgFailCount = 0; // consecutive-failure streak — in v3.9.54 pure logging state (the streak's first failure writes one Reports entry; a success resets it)
-let dgSessionOff = false; // the v3.9.51–53 session latch — never set in v3.9.54; kept because the Settings status line and the toggle handler still read/clear it
-let dgFallbackReported = false; // the v3.9.51–53 latch-entry guard — unused in v3.9.54; the toggle handler still clears it
-let dgLiveId = null; // page speaker id the Deepgram layer currently owns (null = none)
-let dgToken = 0; // bumped on every invalidation: a stale fetch/audio callback checks it and stays silent
-let dgAudio = null; // the ONE shared Audio element
-let dgBlobUrl = null; // the live element's blob URL, revoked on release
-
-function dgKeyPresent() {
-  // Mirrors the TOMTOM_KEY guard: an unreplaced placeholder
-  // (the string still starts with %%) or an empty key means the
-  // build carried no secret, and the engine is simply absent.
-  return !!DEEPGRAM_KEY && DEEPGRAM_KEY.indexOf("%%") !== 0;
-}
-function voiceEngineSetting() {
-  try {
-    if (typeof store !== "undefined" && store.get) {
-      return store.get("voiceEngine", "deepgram") === "deepgram" ? "deepgram" : "device";
-    }
-  } catch (e) {}
-  return "device";
-}
-function dgVoiceSetting() {
-  let v = "orion";
-  try { if (typeof store !== "undefined" && store.get) v = store.get("dgVoice", "orion"); } catch (e) {}
-  return DG_MODELS[v] ? v : "orion";
-}
-function dgVoiceLabel() {
-  const v = dgVoiceSetting();
-  return v.charAt(0).toUpperCase() + v.slice(1);
-}
-function dgModel() { return DG_MODELS[dgVoiceSetting()]; }
-/* v3.9.54 (no-fallback test build): the only question left
-   is whether Deepgram can run here — a real key and the
-   platform primitives. The stored engine setting no longer
-   routes anything (even a stored "device" choice speaks
-   through Deepgram in this build), and there is no session
-   latch to consult. dgShouldTry's only caller is ttsSpeak. */
-function dgShouldTry() {
-  return dgKeyPresent() && typeof fetch === "function" && typeof Audio !== "undefined";
-}
-
-function dgReleaseAudio() {
-  if (dgAudio) {
-    try { dgAudio.onended = null; dgAudio.onerror = null; } catch (e) {}
-    try { dgAudio.pause(); } catch (e) {}
-  }
-  if (dgBlobUrl) {
-    try { if (typeof URL !== "undefined" && URL.revokeObjectURL) URL.revokeObjectURL(dgBlobUrl); } catch (e) {}
-    dgBlobUrl = null;
-  }
-}
-
-/* Invalidate whatever Deepgram utterance is live: stop the
-   element and bump the token, so an in-flight fetch resolving
-   later discards its audio instead of playing a stale report.
-   Called from ttsStop — the presenter's one interruption path —
-   so a clear(), an urgent cut-in, and the voice toggle all stop
-   Deepgram exactly the way they stop the device voice. */
-function dgInvalidate() {
-  dgToken++;
-  dgLiveId = null;
-  // v3.9.55: the phase and any prefetched audio die with the
-  // utterance — a later report must never inherit either.
-  dgPhase = "";
-  dgAudioCache = null;
-  dgReleaseAudio();
-}
-
-/* v3.9.53 (audit item 4): a failure now carries its REASON —
-   which phase failed, and what the service answered — because
-   the TV's Dec 16 drop was undiagnosable from Reports by
-   design: fail() knew the cause at the failure point and threw
-   it away, and failures 1-2 of a streak wrote nothing at all.
-   Now the first failure of a streak writes one entry naming
-   the reason, and the latch entry names the last reason. A
-   success (or a hand re-pick of Deepgram, item 1) starts a new
-   streak.
-   v3.9.54 (no-fallback test build): the latch is gone — no
-   streak, however long, stops later reports from trying
-   Deepgram — and the first-failure entry now says the report
-   was SKIPPED, because no device voice reads it instead.
-   The reason machinery itself is unchanged. */
-let dgLastFailReason = "";
-function dgErrName(e) {
-  try { if (e && e.name) return String(e.name); } catch (x) {}
-  return "unknown error";
-}
-function dgNoteFailure(reason) {
-  dgFailCount++;
-  const r = reason || "an unknown error";
-  dgLastFailReason = r;
-  if (dgFailCount === 1) {
-    try { addReport("Voice: Deepgram failed (" + r + "), so that report was skipped. Deepgram will be tried again with the next report."); } catch (e) {}
-  }
-  // v3.9.54: no latch branch — dgSessionOff is never set in
-  // this build, so every later report gets its own independent
-  // Deepgram attempt. Failures past the first in a streak stay
-  // silent (no per-utterance spam), exactly as before.
-}
-
-/* v3.9.54 (no-fallback test build): with no key baked in
-   there is NO voice in this build at all — the state is
-   written to Reports once at boot (the Boot section calls
-   this), so a silent build is never a mystery, and
-   utterances skip without stalling (see the ttsSpeak
-   dispatch). The guard makes it once per page load however
-   often it is called. */
-let dgNoKeyBootLogged = false;
-function noteNoVoiceKey() {
-  if (dgNoKeyBootLogged || dgKeyPresent()) return;
-  dgNoKeyBootLogged = true;
-  try { addReport("Voice: this build has no Deepgram key in it, so it has no voice — reports are still gathered and shown, they just cannot be read aloud."); } catch (e) {}
-}
-
-/* v3.9.55 (item 5): the budgets for a first attempt right
-   now — the grace pair inside the startup window, the
-   standard pair after it. */
-function dgBudgets() {
-  if (Date.now() - DG_BOOT_T0 < DG_GRACE_WINDOW_MS) {
-    return { fetchMs: DG_GRACE_FETCH_MS, blobMs: DG_GRACE_BLOB_MS };
-  }
-  return { fetchMs: DG_FETCH_TIMEOUT_MS, blobMs: DG_BLOB_TIMEOUT_MS };
-}
-
-/* v3.9.55 (items 4+5): one chunk's audio acquisition — the
-   fetch phase and the body phase under SEPARATE budgets (the
-   v3.9.53 split, preserved), resolving with the blob and
-   rejecting with an Error whose message IS the spoken-form
-   reason the failure entry has always carried. A rejection
-   from a phase that can stall or break mid-transfer (either
-   timeout, or a body that fails) is tagged retryable: the
-   caller re-runs the whole acquisition once (item 4). A
-   definitive answer from the service (an HTTP error) or a
-   request that never reached it is NOT retried — it would
-   fail identically, and a hard-down service must not see
-   double traffic for every report. trackPhase is true only
-   for the live utterance's own acquisition; the item-6
-   prefetch passes false so it never impersonates the live
-   utterance's state. */
-function dgFetchChunkAudio(chunk, budgets, trackPhase) {
-  return new Promise((resolve, reject) => {
-    let ctl = null;
-    try { if (typeof AbortController !== "undefined") ctl = new AbortController(); } catch (e) {}
-    if (trackPhase) dgPhase = "fetch";
-    const fetchTo = setTimeout(() => {
-      try { if (ctl && ctl.abort) ctl.abort(); } catch (e) {}
-      const err = new Error("the voice fetch timed out after " + Math.round(budgets.fetchMs / 1000) + " seconds");
-      err.retryable = true;
-      reject(err);
-    }, budgets.fetchMs);
-    let fetchPromise;
-    try {
-      fetchPromise = fetch("https://api.deepgram.com/v1/speak?model=" + dgModel() + "&encoding=mp3", {
-        method: "POST",
-        headers: { "Authorization": "Token " + DEEPGRAM_KEY, "Content-Type": "application/json" },
-        body: JSON.stringify({ text: chunk }),
-        signal: ctl ? ctl.signal : undefined
-      });
-    } catch (e) {
-      clearTimeout(fetchTo);
-      reject(new Error("the voice service could not be reached (" + dgErrName(e) + ")"));
-      return;
-    }
-    Promise.resolve(fetchPromise).then((resp) => {
-      clearTimeout(fetchTo);
-      if (!resp || !resp.ok) {
-        reject(new Error("the voice service answered with error " + (resp ? resp.status : "no response")));
-        return;
-      }
-      if (trackPhase) dgPhase = "download";
-      const blobTo = setTimeout(() => {
-        try { if (ctl && ctl.abort) ctl.abort(); } catch (e) {}
-        const err = new Error("the voice audio download timed out after " + Math.round(budgets.blobMs / 1000) + " seconds");
-        err.retryable = true;
-        reject(err);
-      }, budgets.blobMs);
-      let blobPromise;
-      try { blobPromise = resp.blob(); } catch (e) {
-        clearTimeout(blobTo);
-        const err = new Error("the voice audio download failed (" + dgErrName(e) + ")");
-        err.retryable = true;
-        reject(err);
-        return;
-      }
-      Promise.resolve(blobPromise).then((blob) => {
-        clearTimeout(blobTo);
-        resolve(blob);
-      }, (e) => {
-        clearTimeout(blobTo);
-        const err = new Error("the voice audio download failed (" + dgErrName(e) + ")");
-        err.retryable = true;
-        reject(err);
-      });
-    }, (e) => {
-      clearTimeout(fetchTo);
-      reject(new Error("the voice service could not be reached (" + dgErrName(e) + ")"));
-    });
-  });
-}
-
-/* v3.9.55 (item 6): voice-first sequencing. The boot line
-   already speaks first by construction (it is queued before
-   the map exists), and the opening summary has no gate — the
-   utterance whose Deepgram fetch used to wait was the first
-   LOCATED report: its fetch began only after the boot
-   pre-flight and tile wait settled, seconds into the report's
-   turn, straight into the contention that made downloads time
-   out. The presenter's gate now calls this the moment a gated
-   item is taken: the chunk fetches run DURING the flight, so
-   by the time the gate settles the audio is in hand (or the
-   failure already known) and dgSpeak plays from the slot
-   instead of fetching. Failures are silent here — a missing
-   or partial slot just means dgSpeak fetches for itself,
-   with its retry, exactly as before. */
-function dgPrefetchAudio(text) {
-  try {
-    if (!dgShouldTry() || !text) return;
-    if (dgAudioCache && dgAudioCache.text === text &&
-        Date.now() - dgAudioCache.at < 120000) return;
-    let chunks = [text];
-    if (text.length > DG_SPLIT_CHARS && typeof chunkText === "function") {
-      try {
-        const c = chunkText(text, DG_SPLIT_CHARS);
-        if (c && c.length) chunks = c;
-      } catch (e) {}
-    }
-    const budgets = dgBudgets();
-    const slot = { text: text, chunks: [], at: Date.now() };
-    dgAudioCache = slot;
-    (async () => {
-      try {
-        for (let i = 0; i < chunks.length; i++) {
-          if (dgAudioCache !== slot) return; // consumed or superseded
-          slot.chunks[i] = await dgFetchChunkAudio(chunks[i], budgets, false);
-        }
-      } catch (e) {
-        if (dgAudioCache === slot) dgAudioCache = null;
-      }
-    })();
-  } catch (e) {}
-}
-
-/* v3.9.55 (item 7): is the Deepgram utterance for id genuinely
-   in flight — acquiring its audio, or the element audibly
-   playing it? This, not the native engine's isSpeaking, is
-   the liveness reconcileUtterance judges for a Deepgram
-   utterance. An element that exists but is paused or ended
-   with its finish event never delivered is NOT in flight:
-   the safeguard resolves it (and item 9 invalidates it). */
-function dgUtteranceInFlight(id) {
-  if (dgLiveId !== id) return false;
-  if (dgPhase === "fetch" || dgPhase === "download") return true;
-  if (dgPhase === "playing" && dgAudio) {
-    try { return !dgAudio.paused && !dgAudio.ended; } catch (e) { return false; }
-  }
-  return false;
-}
-
-/* v3.9.55 (item 11a): where a Deepgram utterance stands, in
-   plain words, for the lost-signal entry — the Dec 16 TV
-   entries could not say whether the good voice was still
-   fetching, downloading, playing, or gone. Read BEFORE any
-   invalidation: afterwards the state is wiped by design. */
-function dgStateDescription(id) {
-  if (dgLiveId !== id) return "The good voice was not working on this report anymore.";
-  if (dgPhase === "fetch") return "The good voice was still fetching its audio.";
-  if (dgPhase === "download") return "The good voice was still downloading its audio.";
-  if (dgPhase === "playing") {
-    let extra = "";
-    try {
-      if (dgAudio && isFinite(dgAudio.currentTime) && isFinite(dgAudio.duration) && dgAudio.duration > 0) {
-        extra = " (" + Math.round(dgAudio.currentTime) + " seconds in, of " + Math.round(dgAudio.duration) +
-          " seconds" + (dgAudio.paused ? ", paused" : "") + ")";
-      } else if (dgAudio && dgAudio.paused) extra = " (paused)";
-    } catch (e) {}
-    return "The good voice audio was playing" + extra + ".";
-  }
-  return "The good voice was between steps.";
-}
-
-/* Speak one utterance through Deepgram under the page speaker
-   id the presenter already issued. Long utterances are split
-   at sentence boundaries (chunkText, the same splitter the
-   mesoscale discussions use) into sequential fetches played
-   back-to-back; the utterance completes only after the FINAL
-   piece ends. Any failure skips the not-yet-played remainder
-   (v3.9.54: there is no device voice to hand it to) and
-   resolves the utterance through the presenter at once — the
-   presenter never sees a stall. (v3.9.51–v3.9.53 handed the
-   remainder to the device voice under the same id instead.) */
-function dgSpeak(id, text, score) {
-  const token = ++dgToken;
-  dgLiveId = id;
-  let chunks = [text];
-  if (text.length > DG_SPLIT_CHARS && typeof chunkText === "function") {
-    try {
-      const c = chunkText(text, DG_SPLIT_CHARS);
-      if (c && c.length) chunks = c;
-    } catch (e) {}
-  }
-  /* v3.9.55 (item 6): the gate-time prefetch, if it fetched
-     this exact text, hands its chunk blobs over — playback
-     then starts the moment the gate settles instead of after
-     a fresh download. A chunk the prefetch had not reached
-     (or a slot from a failed prefetch, which leaves none) is
-     fetched here as always. */
-  let cachedChunks = null;
-  if (dgAudioCache && dgAudioCache.text === text) {
-    cachedChunks = dgAudioCache.chunks;
-    dgAudioCache = null;
-  }
-  let idx = 0;
-  let finished = false;
-  let playTimer = null; // v3.9.55 (item 8): the playback watchdog
-  const clearPlayTimer = () => { if (playTimer) { clearTimeout(playTimer); playTimer = null; } };
-  const live = () => !finished && token === dgToken && dgLiveId === id;
-  const finishOk = () => {
-    if (!live()) return;
-    finished = true;
-    clearPlayTimer();
-    dgPhase = "";
-    dgFailCount = 0; // a success resets the consecutive-failure count
-    dgLiveId = null;
-    dgReleaseAudio();
-    // v3.9.55 (item 11c): the boot record learns how the first
-    // utterance resolved (guarded: the boot section is not
-    // part of every extract the narration core runs in).
-    try { noteFirstUtteranceResolution(id, "the good voice (Deepgram — " + dgVoiceLabel() + ") read it in full"); } catch (e) {}
-    try { presenter.onUtteranceDone(id); } catch (e) {}
-  };
-  const fail = (reason) => {
-    if (!live()) return;
-    finished = true;
-    clearPlayTimer();
-    dgPhase = "";
-    dgLiveId = null;
-    dgReleaseAudio();
-    dgNoteFailure(reason);
-    // v3.9.54 (no-fallback test build): there is no device
-    // voice to hand the not-yet-played remainder to — the
-    // utterance is SKIPPED, and the presenter resolves it
-    // now so the tour moves on to the next report. The
-    // item's exact-end flag (doSpeak set it when this
-    // utterance went to Deepgram) deliberately STAYS set:
-    // the v3.9.51–53 delete existed because the remainder
-    // went to the device engine, whose finish callback can
-    // fire early and must be distrusted in full. Here
-    // nothing was handed anywhere, and no audio is playing
-    // or will play for this utterance — every failure
-    // origin is pre-playback or a stopped element — so the
-    // settle floor's short exact-end guard is the right
-    // treatment: the skip costs about a second of settle,
-    // not the full per-character floor.
-    try { noteFirstUtteranceResolution(id, "the good voice (Deepgram — " + dgVoiceLabel() + ") could not read it, so it was skipped (" + reason + ")"); } catch (e) {}
-    try { presenter.onUtteranceDone(id); } catch (e) {}
-  };
-  /* v3.9.55 (items 4+5): acquisition runs through
-     dgFetchChunkAudio — the v3.9.53 phase split, with the
-     budgets now chosen per attempt: the startup grace pair
-     inside the first minute, the standard pair after, and
-     ONE immediate retry (fresh 10 s budgets) when a download
-     stalls or breaks. The skip, when it comes, carries the
-     FINAL attempt's reason. Interruption still wins over
-     everything: every step re-checks live(), and ttsStop's
-     dgInvalidate kills the token, so a retry in flight when
-     the report is cut can never play stale audio. */
-  const playChunk = () => {
-    if (!live()) return;
-    if (idx >= chunks.length) { finishOk(); return; }
-    const chunk = chunks[idx];
-    const fromCache = cachedChunks && cachedChunks[idx] ? cachedChunks[idx] : null;
-    const acquire = fromCache ? Promise.resolve(fromCache)
-      : dgFetchChunkAudio(chunk, dgBudgets(), true).catch((e1) => {
-          if (!live()) throw e1;
-          if (e1 && e1.retryable) {
-            return dgFetchChunkAudio(chunk, { fetchMs: DG_RETRY_TIMEOUT_MS, blobMs: DG_RETRY_TIMEOUT_MS }, true);
-          }
-          throw e1;
-        });
-    acquire.then((blob) => {
-      if (!live()) return; // interrupted while fetching: discard, never play
-      if (!blob || typeof URL === "undefined" || !URL.createObjectURL) { fail("the voice audio could not be prepared for playback"); return; }
-      dgReleaseAudio();
-      if (!dgAudio) {
-        try { dgAudio = new Audio(); } catch (e) { fail("the voice audio player could not start"); return; }
-      }
-      try { dgBlobUrl = URL.createObjectURL(blob); } catch (e) { fail("the voice audio could not be prepared for playback"); return; }
-      dgPhase = "playing";
-      dgAudio.onended = () => { clearPlayTimer(); idx++; playChunk(); };
-      dgAudio.onerror = () => { fail("the voice audio failed to play"); };
-      dgAudio.src = dgBlobUrl;
-      /* v3.9.55 (item 8): the playback phase gets a budget of
-         its own. Every other phase had a timer; playback had
-         none — an element that starts and then stalls (or
-         never raises "ended" for a blob MP3 on the TV media
-         stack, the lost-signal audit's prime suspect) left
-         the utterance to the reconcile safeguard's wall
-         clock. The bound is generous — Deepgram delivers at
-         roughly 66 ms per character, so 150 ms per character
-         plus 10 s of start-up slack is more than double the
-         expected play time, floored at 8 s — and its expiry
-         resolves through the same skip path with its own
-         named reason. */
-      clearPlayTimer();
-      playTimer = setTimeout(() => {
-        playTimer = null;
-        fail("the voice audio started but never finished");
-      }, Math.max(8000, Math.round(chunk.length * 150) + 10000));
-      let playResult = null;
-      try { playResult = dgAudio.play(); } catch (e) { fail("the voice audio failed to play"); return; }
-      if (playResult && typeof playResult.catch === "function") playResult.catch((e) => { fail("the voice audio was refused (" + dgErrName(e) + ")"); });
-    }, (e) => {
-      if (!live()) return;
-      fail(e && e.message ? e.message : "the voice service could not be reached (unknown error)");
-    });
-  };
-  playChunk();
-}
-
+/* v3.9.57: the streamed meantime voice that lived here
+   (v3.9.51–v3.9.56) is REMOVED at Justin's order (Dec 17,
+   2026): the device voice is the only voice again, until
+   the app's own trained voice pack is ready to take its
+   place. Nothing of that engine remains — no download, no
+   retry, no skip: an utterance is handed to the native
+   device voice by ttsSpeak below, exactly as before
+   v3.9.51. */
 /* v3.9.55 (item 11c): the session's first utterance id —
    the boot record matches resolutions against it. */
 let bootFirstId = "";
@@ -1794,52 +1291,15 @@ function ttsSpeak(text, score) {
   // Declared beside ttsSpeak because ttsSpeak is its only
   // writer; the boot section only reads it.
   if (!bootFirstId) bootFirstId = id;
-  // v3.9.51: the Deepgram engine, when selected and usable,
-  // takes the utterance from here; it returns the id at once
-  // and completes (or falls back to the device voice) async.
-  // v3.9.54 (no-fallback test build): Deepgram is the ONLY
-  // voice — dgShouldTry no longer consults the stored engine
-  // setting or a session latch, so every utterance in a real
-  // build goes through dgSpeak. If Deepgram cannot run on a
-  // platform that HAS the primitives (above all: no key was
-  // baked into this build), the utterance is SKIPPED, never
-  // handed to the device voice: it resolves through the
-  // presenter on the next tick — doSpeak must finish its
-  // bookkeeping first, because onUtteranceDone only accepts
-  // the id the presenter is already tracking — and dgLiveId
-  // is lent to the skip so doSpeak flags the item exact-end
-  // and the settle floor stays at its short guard instead of
-  // charging the full per-character floor for silence. The
-  // native return below is unreachable in a real build (a
-  // WebView always has fetch + Audio); it remains so the
-  // fallback can be restored by re-pointing this dispatch.
-  if (dgShouldTry()) {
-    dgSpeak(id, text, score);
-    return id;
-  }
-  if (typeof fetch === "function" && typeof Audio !== "undefined") {
-    dgLiveId = id;
-    setTimeout(() => {
-      if (dgLiveId === id) dgLiveId = null;
-      // v3.9.55 (item 11c): a no-key skip is a resolution too.
-      try { noteFirstUtteranceResolution(id, "there was no voice to read it, so it was skipped"); } catch (e) {}
-      try { presenter.onUtteranceDone(id); } catch (e) {}
-    }, 0);
-    return id;
-  }
+  // v3.9.57: the device voice is the only voice again —
+  // dispatch is a straight hand to the native path,
+  // exactly as it was before the meantime voice arrived.
   return ttsSpeakNative(text, score, id);
 }
 
-/* The device voice itself, under a page speaker id issued by
-   ttsSpeak (or re-issued by the Deepgram fallback, which hands
-   a failed utterance over under its ORIGINAL id so the
-   presenter's completion discipline never changes). Returns
-   the id when the native side accepted the utterance, null
-   when the voice isn't ready yet.
-   v3.9.54 (no-fallback test build): the dispatch above never
-   reaches this function on any platform with the Deepgram
-   primitives — it stays in the file, unused, so restoring
-   the fallback is a small build. */
+/* The device voice itself, under a page speaker id issued
+   by ttsSpeak. Returns the id when the native side accepted
+   the utterance, null when the voice isn't ready yet. */
 function ttsSpeakNative(text, score, id) {
   try {
     if (typeof LynxosTts !== "undefined" && LynxosTts.speak) {
@@ -1862,10 +1322,6 @@ function ttsSpeakNative(text, score, id) {
 
 
 function ttsStop() {
-  // v3.9.51: stopping means Deepgram too — pause the shared
-  // element and invalidate the live utterance's token, so an
-  // in-flight fetch can never play a stale report afterwards.
-  try { dgInvalidate(); } catch (e) {}
   try { if (typeof LynxosTts !== "undefined" && LynxosTts.stop) LynxosTts.stop(); } catch (e) {}
 }
 
@@ -2116,20 +1572,11 @@ const presenter = {
     }
     // The device voice can take a moment to initialize on first launch:
     // never drop narration while it is warming up. Wait and retry.
-    // v3.9.54 (no-fallback test build): the gate is conditioned
-    // on the native path being reachable at all. In this build
-    // nothing is ever spoken by the device voice (see the
-    // ttsSpeak dispatch), so on any platform with the Deepgram
-    // primitives the device engine's readiness must not delay
-    // Deepgram speech — on the Dec 16 TV the native engine was
-    // the slow one, and gating the pump on it would hold the
-    // good voice hostage to a voice that never speaks. Where
-    // the primitives are absent, the native path is the only
-    // one left and the original gate applies unchanged.
-    // Restoring the fallback restores the unconditioned gate.
+    // v3.9.57: the gate is back to its unconditioned pre-v3.9.54
+    // form — the device voice is the only voice again, so its
+    // readiness gates every utterance, as it did before.
     try {
-      if ((typeof fetch !== "function" || typeof Audio === "undefined") &&
-          typeof LynxosTts !== "undefined" && LynxosTts.isReady && !LynxosTts.isReady()) {
+      if (typeof LynxosTts !== "undefined" && LynxosTts.isReady && !LynxosTts.isReady()) {
         setTimeout(() => this.pump(), 2000);
         return;
       }
@@ -2214,13 +1661,6 @@ const presenter = {
       // idle notice's claim is undone below, beside lastMove).
       const prevSpokenText = voice.lastSpoken, prevSpokenMove = voice.lastMove;
       const id = ttsSpeak(item.text, item.score);
-      // v3.9.51: a Deepgram utterance (dgLiveId is set
-      // synchronously when dgSpeak takes it) ends on the media
-      // element's own ended event — exact, never early — so flag
-      // the item for the settle floor's exact-end treatment. A
-      // mid-utterance fallback to the device voice clears the
-      // flag again (see dgSpeak's fail path).
-      if (id && dgLiveId === id) item.dgExactEnd = true;
       if (!id) {
         // Device voice still warming up: put the item back and wait — never skip.
         try {
@@ -2363,11 +1803,6 @@ const presenter = {
       this.phaseSince = Date.now();
       const token = { cancelled: false };
       this.gateToken = token;
-      // v3.9.55 (item 6): start this item's Deepgram audio NOW,
-      // while the map flies — the fetch overlaps the flight and
-      // the tile wait instead of starting after them (see
-      // dgPrefetchAudio). A no-op without a key.
-      try { dgPrefetchAudio(item.text); } catch (e) {}
       // A flight for this exact stop may already be in the air —
       // since v3.9.34 the only pre-started flight is the boot
       // pre-flight (the head-start camera move is gone; tiles are
@@ -2579,16 +2014,10 @@ const presenter = {
     const mySeq = ++this.settleSeq;
     // v3.9.55 (item 11c): the finish signal arrived — if this
     // was the session's first utterance, the boot record learns
-    // it read in full. (A Deepgram utterance's own hook inside
-    // dgSpeak fires before this one and wins the wording; this
-    // hook is the native path's, and the safety net for any
-    // completion that reaches settle without passing dgSpeak.)
+    // it read in full.
     try {
       if (this.currentId) {
-        noteFirstUtteranceResolution(this.currentId,
-          (this.currentItem && this.currentItem.dgExactEnd)
-            ? "the good voice (Deepgram — " + dgVoiceLabel() + ") read it in full"
-            : "the device voice read it in full");
+        noteFirstUtteranceResolution(this.currentId, "the device voice read it in full");
       }
     } catch (e) {}
     this.phase = "settle";
@@ -2596,21 +2025,6 @@ const presenter = {
     const textLen = this.currentItem ? this.currentItem.text.length : 0;
     const maxWait = Math.min(600000, Math.max(45000, textLen * 800));
     let floorMs = Math.max(3000, textLen * 80);
-    // v3.9.51: the per-character floor exists to distrust EARLY
-    // finish callbacks from the device engine (the Fire TV
-    // behaviour documented above). A Deepgram utterance's
-    // finish signal is the media element's own ended event,
-    // which cannot fire before the file's timeline ends — the
-    // distrust the floor encodes does not apply to it, and at
-    // Deepgram's brisker delivery (~66 ms/char against the
-    // floor's 80) the full floor would pad every report with
-    // seconds of dead air AFTER it had audibly finished. So for
-    // an exact-end item the floor is capped at a short guard;
-    // the continuous-silence confirmation below (1.5 s, or the
-    // group-continuation 0.6 s) still applies in full, and a
-    // mid-utterance fallback to the device voice clears the
-    // item's flag, restoring the full floor for that utterance.
-    if (this.currentItem && this.currentItem.dgExactEnd) floorMs = Math.min(floorMs, 1000);
     const spokeAt = this.currentSpokeAt || 0;
     const started = Date.now();
     let quietPolls = 0;
@@ -2686,25 +2100,7 @@ const presenter = {
     } catch (e) { speaking = false; }
     const hardCapMs = Math.min(600000, Math.max(45000, item.text.length * 800));
     const elapsed = Date.now() - (this.currentSpokeAt || Date.now());
-    /* v3.9.55 (item 7): for a Deepgram utterance, the native
-       test above is meaningless — the device voice is NEVER
-       speaking while Deepgram reads, so every Deepgram report
-       looked "lost" the moment its reconcile bound passed,
-       however healthy its playback (the Dec 16 TV pattern:
-       the safeguard ending boot lines ~30 s in while the good
-       voice was mid-fetch or mid-report). Liveness for an
-       utterance Deepgram owns (dgLiveId === id) is the
-       Deepgram state instead — still fetching, still
-       downloading, or the element actually playing — and
-       while it reports in flight, inside the same absolute
-       cap, the safeguard re-arms exactly as it does for a
-       talking native voice. The native branch is unchanged:
-       speaking native speech re-arms, and a native engine
-       still "speaking" past the cap falls to the wedged
-       recovery below. */
-    const isDg = dgLiveId === id;
-    const dgFlying = isDg && dgUtteranceInFlight(id);
-    if (((speaking && !isDg) || dgFlying) && elapsed < hardCapMs) {
+    if (speaking && elapsed < hardCapMs) {
       const againMs = Math.min(30000, Math.max(5000, item.text.length * 55));
       this.fallbackTimer = setTimeout(() => this.reconcileUtterance(item, id), againMs);
       return;
@@ -2717,19 +2113,8 @@ const presenter = {
       if (typeof LynxosTts !== "undefined" && LynxosTts.abandonUtterance) LynxosTts.abandonUtterance(pid || "");
     } catch (e) {}
     try { if (pid) delete pvIdMap[pid]; } catch (e) {}
-    /* v3.9.55 (items 9 + 11a): when the utterance being
-       resynced is Deepgram's, the resync must invalidate
-       Deepgram too — the old resync touched only the native
-       layer, so a Deepgram fetch still in flight at the
-       resync could resolve afterwards and play its audio
-       OVER the next report, its own finish event then being
-       discarded by the strict id match. The state description
-       is read BEFORE the invalidation wipes it, and rides in
-       the resolution entry below. */
-    const dgDesc = isDg ? dgStateDescription(id) : "";
-    if (isDg) { try { dgInvalidate(); } catch (e) {} }
     const words = reportFirstWords(item.text);
-    if (speaking && !isDg) {
+    if (speaking) {
       addReport("Voice: the voice got stuck on a report (\"" + words + "…\"), so the app stopped it, resynced the voice, and will read that report again.");
       if (!item.resyncRetried) {
         item.resyncRetried = true;
@@ -2738,11 +2123,9 @@ const presenter = {
     } else {
       addReport("Voice: the finish signal for \"" + words + "…\" never arrived, so the app resynced the voice and moved on.");
     }
-    this.logResolution(item, (speaking && !isDg) ? "the stuck-voice safeguard" : "the lost-signal safeguard", dgDesc);
+    this.logResolution(item, speaking ? "the stuck-voice safeguard" : "the lost-signal safeguard");
     try {
-      noteFirstUtteranceResolution(id, isDg
-        ? "the good voice (Deepgram — " + dgVoiceLabel() + ") was ended by the lost-signal safeguard"
-        : "the device voice was ended by a safeguard");
+      noteFirstUtteranceResolution(id, "the device voice was ended by a safeguard");
     } catch (e) {}
     this.next();
   },
@@ -2756,8 +2139,7 @@ const presenter = {
     if (this.resolutionLogCount >= 5) return;
     this.resolutionLogCount++;
     // v3.9.55 (item 11a): an optional second sentence naming
-    // the state the resolver observed (the Deepgram phase, for
-    // a lost Deepgram utterance) rides in the same entry.
+    // the state the resolver observed rides in the same entry.
     try { addReport("Report check: \"" + reportFirstWords(item.text) + "…\" ended by " + how + "." + (detail ? " " + detail : "")); } catch (e) {}
   },
 
@@ -10475,60 +9857,6 @@ document.getElementById("tgl-music").addEventListener("click", () => {
   }
 });
 
-/* Deepgram meantime voice (v3.9.51): the engine choice and the
-   Deepgram voice choice, persisted through the store like every
-   other setting. The engine defaults to Deepgram (v3.9.52; it
-   defaulted to the device voice through v3.9.51); the
-   Deepgram voice row cycles Orion / Zeus / Athena and only
-   matters while the Deepgram engine is selected. Switching the
-   engine writes one Reports entry (the session-fallback entry
-   lives in the Deepgram block beside ttsSpeak). */
-function syncVoiceEngineToggle() {
-  const t = document.getElementById("tgl-voice-engine");
-  if (!t) return;
-  const dg = voiceEngineSetting() === "deepgram";
-  t.setAttribute("aria-pressed", String(dg));
-  t.textContent = dg ? "Deepgram" : "Device";
-}
-document.getElementById("tgl-voice-engine").addEventListener("click", () => {
-  const next = voiceEngineSetting() === "deepgram" ? "device" : "deepgram";
-  // v3.9.53 (audit item 1): a hand re-pick of Deepgram RE-ARMS
-  // it — the session failure state clears, or the toggle
-  // provably could not revive a latched engine (the Dec 16 TV
-  // drop: the setting was flipped off and on and the give-up
-  // survived both flips, because nothing here touched it).
-  // Selecting the device voice needs no reset.
-  if (next === "deepgram") {
-    dgFailCount = 0;
-    dgSessionOff = false;
-    dgFallbackReported = false;
-  }
-  store.set("voiceEngine", next);
-  syncVoiceEngineToggle();
-  syncDgVoiceToggle();
-  try {
-    addReport(next === "deepgram"
-      ? "Voice: the voice engine was switched to Deepgram (" + dgVoiceLabel() + ")."
-      : "Voice: the voice engine was switched back to the device voice.");
-  } catch (e) {}
-  queueSpeech(next === "deepgram" ? "Deepgram voice on." : "Device voice on.", 999);
-});
-function syncDgVoiceToggle() {
-  const t = document.getElementById("tgl-dg-voice");
-  if (!t) return;
-  t.setAttribute("aria-pressed", String(voiceEngineSetting() === "deepgram"));
-  t.textContent = dgVoiceLabel();
-}
-document.getElementById("tgl-dg-voice").addEventListener("click", () => {
-  const cur = dgVoiceSetting();
-  const next = cur === "orion" ? "zeus" : cur === "zeus" ? "athena" : "orion";
-  store.set("dgVoice", next);
-  syncDgVoiceToggle();
-  queueSpeech("Deepgram voice " + dgVoiceLabel() + ".", 999);
-});
-syncVoiceEngineToggle();
-syncDgVoiceToggle();
-
 /* TV mode: large text and buttons for couch distance. */
 /* v3.9.44: the native shell knows the device class authoritatively
    (its UiModeManager television check) and answers through the
@@ -10677,12 +10005,10 @@ document.getElementById("btn-relocate").addEventListener("click", () => {
   });
 });
 
-/* Voice status in Settings: the line names the SELECTED engine —
-   "Ready — Deepgram voice (…)" while the Deepgram engine is
-   selected and a key is present, otherwise "Ready — Device
-   voice (…)" from getVoiceInfo(); while the device engine is
-   still warming up it shows "Setting up…". Updated every few
-   seconds. */
+/* Voice status in Settings: the line names the device voice —
+   "Ready — …" from getVoiceInfo() once the engine reports
+   ready; while it is still warming up it shows "Setting up…".
+   Updated every few seconds. */
 function updateVoiceStatus() {
   const el = document.getElementById("voice-status");
   if (!el) return;
@@ -10692,15 +10018,6 @@ function updateVoiceStatus() {
       const info = LynxosTts.getLastSpeakInfo() || "";
       det.textContent = info || "\u2014";
       det.style.color = /failed/i.test(info) ? "#ff7f7f" : "#999";
-    }
-  } catch (e) {}
-  try {
-    if (voiceEngineSetting() === "deepgram" && dgKeyPresent()) {
-      el.textContent = dgSessionOff
-        ? "Ready \u2014 device voice (Deepgram was unavailable)"
-        : "Ready \u2014 Deepgram voice (" + dgVoiceLabel() + ")";
-      el.style.color = "#7fd67f";
-      return;
     }
   } catch (e) {}
   try {
@@ -10818,10 +10135,9 @@ function tickClock() {
 const BOOT_T0 = Date.now();
 let bootPaintAt = 0, bootVoiceReadyAt = 0, bootSpeechAt = 0, bootTimingLogged = false;
 /* v3.9.55 (item 11c): how the session's FIRST utterance
-   resolved — which engine read it and how it ended — recorded
-   by the voice paths as it happens (dgSpeak's finish/skip,
-   the presenter's settle, the reconcile safeguard, the
-   no-key skip). On Dec 16 the first report's fate was the one
+   resolved — how it ended — recorded by the voice paths as
+   it happens (the presenter's settle, the reconcile
+   safeguard). On Dec 16 the first report's fate was the one
    thing the boot record could not say: the TV's first report
    dropped to the device voice (v3.9.52) and two boot lines
    were safeguard-ended (v3.9.53), and neither was visible in
@@ -10864,8 +10180,8 @@ function maybeLogBootTiming() {
   if (!bootPaintAt) return;
   // v3.9.55 (item 11c): the entry also waits for the first
   // utterance's resolution, so the sentence below can name
-  // the engine and the ending. Every dispatch path resolves
-  // (finish, skip, or safeguard), and noteBootSpeech's
+  // how it ended. Every path resolves (finish or safeguard),
+  // and noteBootSpeech's
   // fallback timer forces the entry after a minute
   // regardless — the wait is bounded, never a lost entry.
   if (!bootFirstResolution && !bootTimingForce) return;
@@ -10948,10 +10264,6 @@ setInterval(tickClock, 30000);
 // and the reload entry now precedes the startup line in
 // Reports instead of trailing it.
 try { noteSessionBoot(); } catch (e) {}
-// v3.9.54 (no-fallback test build): a build with no Deepgram
-// key in it has no voice at all — say so once, in Reports,
-// at boot, so the silence is never a mystery.
-try { noteNoVoiceKey(); } catch (e) {}
 // v3.9.44 (B1+B5): the startup line is queued and the boot clock
 // armed BEFORE the map builds and the first poll fires — on a
 // cold TV start these are the first things the app does, not the
