@@ -953,8 +953,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.58";
-const WRT_VERSION_CODE = 116;
+const WRT_VERSION = "3.9.59";
+const WRT_VERSION_CODE = 117;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1867,7 +1867,7 @@ const presenter = {
       // item. A located item's payload switches it — but only when
       // this item's own speak gate settled on this item's own
       // target (gateHow, captured in pump). Every other item —
-      // the summary, WIS, SPC, traffic, UI confirmations — CLEARS
+      // the summary, SPC, traffic, UI confirmations — CLEARS
       // the banner to its neutral (hidden) state instead of leaving
       // the previous alert's name up: on Dec 15 at 9:27 PM a
       // Virginia storm report spoke over a correctly settled
@@ -2008,13 +2008,14 @@ const presenter = {
      (a) the tour's next unspoken alert;
      (b) the traffic roundup, when its due rule says so (chatty
          mode only — the same gate its chatter slot has always had);
-     (c) the national summary (WIS), when the score has genuinely
-         moved — wisText returns null otherwise;
-     (d) chatter (dueOnly): since v3.9.42 "due" means change-only —
+     (c) chatter (dueOnly): since v3.9.42 "due" means change-only —
          an alert that has never been read, or whose content has
          changed since it was read (see the alert read state).
          There is no time-based re-read anywhere anymore: an
          unchanged alert is never spoken twice, on any path.
+     (v3.9.59: the national intensity readout that used to sit
+     between the roundup and chatter is removed at Justin's
+     order — see the removal note at the old score section.)
      Every hook is typeof-guarded: the cascade degrades to whichever
      producers exist, and a throwing producer can never wedge the
      drain. */
@@ -2025,13 +2026,6 @@ const presenter = {
     try {
       if (typeof queueTrafficRoundupIfDue === "function" && typeof chatterMode === "function" &&
           chatterMode() === "chatty" && queueTrafficRoundupIfDue()) return true;
-    } catch (e) {}
-    if (progressed()) return true;
-    try {
-      if (typeof wisText === "function") {
-        const t = wisText();
-        if (t) this.add(t, null, 55, null, null, null);
-      }
     } catch (e) {}
     if (progressed()) return true;
     try { if (typeof chatterUpdate === "function") chatterUpdate(true); } catch (e) {}
@@ -2085,7 +2079,18 @@ const presenter = {
         // says the wait has begun.
         if (typeof startHomeFlight === "function") startHomeFlight();
         if (freshEpisode) {
-          this.queue.push({ text: "That is everything current. No new weather or traffic reports right now — still watching.", move: null, score: 30, alertId: null, bannerProps: null, dedupeKey: "idle-notice" });
+          // v3.9.59 (item 1): the nothing-new notice must never be
+          // hearable as "no weather exists" — while alerts are
+          // standing it carries the standing total with the
+          // already-read framing, the same two-fact shape the
+          // 15-minute check-in already uses. On a genuinely
+          // empty feed the original line stands unchanged.
+          let idleNoticeText = "That is everything current. No new weather or traffic reports right now — still watching.";
+          try {
+            const standing = (typeof currentFeatures !== "undefined" && currentFeatures) ? currentFeatures.length : 0;
+            if (standing > 0) idleNoticeText = "That is everything current. No new weather or traffic reports right now — all " + standing + (standing === 1 ? " active alert has" : " active alerts have") + " been read. Still watching.";
+          } catch (e) {}
+          this.queue.push({ text: idleNoticeText, move: null, score: 30, alertId: null, bannerProps: null, dedupeKey: "idle-notice" });
           this.pump();
         }
       }
@@ -7204,8 +7209,8 @@ function startupSummaryText() {
    The opening is TRIMMED: the summary, then at most the three
    highest-score warnings in effect right now, read in the SHORT
    form (event, area, expiry, one key detail) instead of the
-   full warning text; the national intensity score and the SPC
-   outlook are NOT queued here — they keep their normal cycles.
+   full warning text; the SPC outlook is NOT queued here —
+   it keeps its normal cycle.
    Read-state semantics are unchanged: the top-3 settle through
    the same noteNarrated funnel as any other read, so a warning
    heard in short form at boot counts as read (its full detail
@@ -7865,7 +7870,7 @@ async function pollAlerts() {
   // force for the whole walk (firstWalkInProgress), so a later
   // page's alerts baseline exactly as they did when the walk was
   // awaited whole. When the walk completes, the poll counts in
-  // full for every other purpose (signatures, WIS input,
+  // full for every other purpose (signatures,
   // renders). A later-page failure still degrades to the partial
   // feed; a first-page failure is still the offline path.
   const bootPoll = !firstAlertPollDone && !bootOpeningQueued;
@@ -8888,7 +8893,7 @@ async function pollStormTraffic() {
    waited out on.
 
    Score 40: below breaking traffic (45) and below every weather
-   producer — warnings start at 50, WIS 55, tour/chatter 60, SPC
+   producer — warnings start at 50, tour/chatter 60, SPC
    outlook 65, discussions 70, storm reports 75, TVS 90 — so a
    roundup can never preempt weather or a breaking alert, and the
    queue cap drops it first under pressure, which is what filler
@@ -8899,7 +8904,7 @@ async function pollStormTraffic() {
    on the street or the exact location"; the v3.9.37 roundup was
    location-free and the map stayed on the weather while it spoke).
    It stays BANNER-free: at speak time it clears the threat banner
-   exactly like the summary and the WIS readout do (the v3.9.35
+   exactly like the summary readout does (the v3.9.35
    rule) — a traffic roundup is not a weather threat and must not
    sit under one's name. */
 /* v3.9.42: no longer a cadence — this constant survives ONLY as
@@ -9315,93 +9320,18 @@ async function spcOutlookText() {
   return out.length ? out.join(" ") : null;
 }
 
-/* ============ National Weather Intensity Score (WIS-style, 0-500+) ============ */
-let lastWis = -1;
-try {
-  if (typeof LynxosStore !== "undefined" && LynxosStore.getItem) {
-    const w = LynxosStore.getItem("wis_last");
-    if (w !== null && w !== undefined && w !== "") lastWis = parseInt(w, 10) || 0;
-  }
-} catch (e) {}
-function computeWIS() {
-  let s = 0;
-  for (const f of currentFeatures) s += scoreAlert(f.properties || {});
-  s += currentLsrs.length * 5;
-  try {
-    for (const l of stormCellLayer ? [stormCellLayer] : []) {}
-  } catch (e) {}
-  return Math.min(999, Math.round(s));
-}
-
-/* v3.9.48 (audit Part D.2): the flavor glaze on the national
-   score ("The whole country's on its best behavior.", "All
-   hands on deck, weather-wise.", ...) is replaced with
-   straight descriptors under Justin's jokes-out order — the
-   second of the two flagged wording-policy changes. The
-   score itself, and when it speaks, are unchanged. */
-const _wisQuiet = cycler([
-  "It is quiet nationwide.",
-  "Very little severe weather is happening across the country.",
-  "Conditions are calm across the country right now.",
-]);
-const _wisActive = cycler([
-  "Storm activity is scattered around the country.",
-  "Some severe weather is occurring around the country.",
-  "A few areas are seeing active weather.",
-  "Storms are affecting parts of the country.",
-]);
-const _wisHeating = cycler([
-  "Storm activity is elevated nationwide.",
-  "A lot of active weather is happening across the country.",
-  "Many areas are seeing storms right now.",
-]);
-const _wisPopping = cycler([
-  "Storm activity is very high nationwide.",
-  "Severe weather is widespread across the country today.",
-  "This is a very active weather day nationwide.",
-]);
-function wisFlavor(score) {
-  if (score < 50) return _wisQuiet();
-  if (score < 150) return _wisActive();
-  if (score < 300) return _wisHeating();
-  return _wisPopping();
-}
-
-/* v3.9.46 (Fix 7): the pending WIS move — a score at least 75
-   from the last SPOKEN score, seen once but not yet confirmed.
-   The move must persist across two consecutive computations
-   before it is announced (see wisText). Session-only: a
-   relaunch simply re-arms on its first computation. */
-let wisPendingScore = null;
-/* Returns the intensity speech, or null when the score hasn't really moved.
-   Only speaks on genuine change — never just because the app opened. */
-function wisText() {
-  const score = computeWIS();
-  if (lastWis >= 0 && Math.abs(score - lastWis) < 75) { wisPendingScore = null; return null; }
-  if (lastWis >= 0) {
-    // Hysteresis (v3.9.46, Fix 7): the first computation that
-    // sees a >= 75 move only ARMS it. A second consecutive
-    // computation that is still >= 75 from the last spoken
-    // score AND consistent with the armed value (within 75 of
-    // it — not a swing to somewhere else) confirms the move
-    // and it speaks, exactly once, under the wis_last
-    // discipline below. A move that reverts before confirming
-    // is never announced: the readout used to re-announce the
-    // same national picture each time ordinary issue/expire
-    // waves walked the score back and forth across the line.
-    if (wisPendingScore === null || Math.abs(score - wisPendingScore) >= 75) {
-      wisPendingScore = score;
-      return null;
-    }
-    wisPendingScore = null;
-  }
-  lastWis = score;
-  try {
-    if (typeof LynxosStore !== "undefined" && LynxosStore.setItem) LynxosStore.setItem("wis_last", String(score));
-  } catch (e) {}
-  return nextOpener() + " national weather intensity score is " + score + ". " + wisFlavor(score);
-}
-
+/* ============ National summary readout — REMOVED (v3.9.59) ============
+   The spoken national intensity readout is gone at Justin's
+   order. The score summed per-alert points under an artificial
+   999 cap, so on any busy day the app announced a capped 999
+   that sounded like a live report count, topped with a canned
+   top-band flavor line. No speech path produces a national
+   score or a flavor line anymore, and the 30-minute readout
+   timer and the pull-cascade step went with it. Per-alert
+   scoreAlert — tour order, breaking thresholds, the
+   quiet-hours rule — is a different mechanism and is
+   untouched. The old persisted score value is simply never
+   read again. */
 
 /* Random pick from a list — for varied reactions. */
 function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
@@ -9412,7 +9342,12 @@ function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
    weather", ...) are removed under Justin's jokes-out order.
    What remains is the safety content and the straight
    observations — the flood lines and the tornado lines were
-   never jokes and are untouched. */
+   never jokes and are untouched.
+   v3.9.59 (item 2): the snow/ice/blizzard branch's winter
+   closer is also removed, at Justin's order — it fired on
+   every winter storm report. Winter reports now fall through
+   to the default closers below, like every other plain
+   report. */
 function reportReaction(type, mag) {
   const t = (type || "").toLowerCase();
   const m = (mag || "").toLowerCase();
@@ -9425,7 +9360,6 @@ function reportReaction(type, mag) {
   if (/wind|gust/.test(t) && inches >= 70) return pick(["That's hurricane-force, no joke.", "Seventy-plus mile an hour wind. That's serious."]);
   if (/wind|gust/.test(t)) return pick(["Strong enough to knock things around."]);
   if (/flood|flash/.test(t)) return pick(["Water is no joke, stay out of it.", "Six inches of moving water can knock you down. Respect it.", "Turn around, don't drown — ever."]);
-  if (/snow|ice|blizzard/.test(t)) return pick(["Bundle up out there."]);
   if (/fire|smoke/.test(t)) return pick(["Stay clear of that area.", "If you smell smoke, don't wait around to investigate."]);
   return pick(["The spotters don't miss much.", "Good eyes on the ground right there."]);
 }
@@ -10718,8 +10652,8 @@ if (!store.get("lat", "") || !store.get("lon", "")) {
   // Straight to the weather on open. v3.9.47: the opening is
   // queued from INSIDE the first pollAlerts, the moment page 1
   // has been processed (queueBootOpening — summary + top-3
-  // warnings in the short form; WIS and SPC keep their normal
-  // cycles and are not queued at boot). Everything else active
+  // warnings in the short form; SPC keeps its normal
+  // cycle and is not queued at boot). Everything else active
   // was baselined in processAlerts and is narrated only if it
   // updates or is re-issued.
   pollAlerts();
@@ -10739,7 +10673,6 @@ setTimeout(scheduleTourNext, 8000); // first tour stop shortly after launch
    unexplained for more than 15 seconds; see presenter.watchdogTick). */
 setInterval(() => { try { presenter.watchdogTick(); } catch (e) {} }, 1000);
 setInterval(async () => { const t = await spcOutlookText(); if (t) queueSpeech(t, 65); }, 30 * 60 * 1000); // SPC outlooks update a few times daily
-setInterval(() => { const t = wisText(); if (t) queueSpeech(t, 55); }, 30 * 60 * 1000); // national intensity score readout
 /* v3.9.27 heat fix: while the app is not on screen, stop the radar
    animation and the idle camera drift — they are pure display work and
    the stream keeps talking without them. Alert polling, the presenter,
