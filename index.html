@@ -961,8 +961,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.55";
-const WRT_VERSION_CODE = 113;
+const WRT_VERSION = "3.9.56";
+const WRT_VERSION_CODE = 114;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -3845,6 +3845,35 @@ let radarLoadInFlight = false;
    boot-like situation (no frames at all), so frame 0 first
    remains the right shape. */
 let radarBootPending = false;
+/* v3.9.56 (item 2): the TV WMS tail, held out of a generation's
+   install and attached shortly after the swap (see loadRadarNow
+   and attachRadarTail). radarTailHeld is non-empty only between
+   a TV generation's swap and its tail attach; the all-frames
+   paint watch (item 5) treats a non-empty hold as not painted. */
+let radarTailHeld = [];
+let radarTailTimer = null;
+const RADAR_TAIL_DELAY_MS = 4000;
+function attachRadarTail(gen0) {
+  radarTailTimer = null;
+  const held = radarTailHeld;
+  radarTailHeld = [];
+  if (!held.length) return;
+  // A newer generation swapped in meanwhile: the held frames
+  // belong to the retired one — drop them, never attach them.
+  if (!map || radarLayers[0] !== gen0) return;
+  // If a gate currently owns the tail (frames detached, or a
+  // reattach stagger running, or a report flight unsettled),
+  // the held frames join the detachment list instead — they are
+  // the animation's last frames, so the release stagger returns
+  // them in order, behind everything else.
+  const gateActive = radarDetachedFrames.length > 0 || !!radarReattachTimer ||
+    (typeof currentFlight !== "undefined" && currentFlight && !currentFlight.settled && !currentFlight.idleHome);
+  for (const l of held) {
+    radarLayers.push(l);
+    if (gateActive) radarDetachedFrames.push(l);
+    else { try { l.addTo(map); } catch (e) {} }
+  }
+}
 async function loadRadar() {
   // v3.9.38: preload is suspended during a memory-pressure window
   // — building a whole new frame set is the app's biggest memory
@@ -3880,6 +3909,7 @@ async function loadRadarNow() {
   // underneath until the new frames are loaded — the radar never gaps.
   const epochMin = Math.floor(Date.now() / 60000); // cache-buster per refresh
   const newLayers = [];
+  let tileFrameTotal = 0; // v3.9.56 (item 2): the tile.py frames lead newLayers; any WMS tail follows them
   const iemUp = bootFrameOnly ? true : await iemReachable();
   if (iemUp) {
     // Iowa Environmental Mesonet: the real NWS NEXRAD Level-III base
@@ -3896,6 +3926,7 @@ async function loadRadarNow() {
     // (verified live: GetMap returns the composite for 5-minute-aligned
     // UTC times), so the loop reaches 80 minutes without changing data.
     const tileFrames = Math.min(radarFrameCount(), 12);
+    tileFrameTotal = tileFrames;
     const steps = [""];
     const maxMin = (tileFrames - 1) * 5;
     for (let m = 5; m <= maxMin; m += 5) steps.push("-m" + (m < 10 ? "0" : "") + m + "m");
@@ -3964,6 +3995,23 @@ async function loadRadarNow() {
   if (bootFrameOnly) {
     installLayers = [iemUp ? newLayers[0] : newLayers[newLayers.length - 1]];
   }
+  // v3.9.56 (item 2): on TV, the WMS tail frames are HELD OUT of
+  // the install. Each is a server-rendered 512px GetMap (~2.3 s
+  // uncontended in the audit's live check, 48 renders per view),
+  // and the preload below waits for every installed layer's load
+  // event inside a 10 s cap — the tail's renders were eating
+  // that window and delaying the generation swap itself. The
+  // held frames attach a few seconds after the swap instead
+  // (attachRadarTail): the full 16-frame loop and the 512px
+  // quality are unchanged; they just stop blocking the frames
+  // that matter. TV only — the phone's install is exactly what
+  // it was. Classic mode and the RainViewer path build no WMS
+  // frames, so nothing is held there.
+  let heldTail = [];
+  if (!bootFrameOnly && iemUp && tvModeOn() && tileFrameTotal > 0 && newLayers.length > tileFrameTotal) {
+    heldTail = newLayers.slice(tileFrameTotal);
+    installLayers = newLayers.slice(0, tileFrameTotal);
+  }
   // Preload: put every frame on the map at opacity 0 so its tiles fetch
   // now. Wait until they're loaded (10s cap, v3.9.35 — the preload
   // overlap doubles the radar's tile load while it runs, so its
@@ -3981,12 +4029,25 @@ async function loadRadarNow() {
   // crossfade smoothly with zero blank flicker.
   for (const l of radarLayers) { try { map.removeLayer(l); } catch (e) {} }
   stopRadarAnim();
+  stopRadarReattach(); // v3.9.56 (item 1): a stagger from the retired generation must not run into the new one
+  // v3.9.56 (item 2): the retired generation's unattached tail
+  // goes with it — those layer objects were never on the map.
+  if (radarTailTimer) { clearTimeout(radarTailTimer); radarTailTimer = null; }
+  radarTailHeld = [];
   radarLayers = installLayers;
   radarDetachedFrames = []; // v3.9.41: the retired generation's detached frames go with it
   warmedTileUrls.clear(); // tile URLs changed with the new frame set
   radarFrameIndex = 0;
   radarLayers[0].setOpacity(0.85);
   startRadarAnim();
+  // v3.9.56 (item 2): arm the held WMS tail (TV only — heldTail
+  // is empty everywhere else). The generation check inside
+  // attachRadarTail discards the tail if another swap beats it.
+  if (heldTail.length) {
+    radarTailHeld = heldTail;
+    const gen0 = radarLayers[0];
+    radarTailTimer = setTimeout(() => { attachRadarTail(gen0); }, RADAR_TAIL_DELAY_MS);
+  }
 }
 
 /* Radar animation helpers. Named functions so camera moves can pause the
@@ -4039,8 +4100,19 @@ function radarAnimTick() {
   // v3.9.41: at street level the loop is frame 0 only — a
   // street-level radar picture gains nothing from a 16-frame loop,
   // and cycling frames there only churns tile queues.
-  const span = (map && map.getZoom() >= 13) ? 1
-    : memoryPressureActive() ? Math.min(8, radarLayers.length) : radarLayers.length;
+  // v3.9.56 (item 1): the loop never cycles past the frames
+  // currently ON the map. During a gate the detached tail is
+  // off-map — cycling it would fade in invisible layers and
+  // leave frame 0 dark when an off-map frame's turn came — and
+  // during the staggered reattach the attached set is a growing
+  // prefix, so the loop lengthens as the tail returns, in
+  // display order. Frame 0 is never detached, so the cap is
+  // always at least 1.
+  const attachedSpan = Math.max(1, radarLayers.length - radarDetachedFrames.length);
+  const span = Math.min(
+    (map && map.getZoom() >= 13) ? 1
+      : memoryPressureActive() ? Math.min(8, radarLayers.length) : radarLayers.length,
+    attachedSpan);
   if (radarFrameIndex >= span) radarFrameIndex = 0;
   if (span === 1) {
     try { radarLayers[0].setOpacity(0.85); } catch (e) {}
@@ -4080,29 +4152,65 @@ let radarMoveResumeTimer = null;
    DETACHED from the map — a detached GridLayer issues no
    requests — so frame 0 drains uncontended, and the release
    re-adds them (re-adding fetches their per-view tiles exactly
-   as a radar rebuild does). Touring-zoom gates never detach. */
+   as a radar rebuild does).
+   v3.9.56 (item 1): the discipline now arms for EVERY gated move,
+   not just street-level ones. The zoom-tiles audit measured one
+   fresh touring view at ~743 tile requests across 19 layers —
+   ~528 of them to the single IEM host — with the visible frame 0
+   holding ~1/16 of that host's queue, unprioritized: the picture
+   being watched was last in line for its own tiles. With frames
+   1..N-1 detached, a gated landing queues only base + roads +
+   labels + frame 0 (~255 requests), and the release returns the
+   detached frames STAGGERED — one per RADAR_REATTACH_STEP_MS, in
+   animation order — so their ~488 requests refill behind the
+   landed picture instead of contending with it. The detach list
+   is rebuilt from the map's actual state on every call: a gate
+   that lands mid-stagger re-detaches the already-returned
+   prefix too. The animation span (radarAnimTick) never cycles
+   past the frames currently on the map, so the loop lengthens
+   as the tail returns, in display order, and frame 0 is never
+   left dark waiting for an off-map frame's turn. */
 let radarDetachedFrames = [];
+let radarReattachTimer = null;
+const RADAR_REATTACH_STEP_MS = 150;
+function stopRadarReattach() {
+  if (radarReattachTimer) { clearTimeout(radarReattachTimer); radarReattachTimer = null; }
+}
 function detachRadarFramesForGate() {
-  if (radarDetachedFrames.length) return; // already detached for this gate
+  stopRadarReattach(); // a fresh gate owns the tail again
+  radarDetachedFrames = [];
   for (let i = 1; i < radarLayers.length; i++) {
     const l = radarLayers[i];
-    try { if (map && map.hasLayer(l)) { map.removeLayer(l); radarDetachedFrames.push(l); } } catch (e) {}
+    try { if (map && map.hasLayer(l)) map.removeLayer(l); } catch (e) {}
+    radarDetachedFrames.push(l);
   }
+}
+function radarReattachStep() {
+  radarReattachTimer = null;
+  // One frame per step, in animation order. A frame whose
+  // generation was retired mid-stagger is dropped, not added.
+  while (radarDetachedFrames.length) {
+    const l = radarDetachedFrames.shift();
+    if (radarLayers.indexOf(l) < 0) continue;
+    try { if (map && !map.hasLayer(l)) l.addTo(map); } catch (e) {}
+    break;
+  }
+  if (radarDetachedFrames.length) radarReattachTimer = setTimeout(radarReattachStep, RADAR_REATTACH_STEP_MS);
 }
 function reattachRadarFrames() {
   if (!radarDetachedFrames.length) return;
-  const frames = radarDetachedFrames;
-  radarDetachedFrames = [];
-  for (const l of frames) {
-    try { if (map && radarLayers.indexOf(l) >= 0 && !map.hasLayer(l)) l.addTo(map); } catch (e) {}
-  }
+  if (radarReattachTimer) return; // a stagger is already returning them
+  radarReattachStep(); // the first frame returns at once; the rest follow
 }
-function holdRadarForMove(targetZoom) {
+function holdRadarForMove(targetZoom, detachAll) {
   try {
     stopRadarAnim();
     radarFrameIndex = 0;
     radarLayers.forEach((l, i) => { try { l.setOpacity(i === 0 ? 0.85 : 0); } catch (e) {} });
-    if (typeof targetZoom === "number" && targetZoom >= 13) detachRadarFramesForGate();
+    // v3.9.56 (item 1): every gated move detaches (the presenter
+    // flight passes detachAll); the street-level rule that armed
+    // it first (zoom 13+) is preserved exactly as written.
+    if (detachAll || (typeof targetZoom === "number" && targetZoom >= 13)) detachRadarFramesForGate();
   } catch (e) {}
 }
 function releaseRadarAfterMove() {
@@ -4131,11 +4239,26 @@ function stopRadarAnim() {
    current stop, warm the browser's tile cache for the NEXT stop so a
    long flight lands on loaded imagery instead of dark patches. Tiles
    are requested as plain images built from the layers' own URL
-   templates — the real map never moves. Bounded: at most 24 tiles per
-   layer and 4 layers (satellite base, roads, labels, current radar
-   frame) per stop, center tiles first, and each URL is warmed at most
-   once per radar load (the set clears when the radar frames roll
-   over). */
+   templates — the real map never moves. Center tiles first, and each
+   URL is warmed at most once per radar load (the set clears when
+   the radar frames roll over).
+   v3.9.56 (item 3): the warm is now LAYER-AWARE. Each template is
+   warmed on the grid its own layer actually requests — the tile
+   size and zoom offset read from the layer's live options, with
+   the tile range computed the way the vendored Leaflet computes
+   it (pixel bounds = project(center, map zoom) ± viewport/2, in
+   map-zoom pixel space; range = floor/ceil−1 over the layer's
+   tile size; URL zoom = map zoom + zoomOffset). Until now the
+   warm always used the raw zoom on a 256 grid — which on the TV,
+   whose base layer runs the retina rewrite (tileSize 128,
+   zoomOffset +1), warmed a pyramid level the base layer NEVER requests:
+   the base warm-up was 100% wasted there. The old flat cap of
+   24 tiles per layer is gone too — it under-covered even a
+   normal viewport (~40 tiles at 256px, ~135 for the TV base);
+   the computed range IS the viewport set, so warming it whole
+   is the bound. The phone's layers carry no tileSize/zoomOffset
+   rewrites, so its warm produces exactly the set it always did,
+   now uncapped. */
 const warmedTileUrls = new Set();
 function tileUrlFromTemplate(tpl, z, x, y) {
   const subs = "abcd";
@@ -4152,29 +4275,40 @@ function prefetchTilesFor(lat, lon, zoom) {
     const z = Math.max(2, Math.min(14, Math.round(zoom || 7)));
     const size = map.getSize();
     const c = map.project(L.latLng(lat, lon), z);
-    const cx = Math.floor(c.x / 256), cy = Math.floor(c.y / 256);
-    const hx = Math.max(1, Math.ceil(size.x / 256 / 2));
-    const hy = Math.max(1, Math.ceil(size.y / 256 / 2));
-    const coords = [];
-    for (let x = cx - hx; x <= cx + hx; x++)
-      for (let y = cy - hy; y <= cy + hy; y++)
-        coords.push({ x, y, d: (x - cx) * (x - cx) + (y - cy) * (y - cy) });
-    coords.sort((a, b) => a.d - b.d);
-    const maxTile = Math.pow(2, z);
-    const templates = [BASE_TILE_TEMPLATE, TRANSPORT_TILE_TEMPLATE, LABEL_TILE_TEMPLATE];
-    if (radarTileTemplate) templates.push(radarTileTemplate);
-    for (const tpl of templates) {
-      let used = 0;
+    // Leaflet floors the projected center before ranging
+    // (_getTiledPixelBounds); mirror it so the warmed set is
+    // the layer's own set, tile for tile.
+    const px = Math.floor(c.x), py = Math.floor(c.y);
+    const grids = [
+      { tpl: BASE_TILE_TEMPLATE, layer: (typeof baseTileLayer !== "undefined" ? baseTileLayer : null) },
+      { tpl: TRANSPORT_TILE_TEMPLATE, layer: (typeof transportTileLayer !== "undefined" ? transportTileLayer : null) },
+      { tpl: LABEL_TILE_TEMPLATE, layer: (typeof labelTileLayer !== "undefined" ? labelTileLayer : null) }
+    ];
+    if (radarTileTemplate) {
+      grids.push({ tpl: radarTileTemplate, layer: (typeof radarLayers !== "undefined" && radarLayers && radarLayers.length) ? radarLayers[0] : null });
+    }
+    for (const g of grids) {
+      const o = (g.layer && g.layer.options) || {};
+      const ts = (typeof o.tileSize === "number" && o.tileSize > 0) ? o.tileSize : 256;
+      const zo = (typeof o.zoomOffset === "number") ? o.zoomOffset : 0;
+      const zUrl = z + zo;
+      const minX = Math.floor((px - size.x / 2) / ts), maxX = Math.ceil((px + size.x / 2) / ts) - 1;
+      const minY = Math.floor((py - size.y / 2) / ts), maxY = Math.ceil((py + size.y / 2) / ts) - 1;
+      const ccx = px / ts, ccy = py / ts;
+      const coords = [];
+      for (let x = minX; x <= maxX; x++)
+        for (let y = minY; y <= maxY; y++)
+          coords.push({ x, y, d: (x - ccx) * (x - ccx) + (y - ccy) * (y - ccy) });
+      coords.sort((a, b) => a.d - b.d);
+      const maxTile = Math.pow(2, zUrl);
       for (const t of coords) {
-        if (used >= 24) break;
         if (t.y < 0 || t.y >= maxTile) continue;
         const wx = ((t.x % maxTile) + maxTile) % maxTile;
-        const url = tileUrlFromTemplate(tpl, z, wx, t.y);
-        if (warmedTileUrls.has(url)) { used++; continue; }
+        const url = tileUrlFromTemplate(g.tpl, zUrl, wx, t.y);
+        if (warmedTileUrls.has(url)) continue;
         warmedTileUrls.add(url);
         const img = new Image();
         img.src = url;
-        used++;
       }
     }
     if (warmedTileUrls.size > 1200) warmedTileUrls.clear();
@@ -4361,6 +4495,112 @@ function mapOpacityRestored() {
     return !!el && el.style.opacity === "1";
   } catch (e) { return false; }
 }
+/* v3.9.56 (item 4): tile-update suppression for gated glides.
+   Every grid layer in the app runs updateWhenIdle:false with a
+   200 ms updateInterval, so during a glide each layer queues a
+   fresh tile set for every intermediate view the camera passes
+   through — the audit counted those intermediate sets as part
+   of the ~743-request storm a single move generates. While a
+   presenter flight owns the camera, the layers' move-driven
+   updates are therefore held: each layer's add-time move
+   listener is unregistered and updateWhenZooming is forced off
+   (the one option Leaflet reads live, at every zoom step). The
+   layers' moveend handling is untouched, so the target view's
+   set still loads the moment the glide lands — exactly what
+   the paint gate then waits on. The hold is captured per layer
+   and restored exactly at settle (an option that was never set
+   is deleted back off, not left as an own undefined). Manual
+   and non-gated interaction never passes through here: the
+   hold exists only while a presenter flight is unsettled, and
+   the home flight does not arm it. Known edge, accepted: a
+   radar generation swap mid-flight builds its new layers with
+   their own add-time wiring, unsuppressed for the remainder of
+   that one flight. */
+let flightTileHold = null;
+function flightTileLayers() {
+  const out = [];
+  try { if (typeof baseTileLayer !== "undefined" && baseTileLayer) out.push(baseTileLayer); } catch (e) {}
+  try { if (typeof transportTileLayer !== "undefined" && transportTileLayer) out.push(transportTileLayer); } catch (e) {}
+  try { if (typeof labelTileLayer !== "undefined" && labelTileLayer) out.push(labelTileLayer); } catch (e) {}
+  try { if (typeof radarLayers !== "undefined" && radarLayers) for (const l of radarLayers) if (l) out.push(l); } catch (e) {}
+  return out;
+}
+function holdTilesForFlight() {
+  if (flightTileHold) return; // already held — the superseding flight inherits the hold until IT settles
+  flightTileHold = [];
+  for (const l of flightTileLayers()) {
+    if (!l || !l.options) continue;
+    const rec = { layer: l, zooming: l.options.updateWhenZooming, move: (typeof l._onMove === "function") ? l._onMove : null };
+    try { l.options.updateWhenZooming = false; } catch (e) {}
+    if (rec.move && map) { try { map.off("move", rec.move, l); } catch (e) {} }
+    flightTileHold.push(rec);
+  }
+}
+function releaseTilesForFlight() {
+  if (!flightTileHold) return;
+  const held = flightTileHold;
+  flightTileHold = null;
+  for (const rec of held) {
+    try {
+      if (rec.zooming === undefined) delete rec.layer.options.updateWhenZooming;
+      else rec.layer.options.updateWhenZooming = rec.zooming;
+    } catch (e) {}
+    if (rec.move && map) { try { map.on("move", rec.move, rec.layer); } catch (e) {} }
+  }
+}
+/* v3.9.56 (item 5): the all-frames-painted stamp. The flight
+   gate starts a report on the four watched layers inside
+   TILE_WAIT; the other fifteen radar frames finish behind the
+   narration, unbounded and — until now — unmeasured, which is
+   exactly the "picture completes late" Justin reported. After
+   each gated landing this watch polls until EVERY frame of the
+   current generation is on the map and painted (the WMS tail
+   attached, the detach stagger home, every frame's tiles
+   ready), then writes ONE Reports line with the elapsed
+   seconds since the landing — the audit's discriminator, so
+   the fix is verifiable from a TV screenshot. A new flight
+   cancels the previous landing's watch; a frame that never
+   paints inside the bound ends the watch silently (the
+   tile-wait expiry lines already name slow pictures). */
+let radarPaintWatch = null;
+const RADAR_PAINT_WATCH_MS = 180000;
+function stopRadarPaintWatch() {
+  if (radarPaintWatch) { clearInterval(radarPaintWatch.timer); radarPaintWatch = null; }
+}
+function allRadarFramesPainted() {
+  try {
+    if (typeof radarTailHeld !== "undefined" && radarTailHeld && radarTailHeld.length) return false;
+    if (typeof radarLayers === "undefined" || !radarLayers || radarLayers.length < 2) return false;
+    const detached = (typeof radarDetachedFrames !== "undefined" && radarDetachedFrames) ? radarDetachedFrames : [];
+    for (const l of radarLayers) {
+      if (detached.indexOf(l) >= 0) return false;
+      if (!map || !map.hasLayer(l)) return false;
+      if (!layerTilesReady(l)) return false;
+    }
+    return true;
+  } catch (e) { return false; }
+}
+function startRadarPaintWatch() {
+  stopRadarPaintWatch();
+  try {
+    const total = ((typeof radarLayers !== "undefined" && radarLayers) ? radarLayers.length : 0) +
+                  ((typeof radarTailHeld !== "undefined" && radarTailHeld) ? radarTailHeld.length : 0);
+    if (total < 2) return; // a one-frame generation has nothing behind frame 0 to measure
+  } catch (e) { return; }
+  const landedAt = Date.now();
+  const timer = setInterval(() => {
+    try {
+      if (allRadarFramesPainted()) {
+        const secs = Math.max(0, Math.round((Date.now() - landedAt) / 1000));
+        stopRadarPaintWatch();
+        addReport("Map: all radar frames painted, " + secs + " seconds after landing.");
+      } else if (Date.now() - landedAt >= RADAR_PAINT_WATCH_MS) {
+        stopRadarPaintWatch();
+      }
+    } catch (e) { stopRadarPaintWatch(); }
+  }, 500);
+  radarPaintWatch = { landedAt: landedAt, timer: timer };
+}
 /* Settle a flight exactly once, whatever the reason: its deadline
    dies with it, its moveend listener comes off, and if it was the
    tracked flight the slot frees for the next one. */
@@ -4368,6 +4608,10 @@ function settleFlight(flight, how) {
   if (!flight || flight.settled) return;
   flight.settled = true;
   flight.how = how;
+  // v3.9.56 (item 4): the tile hold dies with the flight that
+  // armed it — every settle path (arrival, timeout, supersede)
+  // passes through here exactly once.
+  releaseTilesForFlight();
   if (flight.deadlineTimer) { clearTimeout(flight.deadlineTimer); flight.deadlineTimer = null; }
   if (flight.hardTimer) { clearTimeout(flight.hardTimer); flight.hardTimer = null; }
   if (flight.tileTimer) { clearInterval(flight.tileTimer); flight.tileTimer = null; }
@@ -4427,6 +4671,10 @@ function settleFlight(flight, how) {
       try { addReport("Map: settled on " + flight.lat.toFixed(1) + ", " + flight.lon.toFixed(1) + " (" + settleModeWords + ")."); } catch (e) {}
     }
   }
+  // v3.9.56 (item 5): a gated landing starts the all-frames
+  // paint watch (a supersede is not a landing — the flight that
+  // replaced this one starts its own watch when IT lands).
+  if (flight.gated && how !== "superseded") { try { startRadarPaintWatch(); } catch (e) {} }
   try { flight.resolve(how); } catch (e) {}
 }
 /* Supersede the tracked flight (presenter cleared / a replacement
@@ -4688,7 +4936,9 @@ function startPresenterFlight(lat, lon, zoom) {
   pauseDrift(2); // let the alert move finish before the drift resumes
   // No deferred zoom step from an earlier smoothPan may fire mid-flight.
   if (panResumeTimer) { clearTimeout(panResumeTimer); panResumeTimer = null; }
-  holdRadarForMove(zoom || map.getZoom()); // park the radar on its newest frame while moving (v3.9.41: the target zoom arms the street-level detachment)
+  holdRadarForMove(zoom || map.getZoom(), true); // park the radar on its newest frame while moving (v3.9.41: the target zoom arms the street-level detachment; v3.9.56 item 1: EVERY gated move detaches — detachAll)
+  stopRadarPaintWatch(); // v3.9.56 (item 5): a new move invalidates the previous landing's paint watch
+  holdTilesForFlight(); // v3.9.56 (item 4): no intermediate-view tile loads during this glide; restored at settle
   try { map.stop(); } catch (e) {} // end any drift/previous glide cleanly
   const targetZoom = zoom || map.getZoom();
   const from = map.getCenter();
