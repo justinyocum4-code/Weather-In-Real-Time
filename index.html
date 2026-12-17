@@ -953,8 +953,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.49";
-const WRT_VERSION_CODE = 107;
+const WRT_VERSION = "3.9.50";
+const WRT_VERSION_CODE = 108;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1141,8 +1141,51 @@ function inAllCapsRun(s, off) {
   return upper / letters.length >= 0.85;
 }
 
+/* v3.9.50 (audit fix 2): the proven spelled-letter acronyms of
+   SPC prose. WFO and the directional abbreviations are not state
+   codes and no expansion existed for them, so the engine spelled
+   them letter by letter or read them bare. The list stays at the
+   tokens the audit PROVED in real products; nothing speculative
+   is expanded. These tokens are never English words, so the pass
+   is safe whatever case the surrounding prose uses. */
+function expandSpokenAcronyms(text) {
+  return String(text || "")
+    .replace(/\bWFOS\b/g, "weather forecast offices")
+    .replace(/\bWFO\b/g, "weather forecast office")
+    .replace(/\bNERN\b/g, "northeastern")
+    .replace(/\bSERN\b/g, "southeastern")
+    .replace(/\bNWRN\b/g, "northwestern")
+    .replace(/\bSWRN\b/g, "southwestern")
+    .replace(/\bSRN\b/g, "southern")
+    .replace(/\bERN\b/g, "eastern")
+    .replace(/\bWRN\b/g, "western");
+}
+
+/* v3.9.50 (audit fix 3): the office-attribution position. In
+   all-caps quoted prose the stop-list guard protects word-shaped
+   codes (IN/OR/ME/HI/OK) — but in the attribution slot of an
+   issuance line ("THE NATIONAL WEATHER SERVICE IN GRAY ME HAS
+   ISSUED...", "BY NWS GRAY ME") the code is a state, and the
+   guard left it bare to be spelled. The position is structural:
+   an NWS name phrase closing the phrase, or a city-name phrase
+   closed by HAS ISSUED. The pronoun controls stay controls:
+   "VISIBILITY 1 NM OR LESS IN DENSE FOG" has no attribution
+   shape, "NWS OFFICES IN THE REGION" does not close a phrase,
+   and "LEAVES ME THINKING" is not followed by HAS ISSUED. */
+function attributionStatePosition(s, off) {
+  const before = s.slice(Math.max(0, off - 90), off);
+  const after = s.slice(off + 2, off + 14);
+  const hasIssued = /^\s+HAS ISSUED\b/.test(after);
+  if (/\bNWS\s+(?:[A-Za-z][\w.]*\s+)+$/.test(before) &&
+      (hasIssued || /^\s*$/.test(after) || /^[.!?]/.test(after))) return true;
+  if (!hasIssued) return false;
+  if (/\bIN\s+(?:[A-Z][A-Z.]*\s+)+$/.test(before)) return true;
+  if (/(?:^|[.!?]\s)(?:[A-Z][A-Z.]*\s+)+$/.test(before)) return true;
+  return false;
+}
+
 function expandStates(text) {
-  const s = String(text);
+  const s = expandSpokenAcronyms(String(text));
   return s.replace(/\b([A-Z]{2})\b/g, (m, abbr, off) => {
     const name = STATE_NAMES[abbr];
     if (!name) return m;
@@ -1151,7 +1194,10 @@ function expandStates(text) {
     // leave it, and the voice reads the word that was meant.
     // Everywhere else (headlines, area lists, the app's own
     // sentences) expansion is exactly as it has always been.
-    if (EXPAND_STATES_STOP[abbr] && inAllCapsRun(s, off)) return m;
+    // v3.9.50 (audit fix 3): the office-attribution position is
+    // the one caps-run slot where the code is provably a state,
+    // so the guard steps aside there and only there.
+    if (EXPAND_STATES_STOP[abbr] && inAllCapsRun(s, off) && !attributionStatePosition(s, off)) return m;
     return name;
   });
 }
@@ -1574,6 +1620,9 @@ const presenter = {
       // out fast here, before this item's first word, the check-in
       // item included (see bedSetAudible).
       try { bedSetAudible(false); } catch (e) {}
+      // v3.9.50: the Repeat slot before this item claims it (the
+      // idle notice's claim is undone below, beside lastMove).
+      const prevSpokenText = voice.lastSpoken, prevSpokenMove = voice.lastMove;
       const id = ttsSpeak(item.text, item.score);
       if (!id) {
         // Device voice still warming up: put the item back and wait — never skip.
@@ -1596,6 +1645,16 @@ const presenter = {
       // Set here, beside lastSpoken (set inside ttsSpeak), so the
       // two always describe the same utterance.
       voice.lastMove = item.move || null;
+      // v3.9.50: the idle notice is status speech, not a report —
+      // it must not claim the Repeat slot (lastSpoken was captured
+      // inside ttsSpeak above; lastMove just now). Undo its
+      // claim: Repeat keeps replaying the last real report. The
+      // notice reaches the phone only with this round's idle
+      // port; on TV it had quietly owned Repeat since v3.9.45.
+      if (item.dedupeKey === "idle-notice") {
+        voice.lastSpoken = prevSpokenText;
+        voice.lastMove = prevSpokenMove;
+      }
       // The LIVE banner switches NOW — at speech start, never
       // earlier (v3.9.34, item T1). It used to switch when the item
       // was QUEUED (scheduleTourNext / onNewAlert), which is a full
@@ -1791,8 +1850,11 @@ const presenter = {
     // any add() exits idle and cancels them.
     try { bedSetAudible(true); } catch (e) {}
     this.armHeartbeat();
-    // v3.9.45 (TV idle behaviours, Justin's asks): on a TV the wait
-    // is SPOKEN and the map goes home. The notice is pushed
+    // v3.9.45 (TV idle behaviours, Justin's asks): the wait is
+    // SPOKEN and the map goes home. v3.9.50: Justin asked for
+    // the same two behaviours on the phone, so the gate is
+    // idleBehaviorsOn() — both form factors; every other
+    // tvModeOn() behaviour stays TV-only. The notice is pushed
     // directly onto the queue — never via add(), which would exit
     // the episode it announces — at the check-in's score, once per
     // episode, and it is not content: its completion never stamps
@@ -1802,9 +1864,9 @@ const presenter = {
     // speech). The home flight is asked for on EVERY entry, not
     // just fresh ones: startHomeFlight itself no-ops when the map
     // is already home, so a rest survives beats and re-checks
-    // without re-flying. The phone gets neither behaviour.
+    // without re-flying.
     try {
-      if (typeof tvModeOn === "function" && tvModeOn()) {
+      if (idleBehaviorsOn()) {
         // The home flight is asked for FIRST, while the presenter
         // is provably at rest — after the notice takes the voice
         // the presenter is busy, and the flight would have to wait
@@ -2553,6 +2615,17 @@ let baseTileLayer = null, transportTileLayer = null, labelTileLayer = null;
 function tvModeOn() {
   try { return typeof tvMode === "function" && tvMode(); } catch (e) { return false; }
 }
+
+/* v3.9.50: the idle behaviours gate. v3.9.45 shipped the spoken
+   idle notice and the US home view for the TV only; Justin
+   asked for both on the phone too (Dec 16), so the gate is no
+   longer the TV check — it fires on both form factors. It is
+   deliberately a separate function from tvModeOn(): layout,
+   keys, and tile choices keep reading tvModeOn() and stay
+   TV-only. On the phone the home view REPLACES the idle drift
+   legs (the trade the TV already made): driftGatesOpen()
+   consults this same gate. */
+function idleBehaviorsOn() { return true; }
 
 function initMap() {
   if (typeof L === "undefined") {
@@ -3763,9 +3836,10 @@ function scheduleRadarRelease() {
    (settleFlight logs only gated and pre-flight flights), and its
    deadline resolves silently — a hard setView if the glide never
    lands. The radar is never parked for it and the drift never
-   runs under it (driftGatesOpen is TV-gated): the animation
+   runs under it (driftGatesOpen is idle-gated): the animation
    cycles through the glide and at rest. Entered only from
-   enterIdle, only on TV, and a no-op when the map is already
+   enterIdle — on TV since v3.9.45, on both form factors since
+   v3.9.50 — and a no-op when the map is already
    home, when a flight owns the camera, or when the presenter is
    not fully at rest. */
 const HOME_BOUNDS = [[24.0, -125.0], [50.0, -66.5]]; // continental US
@@ -3997,8 +4071,11 @@ function stopIdleDrift() {
 function driftGatesOpen() {
   if (!map || document.hidden) return false;
   // v3.9.45: on TV the idle camera belongs to the home view — the
-  // drift never starts a leg there. The phone's drift is untouched.
-  try { if (typeof tvModeOn === "function" && tvModeOn()) return false; } catch (e) {}
+  // drift never starts a leg there. v3.9.50: the phone made the
+  // same trade when the idle behaviours were ported to it — the
+  // home view owns the idle camera on BOTH form factors now, so
+  // the drift legs retire everywhere (see idleBehaviorsOn).
+  try { if (idleBehaviorsOn()) return false; } catch (e) {}
   if (Date.now() < driftPausedUntil) return false;
   if (presenter.busy || presenter.queue.length) return false;
   try { if (anyPanelOpen()) return false; } catch (e) {}
@@ -4105,7 +4182,11 @@ function scheduleTourNext() {
     // is framed as an update, in the app's existing condensed
     // update form (buildShortAnnouncement, whose non-bare shape
     // opens with "Update: "), never the full warning read again.
+    // v3.9.50: the update framing is the coming-back-to revisit —
+    // the previous snapshot is captured here too, before
+    // noteNarrated overwrites the record it diffs against.
     const changed = alertReadStatus(f) === "changed";
+    const prevSnap = changed ? previousAlertSnapshot(f) : null;
     tourSpokenIds.add(f.id);
     noteNarrated(f);
     const tp = f.properties || {};
@@ -4116,7 +4197,7 @@ function scheduleTourNext() {
     // item carries its banner payload along. (The banner is also
     // an aria-live region, so TalkBack announces it — at queue time
     // it announced the next stop a full report early.)
-    presenter.add(intro + (changed ? buildShortAnnouncement(tp) : buildAnnouncement(tp)), move, 60, f.id, tp);
+    presenter.add(intro + (changed ? buildChangedAnnouncement(f, prevSnap) : buildAnnouncement(tp)), move, 60, f.id, tp);
     // v3.9.47 (timing audit S6): the second boot-timing entry —
     // written once, when the first tour stop is queued after the
     // opening. scheduleTourNext is called by the presenter when
@@ -4525,8 +4606,24 @@ function formatArea(p) {
   // states, and (v3.9.47, audit L4) append the resolved state when
   // the zone text does not already name it, so a marine warning
   // is never stateless either.
-  if (/waters|coastal|harbor|bay|sound|strait|ocean|gulf/i.test(areaDesc)) {
-    let out = expandStates(areaDesc);
+  // v3.9.50 (audit fix 6): the marine branch's entry test now
+  // requires a waters SHAPE — the word "waters", the ANZ
+  // "out NN NM" form, or a SINGLE marine name ("Chesapeake
+  // Bay") — not a bare "coastal" substring in a multi-part zone
+  // list: a land zone list whose names include "Coastal York"
+  // is a zone list, and it belongs to the grouping branch
+  // below. And the branch no longer pre-expands the raw
+  // areaDesc with expandStates: that call ran BEFORE the speak
+  // boundary's marine pass, so a unit inside the area text
+  // ("out 25 NM") was expanded as a state ("25 New Mexico")
+  // before the boundary could protect it. The marine unit
+  // expansion runs HERE, in the boundary's own order (units
+  // first); the state codes ride to the boundary unexpanded,
+  // exactly like every other path's text.
+  const areaParts = areaDesc.split(";").map(s => s.trim()).filter(Boolean);
+  if (/waters/i.test(areaDesc) || /\bout\s+\d+(?:\.\d+)?\s*(?:nm|nautical)/i.test(areaDesc) ||
+      (areaParts.length <= 1 && /coastal|harbor|bay|sound|strait|ocean|gulf/i.test(areaDesc))) {
+    let out = expandMarineUnits(areaDesc);
     if (resolvedState && STATE_NAMES[resolvedState] &&
         !new RegExp(STATE_NAMES[resolvedState], "i").test(out) &&
         !new RegExp("\\b" + resolvedState + "\\b").test(out)) {
@@ -4538,6 +4635,7 @@ function formatArea(p) {
   if (!parts.length) return "";
   const byState = {};
   const groupForm = {};
+  const groupLabel = {};
   const noState = [];
   for (const part of parts) {
     const m = part.match(/^(.+?),\s*([A-Z]{2})$/);
@@ -4550,10 +4648,27 @@ function formatArea(p) {
     }
   }
   if (noState.length) {
-    const st = resolvedState || "";
-    if (!byState[st]) { byState[st] = []; groupForm[st] = { county: 0, zone: 0 }; }
-    byState[st].push(...noState);
-    groupForm[st].zone += noState.length;
+    // v3.9.50 (audit fix 6): a zone list spanning several states
+    // (the alert's UGC set names them) is labeled with ALL of
+    // them — the old marine misroute folded the other states'
+    // zones under one trailing state name, and this branch must
+    // not do the same thing more quietly.
+    const ugcStates = [];
+    for (const z of ((p.geocode && p.geocode.UGC) || [])) {
+      const ust = String(z).slice(0, 2).toUpperCase();
+      if (STATE_NAMES[ust] && !ugcStates.includes(ust)) ugcStates.push(ust);
+    }
+    if (ugcStates.length > 1) {
+      const key = ugcStates.join("+");
+      if (!byState[key]) { byState[key] = []; groupForm[key] = { county: 0, zone: 0 }; groupLabel[key] = ugcStates.map(x => STATE_NAMES[x]).join(" and "); }
+      byState[key].push(...noState);
+      groupForm[key].zone += noState.length;
+    } else {
+      const st = resolvedState || "";
+      if (!byState[st]) { byState[st] = []; groupForm[st] = { county: 0, zone: 0 }; }
+      byState[st].push(...noState);
+      groupForm[st].zone += noState.length;
+    }
   }
   const chunks = [];
   for (const [st, names] of Object.entries(byState)) {
@@ -4575,7 +4690,8 @@ function formatArea(p) {
     const baseUnit = { counties: "county", parishes: "parish", boroughs: "borough", zones: "zone" }[unitWord] || unitWord;
     const lastName = uniq[uniq.length - 1] || "";
     const tail = new RegExp("\\b" + baseUnit + "\\b", "i").test(lastName) ? "" : " " + unitWord;
-    chunks.push(st && STATE_NAMES[st] ? (STATE_NAMES[st] + ": " + list + tail) : (list + tail));
+    const label = groupLabel[st] || (st && STATE_NAMES[st] ? STATE_NAMES[st] : "");
+    chunks.push(label ? (label + ": " + list + tail) : (list + tail));
   }
   return chunks.join(". ");
 }
@@ -4774,13 +4890,46 @@ function fixSpokenTimes(text) {
    close (a soft cap); (3) only then cut at a word boundary —
    backing off any trailing function words — and add NO period:
    an honest trailing-off beats a fake sentence end. */
+/* v3.9.50 (audit fix 7): number completeness for the trimmer's
+   fallbacks. A kept text that ends on a bare number token — a
+   digit sequence, optionally the tail of a range "N to M" /
+   "N-M" — is INCOMPLETE when the number's unit or continuation
+   was cut away: the report airs as "...a total of 3 to 5." and
+   stops, the inches never arriving (the Alaska report that
+   "ended with the number five"). Given the kept prefix and the
+   full text: (i) extend forward to include the unit (and a
+   closing range end) when it lies within a short reach past the
+   cut — hardCap callers are exempt and must instead back off,
+   so a hard ceiling is never breached; (ii) else back off to
+   before the number, and before a dangling range opener, so no
+   fallback keep ever closes on a bare number. A keep that does
+   not end on a number is returned untouched. */
+function numberCompleteCut(kept, full, hardCap) {
+  if (!/\d\s*$/.test(kept)) return kept;
+  const rest = String(full || "").slice(kept.length);
+  const UNIT = "(?:inches|inch|feet|foot|ft|miles?|mph|knots?|kts?|percent|degrees?|centimeters?|centimetres?|millimeters?|millimetres?|meters?|metres?|yards?|ounces?|pounds?|gallons?|acres)";
+  let ext = null, m;
+  m = rest.match(new RegExp("^\\s*(?:to|-)\\s*\\d+(?:\\.\\d+)?\\s+" + UNIT + "\\b", "i"));
+  if (m) ext = m[0];
+  if (!ext) { m = rest.match(new RegExp("^\\s+" + UNIT + "\\b(?:\\s+an?\\s+(?:hour|minute))?", "i")); if (m) ext = m[0]; }
+  if (!ext) { m = rest.match(/^\s+(?:AM|PM)\b/i); if (m) ext = m[0]; }
+  if (ext && !hardCap && ext.length <= 16) return kept + ext;
+  let out = kept;
+  while (/(?:\d+(?:\.\d+)?|to|-)\s*$/.test(out)) {
+    const nxt = out.replace(/\s*(?:\d+(?:\.\d+)?|to|-)\s*$/, "");
+    if (nxt === out) break;
+    out = nxt;
+  }
+  return out.replace(/[\s,;:]+$/, "");
+}
+
 function sentenceCut(s, max, hardCap) {
   if (!s || s.length <= max) return s || "";
   const cut = s.slice(0, max);
   const lastEnd = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("! "), cut.lastIndexOf("? "));
   if (lastEnd > 20) return cut.slice(0, lastEnd + 1); // end at the last full sentence
   const clause = Math.max(cut.lastIndexOf(", "), cut.lastIndexOf("; "));
-  if (clause > max * 0.4) return cut.slice(0, clause) + ".";
+  if (clause > max * 0.4) return numberCompleteCut(cut.slice(0, clause), s, hardCap) + ".";
   // The extension branch is a SOFT cap only: a caller with a
   // hard ceiling (budgetAnnouncement's 900) passes hardCap and
   // never receives more than max.
@@ -4799,8 +4948,8 @@ function sentenceCut(s, max, hardCap) {
     if (!FUNC[w]) break;
     end = cut.lastIndexOf(" ", end - 1);
   }
-  if (end > 20) return cut.slice(0, end);
-  return cut.trimEnd();
+  if (end > 20) return numberCompleteCut(cut.slice(0, end), s, hardCap);
+  return numberCompleteCut(cut.trimEnd(), s, hardCap);
 }
 
 /* The last whole-chunk boundary inside the AREA SPAN of an
@@ -6178,6 +6327,20 @@ function startupSummaryText() {
    change still earns it an update-form read later. */
 function queueBootOpening() {
   if (bootOpeningQueued) return;
+  // v3.9.50 (audit fix 9): on a detected unclean reload the
+  // opening is NOT re-served. The summary and the top-3 were
+  // read before the reload — the seal's persisted records prove
+  // it — and re-reading them verbatim was the last repeat hole
+  // (Justin's rule: no report repeats unless it changes). Nothing
+  // is spoken in their place: the reload's own Reports entry
+  // stands, the first poll re-baselines silently, and the tour
+  // resumes on persisted state. A report that changed during the
+  // dead window is re-baselined like everything else on a
+  // (re)start, exactly as on a cold start. Cold starts are
+  // untouched: sessionWasReload is false and the opening queues
+  // exactly as before. bootOpeningQueuedAt stays unset, so no
+  // tour-start timing entry is written for a phantom opening.
+  if (sessionWasReload) { bootOpeningQueued = true; return; }
   bootOpeningQueued = true;
   bootOpeningQueuedAt = Date.now();
   queueSpeech(startupSummaryText(), 800);
@@ -6363,9 +6526,9 @@ const ALERT_READ_CAP = 1000;
    a single odd poll, short enough that a stale identity cannot
    outlive its alert by days. */
 const ALERT_ABSENCE_GRACE_MS = 2 * 60 * 60 * 1000;
-const alertReadState = new Map(); // alert id -> {fp, at, legacy}
+const alertReadState = new Map(); // alert id -> {fp, at, legacy, snap} (snap: v3.9.50)
 const alertFpIndex = new Map(); // spoken-content fingerprint -> last-read time
-const alertIdentIndex = new Map(); // identity key -> {fp, at}
+const alertIdentIndex = new Map(); // identity key -> {fp, at, snap}
 try {
   const savedReads = JSON.parse(store.get("alert_reads", "{}") || "{}");
   if (savedReads && typeof savedReads === "object") {
@@ -6374,7 +6537,7 @@ try {
       // Records without the v:2 marker were written by
       // v3.9.42–v3.9.45 under the old fingerprint: LEGACY (see
       // the migration note at the top of this block).
-      if (r && typeof r.fp === "string") alertReadState.set(id, { fp: r.fp, at: r.at || 0, legacy: r.v !== 2 });
+      if (r && typeof r.fp === "string") alertReadState.set(id, { fp: r.fp, at: r.at || 0, legacy: r.v !== 2, snap: (r.snap && typeof r.snap === "object") ? r.snap : null });
     }
   }
 } catch (e) {}
@@ -6392,7 +6555,7 @@ try {
   if (savedIdent && typeof savedIdent === "object") {
     for (const k of Object.keys(savedIdent)) {
       const r = savedIdent[k];
-      if (r && typeof r.fp === "string") alertIdentIndex.set(k, { fp: r.fp, at: r.at || 0 });
+      if (r && typeof r.fp === "string") alertIdentIndex.set(k, { fp: r.fp, at: r.at || 0, snap: (r.snap && typeof r.snap === "object") ? r.snap : null });
     }
   }
 } catch (e) {}
@@ -6411,7 +6574,7 @@ function saveAlertReads() {
       for (const [k] of byAge.slice(0, alertIdentIndex.size - ALERT_READ_CAP)) alertIdentIndex.delete(k);
     }
     const obj = {};
-    for (const [id, r] of alertReadState) obj[id] = r.legacy ? { fp: r.fp, at: r.at } : { fp: r.fp, at: r.at, v: 2 };
+    for (const [id, r] of alertReadState) obj[id] = r.legacy ? { fp: r.fp, at: r.at } : { fp: r.fp, at: r.at, v: 2, snap: r.snap || null };
     store.set("alert_reads", JSON.stringify(obj));
     const fpObj = {};
     for (const [fp, at] of alertFpIndex) fpObj[fp] = at;
@@ -6425,10 +6588,14 @@ function noteAlertRead(f) {
   if (!f || f.id == null) return;
   const fp = alertFingerprint(f);
   const now = Date.now();
-  alertReadState.set(f.id, { fp: fp, at: now, legacy: false });
+  // v3.9.50: the record also retains the alert's spoken-field
+  // SNAPSHOT (see alertSnapshot), so a later "changed" verdict
+  // can say WHAT changed — the coming-back-to report.
+  const snap = alertSnapshot(f);
+  alertReadState.set(f.id, { fp: fp, at: now, legacy: false, snap: snap });
   alertFpIndex.set(fp, now);
   const ik = alertIdentityKey(f);
-  if (ik) alertIdentIndex.set(ik, { fp: fp, at: now });
+  if (ik) alertIdentIndex.set(ik, { fp: fp, at: now, snap: snap });
   saveAlertReads();
 }
 /* "new" (never read), "changed" (read, but the content has
@@ -6452,10 +6619,14 @@ function alertReadStatus(f) {
       // so a later reissue under a new id adopts by content.
       r.fp = fp;
       r.legacy = false;
+      // v3.9.50: a legacy record being refreshed gains its
+      // snapshot from the live feature — this content is the
+      // baseline every later change is diffed against.
+      if (!r.snap) r.snap = alertSnapshot(f);
       const at = r.at || Date.now();
       alertFpIndex.set(fp, at);
       const ik0 = alertIdentityKey(f);
-      if (ik0) alertIdentIndex.set(ik0, { fp: fp, at: at });
+      if (ik0) alertIdentIndex.set(ik0, { fp: fp, at: at, snap: r.snap });
       saveAlertReads();
       return "read";
     }
@@ -6466,9 +6637,10 @@ function alertReadStatus(f) {
   // the alert to its current id and the alert is "read".
   if (alertFpIndex.has(fp)) {
     const at = alertFpIndex.get(fp) || Date.now();
-    alertReadState.set(f.id, { fp: fp, at: at, legacy: false });
+    const snapA = alertSnapshot(f);
+    alertReadState.set(f.id, { fp: fp, at: at, legacy: false, snap: snapA });
     const ik1 = alertIdentityKey(f);
-    if (ik1) alertIdentIndex.set(ik1, { fp: fp, at: at });
+    if (ik1) alertIdentIndex.set(ik1, { fp: fp, at: at, snap: snapA });
     saveAlertReads();
     return "read";
   }
@@ -6478,6 +6650,113 @@ function alertReadStatus(f) {
   if (ik && alertIdentIndex.has(ik)) return "changed";
   return "new";
 }
+/* v3.9.50: the spoken-field snapshot retained beside each read
+   record's fingerprint — the fields a listener could be told
+   about: the area text, the expiry, the tornado-detection
+   state, and a hash of the description (the description text
+   itself is never stored; only its CHANGE is ever verbalized).
+   The coming-back-to report diffs the new alert against this
+   snapshot and may only name changes in these fields — the
+   same fields the fingerprint watches, so a diff can never
+   claim a change the seal did not detect. */
+function alertSnapshot(f) {
+  const p = (f && f.properties) || {};
+  return {
+    area: p.areaDesc || "",
+    exp: p.expires || p.ends || "",
+    det: (p.parameters && p.parameters.tornadoDetection && p.parameters.tornadoDetection[0]) || "",
+    dh: fnvHash(p.description || "")
+  };
+}
+
+/* The previous snapshot for an alert about to be announced as
+   changed — from its own read record first, else from the
+   identity index (a reissue under a new id diffs against the
+   record its predecessor left). MUST be captured before
+   noteNarrated overwrites the record with the new content.
+   Null when no snapshot exists (a legacy record): the caller
+   falls back to the plain update form, no diff invented. */
+function previousAlertSnapshot(f) {
+  if (!f || f.id == null) return null;
+  const r = alertReadState.get(f.id);
+  if (r && r.snap) return r.snap;
+  const ik = alertIdentityKey(f);
+  if (ik) {
+    const e = alertIdentIndex.get(ik);
+    if (e && e.snap) return e.snap;
+  }
+  return null;
+}
+
+/* One areaDesc part as a speakable label, mirroring formatArea's
+   parsing: a county-form part gains its unit word (never
+   doubled); a zone-form part is spoken as-is. */
+function areaPartLabel(part, p) {
+  const t = String(part || "").trim();
+  if (!t) return "";
+  const m = t.match(/^(.+?),\s*([A-Z]{2})$/);
+  if (m && STATE_NAMES[m[2]]) {
+    const name = m[1].trim();
+    const unit = areaUnitWord(m[2], false, 1);
+    return new RegExp("\\b" + unit + "\\b", "i").test(name) ? name : name + " " + unit;
+  }
+  return t;
+}
+
+function joinSpokenList(items) {
+  if (items.length <= 1) return items.join("");
+  if (items.length === 2) return items[0] + " and " + items[1];
+  return items.slice(0, -1).join(", ") + ", and " + items[items.length - 1];
+}
+
+/* What changed, in speakable sentences — ONLY the watched
+   classes: expiry, area parts added/removed, tornado
+   detection, and (when nothing else verbalizes) the fact that
+   the details changed. An empty result means the fingerprint
+   moved on a field with no spoken diff (the event name, the
+   headline office, the centroid): the caller falls back to a
+   plain "has been updated". */
+function alertChangeDiffs(p, snap) {
+  const diffs = [];
+  const newExp = p.expires || p.ends || "";
+  if (snap.exp !== newExp) {
+    const newStr = expiresSpoken(p);
+    const oldStr = expiresSpoken({ expires: snap.exp });
+    if (newStr && oldStr) diffs.push("It now runs " + newStr + " instead of " + oldStr.replace(/^until /, "") + ".");
+    else if (newStr) diffs.push("It now runs " + newStr + ".");
+  }
+  const oldParts = new Set(String(snap.area || "").split(";").map(x => x.trim()).filter(Boolean));
+  const newParts = new Set(String(p.areaDesc || "").split(";").map(x => x.trim()).filter(Boolean));
+  const added = [...newParts].filter(x => !oldParts.has(x)).map(x => areaPartLabel(x, p)).filter(Boolean);
+  const removed = [...oldParts].filter(x => !newParts.has(x)).map(x => areaPartLabel(x, p)).filter(Boolean);
+  if (added.length) diffs.push("Added to the area: " + joinSpokenList(added) + ".");
+  if (removed.length) diffs.push("Removed from the area: " + joinSpokenList(removed) + ".");
+  const newDet = (p.parameters && p.parameters.tornadoDetection && p.parameters.tornadoDetection[0]) || "";
+  if (snap.det !== newDet) {
+    if (newDet === "OBSERVED" && snap.det !== "OBSERVED") diffs.push("A tornado is now confirmed; before, it was radar-indicated.");
+    else if (snap.det === "OBSERVED" && newDet !== "OBSERVED") diffs.push("The tornado is now radar-indicated; before, it was confirmed.");
+  }
+  if (!diffs.length && fnvHash(p.description || "") !== snap.dh) diffs.push("The details have been updated.");
+  return diffs;
+}
+
+/* v3.9.50 (Justin's spec): the changed-alert announcement is a
+   REVISIT — "Coming back to the <event> for <area>. <what
+   changed>. <the condensed update form, bare>". With no
+   previous snapshot (a legacy record) it is exactly the plain
+   update form of v3.9.42–v3.9.49, no diff invented. */
+function buildChangedAnnouncement(f, prevSnap) {
+  const p = (f && f.properties) || {};
+  if (!prevSnap) return buildShortAnnouncement(p);
+  const area = formatArea(p);
+  let text = "Coming back to the " + (p.event || "weather alert").toLowerCase() +
+    (area ? " for " + area : "") + ".";
+  const diffs = alertChangeDiffs(p, prevSnap);
+  text += " " + (diffs.length ? diffs.join(" ") : "It has been updated.");
+  text += " " + buildShortAnnouncement(p, true);
+  return text;
+}
+
 function alertNarrationDue(f) { return alertReadStatus(f) !== "read"; }
 
 /* Narration memory: when each alert was last read out loud. The chatter
@@ -6542,8 +6821,11 @@ function chatterUpdate(dueOnly) {
     if (!pick) return; // nothing new or changed — silence is correct now
     chatterIndex++;
     const p = pick.properties || {};
+    // v3.9.50: capture the previous snapshot BEFORE noteNarrated
+    // overwrites the record — the coming-back-to diff reads it.
+    const pickSnap = pickChanged ? previousAlertSnapshot(pick) : null;
     noteNarrated(pick);
-    queueSpeech(pickChanged ? buildShortAnnouncement(p) : buildAnnouncement(p, pick), 60, alertMove(pick, 7), pick.id, p);
+    queueSpeech(pickChanged ? buildChangedAnnouncement(pick, pickSnap) : buildAnnouncement(p, pick), 60, alertMove(pick, 7), pick.id, p);
   }
 }
 function chatterMode() { return store.get("chatter", "chatty"); }
@@ -7771,6 +8053,30 @@ function decodeEntities(s) {
 /* Parse the full forecaster write-up from the <pre> block, keeping line
    breaks (stripping all tags destroyed them, which is why the old parser
    only ever got fragments). */
+/* v3.9.50 (audit fix 4): the MD "Areas affected" line is a
+   place list, not prose — a two-letter token in it is a state,
+   never a pronoun — so its codes are resolved against
+   STATE_NAMES here, at extraction, and the spoken head never
+   depends on the boundary's all-caps segment guard (which left
+   ME bare whenever the line ran long and all-caps). The
+   discussion body is NOT given this treatment: free prose keeps
+   the guard's judgment. */
+function resolveAreasStates(areas) {
+  return String(areas || "").replace(/\b([A-Z]{2})\b/g, (m, cd) => STATE_NAMES[cd] || m);
+}
+
+/* v3.9.50 (audit fix 4, summary form): in SPC summary prose, a
+   state code standing immediately after a directional word is
+   in state position ("ACROSS PARTS OF SRN ME...") — the
+   directional is SPC's own place framing. Resolve the code at
+   extraction; the directional itself is expanded at the speak
+   boundary (fix 2). Free prose elsewhere is untouched. */
+function resolveDirectionalStates(text) {
+  return String(text || "").replace(
+    /\b(SRN|ERN|WRN|NERN|SERN|NWRN|SWRN|NORTHERN|SOUTHERN|EASTERN|WESTERN|CENTRAL)\s+([A-Z]{2})\b/g,
+    (m, dir, cd) => STATE_NAMES[cd] ? dir + " " + STATE_NAMES[cd] : m);
+}
+
 function parseMdFull(text) {
   const flat = String(text).replace(/\r/g, "");
   const get = (re) => {
@@ -7778,12 +8084,35 @@ function parseMdFull(text) {
     return m ? m[1].replace(/\.\.\./g, ", ").replace(/\s+/g, " ").trim() : "";
   };
   const concerning = get(/CONCERNING\.\.\.([^\n]+)/i).toLowerCase();
-  const areas = get(/Areas affected\.\.\.([^\n]+)/i);
+  const areas = resolveAreasStates(get(/Areas affected\.\.\.([^\n]+)/i));
   const prob = get(/Probability of Watch Issuance\.\.\.([^\n]+)/i);
-  const summary = get(/SUMMARY\.\.\.\s*([\s\S]*?)\n\s*\n/i);
+  const summary = resolveDirectionalStates(get(/SUMMARY\.\.\.\s*([\s\S]*?)\n\s*\n/i));
   let discussion = get(/DISCUSSION\.\.\.\s*([\s\S]*?)(?:\$\$|$)/i);
   // Cut the forecaster signature and the unspeakable ATTN/LAT-LON blocks.
   discussion = discussion.replace(/\.\.[A-Za-z]+\/[A-Za-z]+\.\..*$/s, "").trim();
+  // v3.9.50 (audit fix 1): cut the product tail by BLOCK
+  // MARKERS, whatever the signature's form. The signature cut
+  // above only matches the "..Name/Office.." form; tonight's
+  // MD 2556 is signed "..Lyons.." (no slash), so the whole tail
+  // aired — the signature and date, the spc.noaa.gov line, then
+  // "ATTN, WFO, CAR, GYX..." spelled letter by letter and the
+  // LAT...LON coordinate run. The discussion is flattened by
+  // get() above ("..." has already become ", "), so the markers
+  // are the flattened shapes. The body itself never contains
+  // any of them (its own "Please see additional NWS products"
+  // line carries no spc.noaa.gov address).
+  let tailAt = -1;
+  const tailMarks = [
+    /\.\.[A-Za-z][A-Za-z .]*\.\.\s*\d{1,2}\/\d{1,2}\/\d{2,4}/,
+    /Please see www\.spc\.noaa\.gov/i,
+    /\bATTN\b/,
+    /\bLAT,\s*LON\b/
+  ];
+  for (const rx of tailMarks) {
+    const mm = discussion.match(rx);
+    if (mm && (tailAt < 0 || mm.index < tailAt)) tailAt = mm.index;
+  }
+  if (tailAt >= 0) discussion = discussion.slice(0, tailAt).trim();
   // The peak-value line is either a WIND GUST or a HAIL SIZE —
   // they share one field, so the kind is captured too: SPC
   // states the gust in knots, and (v3.9.47, audit U-B) it is
@@ -7923,7 +8252,9 @@ function parseSpcHeadline(text) {
 function parseSpcSummary(text) {
   const m = text.replace(/\r/g, "").match(/\.\.\.SUMMARY\.\.\.\n([\s\S]*?)\n\.\.\./);
   if (!m) return null;
-  return m[1].replace(/\n/g, " ").replace(/\s+/g, " ").trim();
+  // v3.9.50 (audit fix 4): state-position codes in the summary
+  // prose are resolved at extraction (see resolveDirectionalStates).
+  return resolveDirectionalStates(m[1].replace(/\n/g, " ").replace(/\s+/g, " ").trim());
 }
 
 const SPC_LEVEL_WORDS = {
@@ -8156,7 +8487,11 @@ function onNewStormReport(f) {
   const type = lsrTypeName(p);
   const city = p.city || "";
   const county = p.county || "";
-  const state = expandStates(p.state || "");
+  // v3.9.50 (audit fix 5): the structured state field is read by
+  // TABLE LOOKUP, not routed through the prose chain — the word
+  // is guaranteed by construction now, not by the incidental
+  // short-segment immunity that used to protect a bare code.
+  const state = STATE_NAMES[String(p.state || "").toUpperCase()] || (p.state || "");
   const source = p.source || "a spotter";
   const mag = lsrMagText(p, type);
   const remark = p.remark ? " " + p.remark : "";
@@ -8206,8 +8541,22 @@ function onNewStormReport(f) {
   // v3.9.48 (audit B.3/F.5): was a raw slice(0, 450) + "." —
   // proven to cut MID-WORD ("...power l."). sentenceCut ends
   // the report at a sentence or clause boundary instead.
+  // v3.9.50 (audit fix 8): minimum-keep floor. sentenceCut's
+  // sentence branch can keep as little as its ~20-char floor
+  // when a long report's first sentence ends early — a ~560-
+  // char report aired at 187, its whole remark discarded. When
+  // the keep is under half the budget, re-cut at the last clause
+  // boundary inside the budget (through the number-completeness
+  // rule), so the report keeps a floor share of itself and
+  // still ends at a boundary.
   if (text.length > 450) {
+    const fullText = text;
     text = sentenceCut(text, 450);
+    if (text.length < 225) {
+      const zone = fullText.slice(0, 450);
+      const clause = Math.max(zone.lastIndexOf(", "), zone.lastIndexOf("; "));
+      if (clause > 225) text = numberCompleteCut(zone.slice(0, clause), fullText, false);
+    }
     if (!/[.!?]$/.test(text)) text += ".";
   }
   // The presenter flies the radar to the report first, then tells the story.
@@ -8325,6 +8674,9 @@ function onNewAlert(f) {
   // candidates by the same verdict; this is the same check at
   // the path's own door.
   const priorStatus = alertReadStatus(f);
+  // v3.9.50: capture the previous snapshot BEFORE noteNarrated
+  // overwrites the record — the coming-back-to diff reads it.
+  const prevSnap = priorStatus === "changed" ? previousAlertSnapshot(f) : null;
   tourSpokenIds.add(f.id);
   noteNarrated(f);
   if (priorStatus === "read") return;
@@ -8343,7 +8695,9 @@ function onNewAlert(f) {
   const why = whyThisAirs(p);
   // v3.9.46: a changed reissue gets the update form, not a
   // second full read (see the verdict note above).
-  const text = (why ? why + " " : "") + (priorStatus === "changed" ? buildShortAnnouncement(p) : buildAnnouncement(p, f));
+  // v3.9.50: the update form is now the coming-back-to revisit,
+  // which names what changed against the captured snapshot.
+  const text = (why ? why + " " : "") + (priorStatus === "changed" ? buildChangedAnnouncement(f, prevSnap) : buildAnnouncement(p, f));
   const evLow = (p.event || "").toLowerCase();
   const descLow = (p.description || "").toLowerCase();
   const isEmergency = /tornado/i.test(p.event || "") ||
@@ -8490,7 +8844,7 @@ function renderNational() {
     const p = f.properties || {};
     const type = lsrTypeName(p);
     const mag = lsrMagText(p, type);
-    const where = [p.city, p.county ? p.county + " " + lsrCountyUnit(p.state) : "", expandStates(p.state || "")]
+    const where = [p.city, p.county ? p.county + " " + lsrCountyUnit(p.state) : "", STATE_NAMES[String(p.state || "").toUpperCase()] || (p.state || "")]
       .filter(Boolean).join(", ");
     const b = document.createElement("button");
     b.type = "button";
