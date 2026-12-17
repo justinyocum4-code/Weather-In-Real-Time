@@ -887,6 +887,14 @@ svg.leaflet-image-layer.leaflet-interactive path {
       <button type="button" class="toggle" id="tgl-voice" aria-pressed="true">On</button>
     </div>
     <div class="setting-row">
+      <span>Voice (device voice or Deepgram)</span>
+      <button type="button" class="toggle" id="tgl-voice-engine" aria-pressed="false" style="min-width:140px;">Device</button>
+    </div>
+    <div class="setting-row">
+      <span>Deepgram voice</span>
+      <button type="button" class="toggle" id="tgl-dg-voice" aria-pressed="false" style="min-width:140px;">Orion</button>
+    </div>
+    <div class="setting-row">
       <span>Quiet hours (10pm–7am, major warnings only)</span>
       <button type="button" class="toggle" id="tgl-quiet" aria-pressed="true">On</button>
     </div>
@@ -953,8 +961,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.50";
-const WRT_VERSION_CODE = 108;
+const WRT_VERSION = "3.9.51";
+const WRT_VERSION_CODE = 109;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1249,6 +1257,217 @@ function normalizeSpokenUnits(text) {
    instead of dropping the utterance. */
 let utteranceSeq = 0;
 const pvIdMap = {}; // native utterance id -> our speaker id
+
+/* ============ Deepgram meantime voice (v3.9.51) ============
+   A second voice engine beside the device voice: Deepgram's
+   Aura text-to-speech, fetched as a complete MP3 per utterance
+   and played through ONE shared Audio element. It is a MEANTIME
+   voice — it covers the weeks while the app's own cloned voice
+   pack is being trained — so it is built to be removable and to
+   fail safe: the engine defaults to the device voice, and ANY
+   Deepgram failure (no key, network down, an error status, an
+   audio error) hands THAT utterance to the device voice instead.
+   Three failures in a row end Deepgram for the session, with one
+   Reports entry; a success resets the count.
+   The key is injected at build time from the DEEPGRAM_KEY repo
+   secret, exactly like TOMTOM_KEY below; without it the engine
+   can be selected in Settings but every utterance simply uses
+   the device voice. Completion discipline mirrors the native
+   path exactly: a Deepgram utterance finishes by calling
+   presenter.onUtteranceDone with its page speaker id, once —
+   the media element's own "ended" event is the finish signal,
+   and unlike the device engine's callback (see settleThenNext)
+   it cannot fire early: it fires when the media timeline
+   reaches the end of the file, never before. Interruption runs
+   through ttsStop like everything else: the shared element is
+   paused and the utterance token invalidated, so a fetch that
+   resolves late can never start playing a stale report. */
+const DEEPGRAM_KEY = "%%DEEPGRAM_KEY%%";
+const DG_MODELS = { orion: "aura-2-orion-en", zeus: "aura-2-zeus-en", athena: "aura-2-athena-en" };
+const DG_FETCH_TIMEOUT_MS = 10000; // a healthy fetch lands in ~0.2-2 s; 10 s is a hang, not a wait
+const DG_SPLIT_CHARS = 1400; // utterances longer than this are fetched in sentence-boundary pieces
+const DG_MAX_FAILURES = 3; // consecutive failures before the session falls back for good
+let dgFailCount = 0;
+let dgSessionOff = false; // latched at DG_MAX_FAILURES until relaunch
+let dgFallbackReported = false; // the session fallback writes ONE Reports entry
+let dgLiveId = null; // page speaker id the Deepgram layer currently owns (null = none)
+let dgToken = 0; // bumped on every invalidation: a stale fetch/audio callback checks it and stays silent
+let dgAudio = null; // the ONE shared Audio element
+let dgBlobUrl = null; // the live element's blob URL, revoked on release
+
+function dgKeyPresent() {
+  // Mirrors the TOMTOM_KEY guard: an unreplaced placeholder
+  // (the string still starts with %%) or an empty key means the
+  // build carried no secret, and the engine is simply absent.
+  return !!DEEPGRAM_KEY && DEEPGRAM_KEY.indexOf("%%") !== 0;
+}
+function voiceEngineSetting() {
+  try {
+    if (typeof store !== "undefined" && store.get) {
+      return store.get("voiceEngine", "device") === "deepgram" ? "deepgram" : "device";
+    }
+  } catch (e) {}
+  return "device";
+}
+function dgVoiceSetting() {
+  let v = "orion";
+  try { if (typeof store !== "undefined" && store.get) v = store.get("dgVoice", "orion"); } catch (e) {}
+  return DG_MODELS[v] ? v : "orion";
+}
+function dgVoiceLabel() {
+  const v = dgVoiceSetting();
+  return v.charAt(0).toUpperCase() + v.slice(1);
+}
+function dgModel() { return DG_MODELS[dgVoiceSetting()]; }
+function dgShouldTry() {
+  return voiceEngineSetting() === "deepgram" && dgKeyPresent() && !dgSessionOff &&
+    typeof fetch === "function" && typeof Audio !== "undefined";
+}
+
+function dgReleaseAudio() {
+  if (dgAudio) {
+    try { dgAudio.onended = null; dgAudio.onerror = null; } catch (e) {}
+    try { dgAudio.pause(); } catch (e) {}
+  }
+  if (dgBlobUrl) {
+    try { if (typeof URL !== "undefined" && URL.revokeObjectURL) URL.revokeObjectURL(dgBlobUrl); } catch (e) {}
+    dgBlobUrl = null;
+  }
+}
+
+/* Invalidate whatever Deepgram utterance is live: stop the
+   element and bump the token, so an in-flight fetch resolving
+   later discards its audio instead of playing a stale report.
+   Called from ttsStop — the presenter's one interruption path —
+   so a clear(), an urgent cut-in, and the voice toggle all stop
+   Deepgram exactly the way they stop the device voice. */
+function dgInvalidate() {
+  dgToken++;
+  dgLiveId = null;
+  dgReleaseAudio();
+}
+
+function dgNoteFailure() {
+  dgFailCount++;
+  if (dgFailCount >= DG_MAX_FAILURES && !dgSessionOff) {
+    dgSessionOff = true;
+    if (!dgFallbackReported) {
+      dgFallbackReported = true;
+      try { addReport("Voice: the Deepgram voice was unavailable, so the device voice has taken over for the rest of this session."); } catch (e) {}
+    }
+  }
+}
+
+/* Speak one utterance through Deepgram under the page speaker
+   id the presenter already issued. Long utterances are split
+   at sentence boundaries (chunkText, the same splitter the
+   mesoscale discussions use) into sequential fetches played
+   back-to-back; the utterance completes only after the FINAL
+   piece ends. Any failure hands the not-yet-played remainder
+   to the device voice under the same id — the presenter never
+   sees a stall and never hears silence where a report belongs. */
+function dgSpeak(id, text, score) {
+  const token = ++dgToken;
+  dgLiveId = id;
+  let chunks = [text];
+  if (text.length > DG_SPLIT_CHARS && typeof chunkText === "function") {
+    try {
+      const c = chunkText(text, DG_SPLIT_CHARS);
+      if (c && c.length) chunks = c;
+    } catch (e) {}
+  }
+  let idx = 0;
+  let finished = false;
+  const live = () => !finished && token === dgToken && dgLiveId === id;
+  const finishOk = () => {
+    if (!live()) return;
+    finished = true;
+    dgFailCount = 0; // a success resets the consecutive-failure count
+    dgLiveId = null;
+    dgReleaseAudio();
+    try { presenter.onUtteranceDone(id); } catch (e) {}
+  };
+  const fail = () => {
+    if (!live()) return;
+    finished = true;
+    dgLiveId = null;
+    dgReleaseAudio();
+    dgNoteFailure();
+    // This utterance no longer ends on an exact media event —
+    // clear the exact-end flag doSpeak set, so the settle floor
+    // distrusts the native callback in full again.
+    try {
+      if (typeof presenter !== "undefined" && presenter.currentItem && presenter.currentId === id) {
+        delete presenter.currentItem.dgExactEnd;
+      }
+    } catch (e) {}
+    const remaining = chunks.slice(idx).join(" ");
+    const nid = ttsSpeakNative(remaining, score, id);
+    if (!nid) {
+      // The device voice cannot take it either (still warming):
+      // resolve through the presenter rather than leaving the
+      // utterance to the reconcile bound — the report is lost,
+      // but the loop moves on now, not in up to five minutes.
+      try { presenter.onUtteranceDone(id); } catch (e) {}
+    }
+  };
+  const playChunk = () => {
+    if (!live()) return;
+    if (idx >= chunks.length) { finishOk(); return; }
+    const chunk = chunks[idx];
+    let settled = false;
+    let ctl = null;
+    const to = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { if (ctl && ctl.abort) ctl.abort(); } catch (e) {}
+      fail();
+    }, DG_FETCH_TIMEOUT_MS);
+    let fetchPromise;
+    try {
+      if (typeof AbortController !== "undefined") ctl = new AbortController();
+      fetchPromise = fetch("https://api.deepgram.com/v1/speak?model=" + dgModel() + "&encoding=mp3", {
+        method: "POST",
+        headers: { "Authorization": "Token " + DEEPGRAM_KEY, "Content-Type": "application/json" },
+        body: JSON.stringify({ text: chunk }),
+        signal: ctl ? ctl.signal : undefined
+      });
+    } catch (e) {
+      clearTimeout(to);
+      fail();
+      return;
+    }
+    Promise.resolve(fetchPromise).then((resp) => {
+      if (settled) return null;
+      if (!resp || !resp.ok) { settled = true; clearTimeout(to); fail(); return null; }
+      return resp.blob();
+    }).then((blob) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(to);
+      if (!live()) return; // interrupted while fetching: discard, never play
+      if (!blob || typeof URL === "undefined" || !URL.createObjectURL) { fail(); return; }
+      dgReleaseAudio();
+      if (!dgAudio) {
+        try { dgAudio = new Audio(); } catch (e) { fail(); return; }
+      }
+      try { dgBlobUrl = URL.createObjectURL(blob); } catch (e) { fail(); return; }
+      dgAudio.onended = () => { idx++; playChunk(); };
+      dgAudio.onerror = () => { fail(); };
+      dgAudio.src = dgBlobUrl;
+      let playResult = null;
+      try { playResult = dgAudio.play(); } catch (e) { fail(); return; }
+      if (playResult && typeof playResult.catch === "function") playResult.catch(() => { fail(); });
+    }).catch(() => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(to);
+      fail();
+    });
+  };
+  playChunk();
+}
+
 function ttsSpeak(text, score) {
   // v3.9.44 (B5): the session's first utterance stamps the
   // boot-timing record (the boot section owns it; guarded so the
@@ -1267,6 +1486,23 @@ function ttsSpeak(text, score) {
   text = normalizeSpokenUnits(text);
   voice.lastSpoken = text;
   const id = "s" + (++utteranceSeq);
+  // v3.9.51: the Deepgram engine, when selected and usable,
+  // takes the utterance from here; it returns the id at once
+  // and completes (or falls back to the device voice) async.
+  if (dgShouldTry()) {
+    dgSpeak(id, text, score);
+    return id;
+  }
+  return ttsSpeakNative(text, score, id);
+}
+
+/* The device voice itself, under a page speaker id issued by
+   ttsSpeak (or re-issued by the Deepgram fallback, which hands
+   a failed utterance over under its ORIGINAL id so the
+   presenter's completion discipline never changes). Returns
+   the id when the native side accepted the utterance, null
+   when the voice isn't ready yet. */
+function ttsSpeakNative(text, score, id) {
   try {
     if (typeof LynxosTts !== "undefined" && LynxosTts.speak) {
       let pid = null;
@@ -1288,6 +1524,10 @@ function ttsSpeak(text, score) {
 
 
 function ttsStop() {
+  // v3.9.51: stopping means Deepgram too — pause the shared
+  // element and invalidate the live utterance's token, so an
+  // in-flight fetch can never play a stale report afterwards.
+  try { dgInvalidate(); } catch (e) {}
   try { if (typeof LynxosTts !== "undefined" && LynxosTts.stop) LynxosTts.stop(); } catch (e) {}
 }
 
@@ -1624,6 +1864,13 @@ const presenter = {
       // idle notice's claim is undone below, beside lastMove).
       const prevSpokenText = voice.lastSpoken, prevSpokenMove = voice.lastMove;
       const id = ttsSpeak(item.text, item.score);
+      // v3.9.51: a Deepgram utterance (dgLiveId is set
+      // synchronously when dgSpeak takes it) ends on the media
+      // element's own ended event — exact, never early — so flag
+      // the item for the settle floor's exact-end treatment. A
+      // mid-utterance fallback to the device voice clears the
+      // flag again (see dgSpeak's fail path).
+      if (id && dgLiveId === id) item.dgExactEnd = true;
       if (!id) {
         // Device voice still warming up: put the item back and wait — never skip.
         try {
@@ -1979,7 +2226,22 @@ const presenter = {
     this.phaseSince = Date.now();
     const textLen = this.currentItem ? this.currentItem.text.length : 0;
     const maxWait = Math.min(600000, Math.max(45000, textLen * 800));
-    const floorMs = Math.max(3000, textLen * 80);
+    let floorMs = Math.max(3000, textLen * 80);
+    // v3.9.51: the per-character floor exists to distrust EARLY
+    // finish callbacks from the device engine (the Fire TV
+    // behaviour documented above). A Deepgram utterance's
+    // finish signal is the media element's own ended event,
+    // which cannot fire before the file's timeline ends — the
+    // distrust the floor encodes does not apply to it, and at
+    // Deepgram's brisker delivery (~66 ms/char against the
+    // floor's 80) the full floor would pad every report with
+    // seconds of dead air AFTER it had audibly finished. So for
+    // an exact-end item the floor is capped at a short guard;
+    // the continuous-silence confirmation below (1.5 s, or the
+    // group-continuation 0.6 s) still applies in full, and a
+    // mid-utterance fallback to the device voice clears the
+    // item's flag, restoring the full floor for that utterance.
+    if (this.currentItem && this.currentItem.dgExactEnd) floorMs = Math.min(floorMs, 1000);
     const spokeAt = this.currentSpokeAt || 0;
     const started = Date.now();
     let quietPolls = 0;
@@ -9221,6 +9483,48 @@ document.getElementById("tgl-music").addEventListener("click", () => {
   }
 });
 
+/* Deepgram meantime voice (v3.9.51): the engine choice and the
+   Deepgram voice choice, persisted through the store like every
+   other setting. The engine defaults to the device voice; the
+   Deepgram voice row cycles Orion / Zeus / Athena and only
+   matters while the Deepgram engine is selected. Switching the
+   engine writes one Reports entry (the session-fallback entry
+   lives in the Deepgram block beside ttsSpeak). */
+function syncVoiceEngineToggle() {
+  const t = document.getElementById("tgl-voice-engine");
+  if (!t) return;
+  const dg = voiceEngineSetting() === "deepgram";
+  t.setAttribute("aria-pressed", String(dg));
+  t.textContent = dg ? "Deepgram" : "Device";
+}
+document.getElementById("tgl-voice-engine").addEventListener("click", () => {
+  const next = voiceEngineSetting() === "deepgram" ? "device" : "deepgram";
+  store.set("voiceEngine", next);
+  syncVoiceEngineToggle();
+  syncDgVoiceToggle();
+  try {
+    addReport(next === "deepgram"
+      ? "Voice: the voice engine was switched to Deepgram (" + dgVoiceLabel() + ")."
+      : "Voice: the voice engine was switched back to the device voice.");
+  } catch (e) {}
+  queueSpeech(next === "deepgram" ? "Deepgram voice on." : "Device voice on.", 999);
+});
+function syncDgVoiceToggle() {
+  const t = document.getElementById("tgl-dg-voice");
+  if (!t) return;
+  t.setAttribute("aria-pressed", String(voiceEngineSetting() === "deepgram"));
+  t.textContent = dgVoiceLabel();
+}
+document.getElementById("tgl-dg-voice").addEventListener("click", () => {
+  const cur = dgVoiceSetting();
+  const next = cur === "orion" ? "zeus" : cur === "zeus" ? "athena" : "orion";
+  store.set("dgVoice", next);
+  syncDgVoiceToggle();
+  queueSpeech("Deepgram voice " + dgVoiceLabel() + ".", 999);
+});
+syncVoiceEngineToggle();
+syncDgVoiceToggle();
+
 /* TV mode: large text and buttons for couch distance. */
 /* v3.9.44: the native shell knows the device class authoritatively
    (its UiModeManager television check) and answers through the
@@ -9369,11 +9673,12 @@ document.getElementById("btn-relocate").addEventListener("click", () => {
   });
 });
 
-/* Voice status in Settings: one voice — the device voice (v3.9.31:
-   the network voice was removed; there is no second voice). The
-   line reads "Ready — Device voice (…)" naming the
-   engine, from getVoiceInfo(); while the engine is still warming up
-   it shows "Setting up…". Updated every few seconds. */
+/* Voice status in Settings: the line names the SELECTED engine —
+   "Ready — Deepgram voice (…)" while the Deepgram engine is
+   selected and a key is present, otherwise "Ready — Device
+   voice (…)" from getVoiceInfo(); while the device engine is
+   still warming up it shows "Setting up…". Updated every few
+   seconds. */
 function updateVoiceStatus() {
   const el = document.getElementById("voice-status");
   if (!el) return;
@@ -9383,6 +9688,15 @@ function updateVoiceStatus() {
       const info = LynxosTts.getLastSpeakInfo() || "";
       det.textContent = info || "\u2014";
       det.style.color = /failed/i.test(info) ? "#ff7f7f" : "#999";
+    }
+  } catch (e) {}
+  try {
+    if (voiceEngineSetting() === "deepgram" && dgKeyPresent()) {
+      el.textContent = dgSessionOff
+        ? "Ready \u2014 device voice (Deepgram was unavailable)"
+        : "Ready \u2014 Deepgram voice (" + dgVoiceLabel() + ")";
+      el.style.color = "#7fd67f";
+      return;
     }
   } catch (e) {}
   try {
