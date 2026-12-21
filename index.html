@@ -742,6 +742,14 @@ svg.leaflet-image-layer.leaflet-interactive path {
     border-radius: 12px; padding: 10px 18px; font-size: 17px; font-weight: bold;
     min-height: 48px; flex: none; }
   #btn-settings:focus, #btn-settings:hover { background: var(--gold); color: #111; outline: 5px solid #fff; box-shadow: 0 0 0 8px rgba(255,215,0,.35); }
+  /* v3.9.63: the Reports button sits beside Settings in the top
+     bar (Justin's ask: the first thing he can reach) and opens
+     the Reports panel directly. Same look as Settings, its own
+     rules. */
+  #btn-reports-top { background: var(--black); color: var(--gold); border: 2px solid var(--gold);
+    border-radius: 12px; padding: 10px 18px; font-size: 17px; font-weight: bold;
+    min-height: 48px; flex: none; }
+  #btn-reports-top:focus, #btn-reports-top:hover { background: var(--gold); color: #111; outline: 5px solid #fff; box-shadow: 0 0 0 8px rgba(255,215,0,.35); }
   /* Reports entries (v3.9.44, audit L5): this class had NO rule at
      all until now — the text rendered at the inherited default.
      The base rule states that same 16px explicitly so the phone
@@ -795,6 +803,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
      exactly 92px tall and the banner anchor below (104px) clears it. */
   body.tv-mode #top-bar { font-size: 22px; padding: 20px 16px 12px; }
   body.tv-mode #btn-settings { font-size: 22px; padding: 14px 22px; min-height: 60px; }
+  body.tv-mode #btn-reports-top { font-size: 22px; padding: 14px 22px; min-height: 60px; }
   body.tv-mode .panel { padding: 24px; max-height: 85%; }
   body.tv-mode .panel h2 { font-size: 30px; }
   body.tv-mode .panel button.big { font-size: 22px; padding: 20px; }
@@ -833,6 +842,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
 
   <div id="top-bar">
     <button type="button" id="btn-settings" aria-label="Settings">Settings</button>
+    <button type="button" id="btn-reports-top" aria-label="Reports">Reports</button>
     <h1>WEATHER IN REAL TIME</h1>
     <span id="clock"></span>
     <span id="alert-count" role="status">Loading…</span>
@@ -957,8 +967,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.62";
-const WRT_VERSION_CODE = 120;
+const WRT_VERSION = "3.9.63";
+const WRT_VERSION_CODE = 121;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -8029,6 +8039,18 @@ async function pollAlerts() {
   // normally retires with page 1, far above; a first-page error
   // still lands here, so the screen can never be a dead end.
   retireBootLoading();
+  // v3.9.63 (crash audit B1/B3): the weather has loaded and the
+  // loading line is retired — only NOW may the native side wake
+  // the Joe pack, and only along the persisted health rails
+  // (a pack proven under this version activates; an untested
+  // one earns a single background proof; a failed one waits
+  // for a deliberate pick in Settings). Until this moment
+  // every boot speaks with the device voice, whatever the
+  // saved choice says — and the pack never again stands
+  // between the user and a usable app.
+  if (bootPoll) {
+    try { if (typeof LynxosTts !== "undefined" && LynxosTts.packPageReady) LynxosTts.packPageReady(); } catch (e) {}
+  }
   // v3.9.55 (item 1): the poll's single read-state save lands
   // here, before the storm-report poll spends its own writes.
   endAlertReadsBatch();
@@ -10113,6 +10135,13 @@ document.getElementById("btn-reports").addEventListener("click", () => {
   showPanel("reports-panel");
   document.getElementById("btn-close-reports").focus();
 });
+/* v3.9.63: the top-bar Reports button — the same panel, the
+   same rendering, one tap from the main screen. */
+document.getElementById("btn-reports-top").addEventListener("click", () => {
+  renderReports();
+  showPanel("reports-panel");
+  document.getElementById("btn-close-reports").focus();
+});
 document.getElementById("btn-close-reports").addEventListener("click", () => {
   document.getElementById("reports-panel").hidden = true;
   syncUiOpen();
@@ -10247,19 +10276,73 @@ document.getElementById("tgl-voice").addEventListener("click", () => {
    is the default and stays byte-for-byte what it was: when the
    choice is the device voice, nothing about the speech flow
    changes at all. */
+/* v3.9.63 (crash audit A3/B1): the choice is now PROVEN before
+   it is persisted. v3.9.62 stored the pick first and let the
+   confirmation be the unproven engine's first exercise; the
+   engine's failure was native and process-fatal, and the
+   stored pick re-armed it at every boot. Now a tap toward Joe
+   asks the native side to run ONE bounded proof (extraction,
+   construction, a representative test line) and only the
+   proof's success — reported back through __onPackTestResult —
+   may store the choice. A tap while Joe is live still flips
+   straight back to the device voice; a tap while the stored
+   choice says Joe but Joe is NOT live (he failed at boot) runs
+   the proof again — the deliberate re-pick the audit's rail C
+   promises. */
 function voiceChoice() { return store.get("voice_choice", "device") === "joe" ? "joe" : "device"; }
+let voiceTestPending = false;
+function packIsActiveNow() {
+  try { return typeof LynxosTts !== "undefined" && !!LynxosTts.packIsActive && !!LynxosTts.packIsActive(); } catch (e) { return false; }
+}
 function syncVoiceChoiceToggle() {
   const t = document.getElementById("tgl-voice-choice");
   if (!t) return;
+  if (voiceTestPending) {
+    t.setAttribute("aria-pressed", String(voiceChoice() === "joe"));
+    t.textContent = "Testing Joe…";
+    return;
+  }
   const joe = voiceChoice() === "joe";
   t.setAttribute("aria-pressed", String(joe));
   t.textContent = joe ? "Joe" : "Device voice";
 }
+function onPackTestResult(ok, reason) {
+  voiceTestPending = false;
+  if (ok) {
+    /* The confirmation is queued BEFORE the choice is stored,
+       in the same breath: the native side reads the stored
+       choice when an utterance starts, so a confirmation queued
+       now starts on the device voice, and Joe takes over from
+       the next report. The settings confirmation is never the
+       pack's first live exercise — the proof was. */
+    queueSpeech("Voice choice: Joe. He will read the weather from the next report on.", 999);
+    store.set("voice_choice", "joe");
+    syncVoiceChoiceToggle();
+  } else {
+    syncVoiceChoiceToggle();
+    queueSpeech("Voice choice: Joe could not start, so the device voice stays on. The reason is in Reports.", 999);
+  }
+}
+window.__onPackTestResult = onPackTestResult;
 document.getElementById("tgl-voice-choice").addEventListener("click", () => {
-  const next = voiceChoice() === "joe" ? "device" : "joe";
-  store.set("voice_choice", next);
+  if (voiceTestPending) return;
+  if (voiceChoice() === "joe" && packIsActiveNow()) {
+    store.set("voice_choice", "device");
+    syncVoiceChoiceToggle();
+    queueSpeech("Voice choice: the device voice.", 999);
+    return;
+  }
+  voiceTestPending = true;
   syncVoiceChoiceToggle();
-  queueSpeech(next === "joe" ? "Voice choice: Joe. He will read the weather from the next report on." : "Voice choice: the device voice.", 999);
+  let asked = false;
+  try {
+    if (typeof LynxosTts !== "undefined" && LynxosTts.requestPackTest) { LynxosTts.requestPackTest(); asked = true; }
+  } catch (e) {}
+  if (!asked) {
+    voiceTestPending = false;
+    syncVoiceChoiceToggle();
+    queueSpeech("Voice choice: Joe is not available in this build, so the device voice stays on.", 999);
+  }
 });
 
 function syncMusicToggle() {
