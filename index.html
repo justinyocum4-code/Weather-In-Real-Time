@@ -911,6 +911,10 @@ svg.leaflet-image-layer.leaflet-interactive path {
       <span style="text-align:right;"><span id="voice-status" style="font-weight:bold;">Setting up…</span><br><span id="voice-detail" style="font-size:12px;color:#999;">—</span></span>
     </div>
     <div class="setting-row">
+      <span>Voice choice (who reads the weather)</span>
+      <button type="button" class="toggle" id="tgl-voice-choice" aria-pressed="false" style="min-width:140px;">Device voice</button>
+    </div>
+    <div class="setting-row">
       <span>Reports (problems the app has logged)</span>
       <button type="button" class="toggle" id="btn-reports" style="min-width:140px;">View reports</button>
     </div>
@@ -953,8 +957,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.61";
-const WRT_VERSION_CODE = 119;
+const WRT_VERSION = "3.9.62";
+const WRT_VERSION_CODE = 120;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1339,6 +1343,11 @@ function ttsSpeak(text, score) {
   // v3.9.57: the device voice is the only voice again —
   // dispatch is a straight hand to the native path,
   // exactly as it was before the meantime voice arrived.
+  // v3.9.62: the hand is still straight — WHICH engine reads
+  // is a native decision now (the Settings voice choice,
+  // read by the native side at speak time). This function
+  // does not branch on it, so the presenter and the chunking
+  // below serve both engines identically.
   return ttsSpeakNative(text, score, id);
 }
 
@@ -2260,7 +2269,7 @@ const presenter = {
     // it read in full.
     try {
       if (this.currentId) {
-        noteFirstUtteranceResolution(this.currentId, "the device voice read it in full");
+        noteFirstUtteranceResolution(this.currentId, stampEngineName() + " read it in full");
       }
     } catch (e) {}
     this.phase = "settle";
@@ -2444,7 +2453,7 @@ const presenter = {
     }
     this.logResolution(item, speaking ? "the stuck-voice safeguard" : "the lost-signal safeguard");
     try {
-      noteFirstUtteranceResolution(id, "the device voice was ended by a safeguard");
+      noteFirstUtteranceResolution(id, stampEngineName() + " was ended by a safeguard");
     } catch (e) {}
     this.next();
   },
@@ -10230,6 +10239,28 @@ function syncVoiceToggle() {
 document.getElementById("tgl-voice").addEventListener("click", () => {
   toggleVoice();
 });
+/* v3.9.62: the voice choice — the device voice (the only voice
+   there was until now) or Joe, the in-app voice pack. The pick
+   is stored like every other setting; the native side reads
+   the same store when an utterance starts, so the change takes
+   effect on the next report, with no restart. The device path
+   is the default and stays byte-for-byte what it was: when the
+   choice is the device voice, nothing about the speech flow
+   changes at all. */
+function voiceChoice() { return store.get("voice_choice", "device") === "joe" ? "joe" : "device"; }
+function syncVoiceChoiceToggle() {
+  const t = document.getElementById("tgl-voice-choice");
+  if (!t) return;
+  const joe = voiceChoice() === "joe";
+  t.setAttribute("aria-pressed", String(joe));
+  t.textContent = joe ? "Joe" : "Device voice";
+}
+document.getElementById("tgl-voice-choice").addEventListener("click", () => {
+  const next = voiceChoice() === "joe" ? "device" : "joe";
+  store.set("voice_choice", next);
+  syncVoiceChoiceToggle();
+  queueSpeech(next === "joe" ? "Voice choice: Joe. He will read the weather from the next report on." : "Voice choice: the device voice.", 999);
+});
 
 function syncMusicToggle() {
   const t = document.getElementById("tgl-music");
@@ -10547,6 +10578,22 @@ let bootPaintAt = 0, bootVoiceReadyAt = 0, bootSpeechAt = 0, bootTimingLogged = 
    minute later, without the sentence — never lost. */
 let bootFirstResolution = "";
 let bootTimingForce = false;
+/* v3.9.62: the engine that actually read an utterance, as
+   the native side reports it: Joe the voice pack, or the
+   device voice. The boot record's first-report sentence is
+   built from this, so it names the real reader — a Joe
+   report that fell back partway is credited to the device
+   voice, because the native marker moves when the fallback
+   speaks. A shell without the method (an older build) reads
+   as the device voice: the only voice it ever had. */
+function stampEngineName() {
+  try {
+    if (typeof LynxosTts !== "undefined" && LynxosTts.getLastEngine) {
+      if (LynxosTts.getLastEngine() === "joe") return "Joe";
+    }
+  } catch (e) {}
+  return "the device voice";
+}
 function noteFirstUtteranceResolution(id, how) {
   if (!bootSpeechAt || bootFirstResolution) return;
   if (!id || !bootFirstId || id !== bootFirstId) return;
@@ -10648,6 +10695,7 @@ function queueBootLine() {
 /* ============ Boot ============ */
 document.getElementById("app-version").textContent = WRT_VERSION;
 syncVoiceToggle();
+syncVoiceChoiceToggle();
 syncQuietToggle();
 syncTrafficToggle();
 syncChatterToggle();
