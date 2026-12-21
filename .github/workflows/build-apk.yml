@@ -1326,7 +1326,7 @@ jobs:
                  commit()-written boot-attempt marker, and only a
                  passed proof sets packActive. onCreate performs
                  no pack work; the pack wakes on the page's
-                 packPageReady signal or a Settings proof request. */
+                 packPageReady signal or a Settings proof request.
 
                  Synthesis is bounded per chunk by 80 ms per character plus
                  10 seconds, clamped to 10..55 seconds. The presenter's own
