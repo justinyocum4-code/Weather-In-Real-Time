@@ -70,6 +70,44 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
+      - name: Fetch the Joe voice pack and sherpa-onnx engine (v3.9.62)
+        run: |
+          set -euo pipefail
+          mkdir -p voice-assets app-libs
+          curl -fL -o voice-assets/en_US-joe-medium.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/joe/medium/en_US-joe-medium.onnx"
+          echo "abf4b998e34045cbd00eaf050de2de620f81ded6eb8b85a24b022a1c2b3f08d2  voice-assets/en_US-joe-medium.onnx" | sha256sum -c -
+          curl -fL -o voice-assets/en_US-joe-medium.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/joe/medium/en_US-joe-medium.onnx.json"
+          echo "9b91a652090ffa8a49e36569afa9acc8ead2b3a22a950e8e6ca11914f3e85d56  voice-assets/en_US-joe-medium.onnx.json" | sha256sum -c -
+          curl -fL -o /tmp/vits-piper-en_US-joe-medium.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-joe-medium.tar.bz2"
+          echo "261b903a1fb2ce621e2b5b14233cd41223c3b9f9590f896c11daee4df22d9bd3  /tmp/vits-piper-en_US-joe-medium.tar.bz2" | sha256sum -c -
+          tar -xjf /tmp/vits-piper-en_US-joe-medium.tar.bz2 -C /tmp vits-piper-en_US-joe-medium/tokens.txt vits-piper-en_US-joe-medium/espeak-ng-data
+          cp /tmp/vits-piper-en_US-joe-medium/tokens.txt voice-assets/tokens.txt
+          cp -r /tmp/vits-piper-en_US-joe-medium/espeak-ng-data voice-assets/espeak-ng-data
+          python3 -m pip install -q "onnx==1.24.0"
+          python3 - <<'PYEOF'
+          import onnx
+          META = {
+            "model_type": "vits",
+            "comment": "piper",
+            "language": "English",
+            "voice": "en-us",
+            "has_espeak": "1",
+            "n_speakers": "1",
+            "sample_rate": "22050",
+          }
+          m = onnx.load("voice-assets/en_US-joe-medium.onnx")
+          del m.metadata_props[:]
+          for k, v in META.items():
+              p = m.metadata_props.add()
+              p.key = k
+              p.value = v
+          onnx.save(m, "voice-assets/en_US-joe-medium-pack.onnx")
+          print("Joe pack metadata injected.")
+          PYEOF
+          echo "6aa577e9467ce96962d96ad9649016baec4470e136c204b0360c09feeb4c47eb  voice-assets/en_US-joe-medium-pack.onnx" | sha256sum -c -
+          curl -fL -o app-libs/sherpa-onnx-1.12.34.aar "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.34/sherpa-onnx-1.12.34.aar"
+          echo "9042637b206ef2dd98ea3a2fe28ffaa7e8767557848d94b5e25c268db188535b  app-libs/sherpa-onnx-1.12.34.aar" | sha256sum -c -
+
       - name: Set up Java 17
         uses: actions/setup-java@v5
         with:
@@ -92,6 +130,15 @@ jobs:
           if ! grep -q 'id="weather-realtime-app"' "$HTML_FILE"; then echo "ERROR: weather-realtime-app marker missing."; exit 1; fi
           mkdir -p app/src/main/java/com/weatherrealtime/app app/src/main/assets/www
           cp "$HTML_FILE" app/src/main/assets/www/index.html
+          mkdir -p app/libs app/src/main/assets/voice/joe
+          cp app-libs/sherpa-onnx-1.12.34.aar app/libs/sherpa-onnx-1.12.34.aar
+          cp voice-assets/en_US-joe-medium-pack.onnx app/src/main/assets/voice/joe/en_US-joe-medium.onnx
+          cp voice-assets/en_US-joe-medium.onnx.json app/src/main/assets/voice/joe/en_US-joe-medium.onnx.json
+          cp voice-assets/tokens.txt app/src/main/assets/voice/joe/tokens.txt
+          cp -r voice-assets/espeak-ng-data app/src/main/assets/voice/joe/espeak-ng-data
+          test -s app/src/main/assets/voice/joe/en_US-joe-medium.onnx
+          test -s app/src/main/assets/voice/joe/tokens.txt
+          test -s app/libs/sherpa-onnx-1.12.34.aar
           mkdir -p app/src/main/res/drawable
           if [ -f tv_banner.png ]; then
             cp tv_banner.png app/src/main/res/drawable/tv_banner.png
@@ -153,6 +200,14 @@ jobs:
               }
               dependencies {
                   implementation 'androidx.core:core:1.12.0'
+                  // v3.9.62: the on-device speech engine for the Joe
+                  // voice pack (sherpa-onnx, fetched and hash-verified
+                  // in its own workflow step) and the Kotlin runtime
+                  // its Android library is built on. The AAR carries
+                  // arm64-v8a and armeabi-v7a native libraries; the
+                  // abiFilters above keep its x86 libraries out.
+                  implementation files('libs/sherpa-onnx-1.12.34.aar')
+                  implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.0.21'
                   // v3.9.31: the OkHttp dependency is gone — it existed
                   // only for the Edge voice WebSocket, removed in this
                   // version (see the voice section in MainActivity).
@@ -310,6 +365,35 @@ jobs:
               // Device-TTS utterance id -> the presenter-facing id it
               // reports completion under.
               private final java.util.Map<String, String> utteranceAliases = new java.util.HashMap<String, String>();
+              /* v3.9.62: Joe, an optional in-app Piper voice pack. The engine
+                 is held directly by MainActivity and used on worker threads;
+                 there is deliberately no bound speech service. The v3.9.3 to
+                 v3.9.17 KittenTTS service died at construction/bind and was
+                 deleted in v3.9.18, so this design removes that failure mode:
+                 construction, synthesis, and AudioTrack playback all happen
+                 in this process, and every failure falls back to the device
+                 voice path below. */
+              private final Object packLock = new Object();
+              private final java.util.concurrent.ExecutorService packExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
+              private final java.util.concurrent.ExecutorService packSynthExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
+              private volatile com.k2fsa.sherpa.onnx.OfflineTts packTts = null;
+              private volatile boolean packSessionOff = false;
+              private volatile boolean packFirstSynthLogged = false;
+              private volatile String lastSpokenEngine = "";
+              private volatile PackLive packLive = null;
+              private static class PackLive {
+                  final String pid;
+                  final String text;
+                  final int score;
+                  volatile boolean abandoned = false;
+                  volatile boolean stopRequested = false;
+                  volatile android.media.AudioTrack track = null;
+                  PackLive(String pid, String text, int score) {
+                      this.pid = pid;
+                      this.text = text;
+                      this.score = score;
+                  }
+              }
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -453,6 +537,7 @@ jobs:
                       public boolean isTelevision() { return isTelevision; }
                   }, "LynxosNative");
                   initTts();
+                  packWarmUpIfChosen();
                   /* The device voice is the ONLY voice (v3.9.31: the Edge
                      network voice was removed at Justin's direction
                      after its chunked playback kept cutting reports off
@@ -469,7 +554,12 @@ jobs:
                           if (text == null) return null;
                           final String pid = "spk" + (++ttsUtteranceSeq);
                           voicePendingPid = pid;
-                          voiceAttemptSpeak(text, score, pid, false);
+                          // v3.9.62: the Settings voice choice is
+                          // read here, at speak time. Joe goes to
+                          // the in-process pack; every other value
+                          // takes the device path exactly as before.
+                          if ("joe".equals(voiceChoicePref()) && !packSessionOff) packAttemptSpeak(text, score, pid);
+                          else voiceAttemptSpeak(text, score, pid, false);
                           return pid;
                       }
                       @JavascriptInterface
@@ -502,7 +592,8 @@ jobs:
                           // (retry gap, warm-up stash) has no callback
                           // coming — resolve it here so it still ends
                           // exactly once.
-                          if (pid != null && !voiceHasLiveUtterance(pid)) ttsDoneCallback(pid);
+                          boolean packStopped = pid != null && packHandleStop(pid);
+                          if (!packStopped && pid != null && !voiceHasLiveUtterance(pid)) ttsDoneCallback(pid);
                       }
                       @JavascriptInterface
                       /* v3.9.31: readiness is the device engine's own —
@@ -517,8 +608,10 @@ jobs:
                          before starting the next report. */
                       @JavascriptInterface
                       public boolean isSpeaking() {
-                          try { return tts != null && tts.isSpeaking(); }
-                          catch (Exception ignored) { return false; }
+                          try {
+                              if (packLive != null) return true;
+                              return tts != null && tts.isSpeaking();
+                          } catch (Exception ignored) { return false; }
                       }
                       /* v3.9.33: the page's resync tool — the hard
                          reconciliation between the page presenter and
@@ -545,6 +638,10 @@ jobs:
                           try {
                               if (pid == null) pid = "";
                               final boolean all = pid.length() == 0;
+                              // v3.9.62: drop a pack utterance for
+                              // this id the same silent way. Abandon
+                              // never fires the done callback.
+                              if (packAbandon(pid)) found = true;
                               if (all || pid.equals(pendingSpeakPid)) {
                                   if (pendingTts != null) { pendingTts = null; pendingTtsScore = -1; pendingSpeakPid = null; found = true; }
                               }
@@ -594,10 +691,21 @@ jobs:
                       @JavascriptInterface
                       public String getVoiceInfo() {
                           try {
+                              if ("joe".equals(voiceChoicePref()) && !packSessionOff) return "Joe (in-app voice pack)";
                               String eng = engineLabel(ttsEnginePkg);
                               if (eng != null && eng.length() > 0) return "Device voice (" + eng + ")";
                               return "Device voice";
                           } catch (Throwable th) { return "Device voice"; }
+                      }
+                      /* v3.9.62: which engine most recently started
+                         real audio. The page's boot stamp reads this
+                         so its first-report sentence names the actual
+                         reader, including a Joe report whose fallback
+                         was spoken by the device voice. */
+                      @JavascriptInterface
+                      public String getLastEngine() {
+                          try { return lastSpokenEngine == null ? "" : lastSpokenEngine; }
+                          catch (Throwable th) { return ""; }
                       }
                   }, "LynxosTts");
                   /* In-app updates: download the new APK with DownloadManager
@@ -887,6 +995,7 @@ jobs:
                       // waiting forever. Null now means "did not start".
                       if (r == TextToSpeech.ERROR) { speakInfo = "device voice failed"; return null; }
                       speakInfo = "device voice: " + text.length() + " chars";
+                  lastSpokenEngine = "device";
                   } catch (Exception ignored) { speakInfo = "device voice failed"; return null; }
                   return id;
               }
@@ -1181,7 +1290,251 @@ jobs:
                   ttsDoneCallback(utteranceId);
               }
 
-              @Override
+              /* ============ Joe voice pack (v3.9.62) ============
+                 Joe is a ready-made Piper voice bundled in the APK assets.
+                 The presenter still sends the same <=600-character chunks and
+                 receives the same single ttsDoneCallback resolution. Only the
+                 engine behind a chunk changes.
+
+                 Synthesis is bounded per chunk by 80 ms per character plus
+                 10 seconds, clamped to 10..55 seconds. The presenter's own
+                 per-chunk reconciliation bound is 100 ms per character plus
+                 15 seconds, floored at 30 seconds, so this bound always
+                 expires first: at 600 characters, synthesis gives up at 55 s
+                 while reconciliation would not convict until 75 s; at 100
+                 characters, 18 s against a 30 s floor. Playback itself is
+                 real-time and is not cut off by the synthesis bound. packLive
+                 makes isSpeaking() true from synthesis start until the single
+                 resolution, so the page safeguards see the truth throughout. */
+              private String voiceChoicePref() {
+                  try {
+                      String v = getSharedPreferences("weather_realtime", MODE_PRIVATE).getString("voice_choice", "device");
+                      return "joe".equals(v) ? "joe" : "device";
+                  } catch (Exception ignored) { return "device"; }
+              }
+              private void packWarmUpIfChosen() {
+                  if (!"joe".equals(voiceChoicePref()) || packSessionOff) return;
+                  try {
+                      packExecutor.execute(new Runnable() {
+                          @Override public void run() { packInitNow(); }
+                      });
+                  } catch (Exception ignored) {}
+              }
+              private static String packReason(Throwable th) {
+                  try {
+                      String msg = th == null ? null : th.getMessage();
+                      if (msg == null || msg.trim().length() == 0) msg = th == null ? "unknown error" : th.getClass().getSimpleName();
+                      msg = msg.replace('\n', ' ').replace('\r', ' ');
+                      if (msg.length() > 120) msg = msg.substring(0, 120);
+                      return msg;
+                  } catch (Exception ignored) { return "unknown error"; }
+              }
+              private void packInitNow() {
+                  if (packTts != null || packSessionOff) return;
+                  try {
+                      com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig vits = new com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig();
+                      vits.setModel("voice/joe/en_US-joe-medium.onnx");
+                      vits.setTokens("voice/joe/tokens.txt");
+                      vits.setDataDir("voice/joe/espeak-ng-data");
+                      // Joe's own .onnx.json inference values, not lessac's.
+                      vits.setNoiseScale(0.5f);
+                      vits.setNoiseScaleW(0.333f);
+                      vits.setLengthScale(1.0f);
+                      com.k2fsa.sherpa.onnx.OfflineTtsModelConfig model = new com.k2fsa.sherpa.onnx.OfflineTtsModelConfig();
+                      model.setVits(vits);
+                      model.setNumThreads(2);
+                      model.setProvider("cpu");
+                      com.k2fsa.sherpa.onnx.OfflineTtsConfig config = new com.k2fsa.sherpa.onnx.OfflineTtsConfig();
+                      config.setModel(model);
+                      com.k2fsa.sherpa.onnx.OfflineTts created = new com.k2fsa.sherpa.onnx.OfflineTts(getAssets(), config);
+                      if (created.sampleRate() <= 0) throw new IllegalStateException("the voice pack reported no sample rate");
+                      packTts = created;
+                  } catch (Throwable th) {
+                      packTts = null;
+                      packSessionOff = true;
+                      reportProblem("Voice: the Joe voice could not be loaded (" + packReason(th) + "), so the device voice is reading instead. This lasts until the app is restarted.");
+                  }
+              }
+              private void packStopTrack(PackLive state) {
+                  if (state == null) return;
+                  android.media.AudioTrack t = state.track;
+                  if (t != null) {
+                      try { t.pause(); } catch (Exception ignored) {}
+                      try { t.flush(); } catch (Exception ignored) {}
+                      try { t.stop(); } catch (Exception ignored) {}
+                  }
+              }
+              private boolean packResolve(PackLive state) {
+                  if (state == null) return false;
+                  synchronized (packLock) {
+                      if (packLive != state) return false;
+                      packLive = null;
+                  }
+                  ttsDoneCallback(state.pid);
+                  return true;
+              }
+              private boolean packHandleStop(String pid) {
+                  if (pid == null) return false;
+                  PackLive state;
+                  synchronized (packLock) {
+                      if (packLive == null || !pid.equals(packLive.pid)) return false;
+                      state = packLive;
+                  }
+                  state.stopRequested = true;
+                  packStopTrack(state);
+                  packResolve(state);
+                  return true;
+              }
+              private boolean packAbandon(String pid) {
+                  if (pid == null) pid = "";
+                  PackLive state = null;
+                  synchronized (packLock) {
+                      if (packLive != null && (pid.length() == 0 || pid.equals(packLive.pid))) {
+                          state = packLive;
+                          packLive = null;
+                      }
+                  }
+                  if (state == null) return false;
+                  state.abandoned = true;
+                  packStopTrack(state);
+                  return true;
+              }
+              private void packFailToDevice(final PackLive state, final String reason) {
+                  if (state == null) return;
+                  synchronized (packLock) {
+                      if (packLive != state) return;
+                      packLive = null;
+                  }
+                  if (reason != null && reason.length() > 0) {
+                      reportProblem("Voice: Joe could not read that report (\"" + firstWords(state.text) + "\u2026\") \u2014 " + reason + " \u2014 so the device voice read it instead.");
+                  }
+                  voiceHandler.post(new Runnable() {
+                      @Override public void run() { voiceAttemptSpeak(state.text, state.score, state.pid, false); }
+                  });
+              }
+              private void packAttemptSpeak(final String text, final int score, final String pid) {
+                  final PackLive state = new PackLive(pid, text, score);
+                  PackLive previous;
+                  synchronized (packLock) {
+                      previous = packLive;
+                      packLive = state;
+                  }
+                  if (previous != null) {
+                      previous.abandoned = true;
+                      packStopTrack(previous);
+                  }
+                  speakInfo = "Joe voice: making speech";
+                  try {
+                      packExecutor.execute(new Runnable() {
+                          @Override public void run() { packRunUtterance(state); }
+                      });
+                  } catch (Exception e) {
+                      packFailToDevice(state, "the voice pack could not start");
+                  }
+              }
+              private void packRunUtterance(final PackLive state) {
+                  android.media.AudioTrack track = null;
+                  try {
+                      if (state.abandoned) return;
+                      packInitNow();
+                      if (state.abandoned) return;
+                      final com.k2fsa.sherpa.onnx.OfflineTts engine = packTts;
+                      if (engine == null) {
+                          // packInitNow has already written the one boot/init
+                          // Reports entry and latched the session off.
+                          packFailToDevice(state, null);
+                          return;
+                      }
+                      speakInfo = "Joe voice: making speech";
+                      final java.util.concurrent.atomic.AtomicBoolean abort = new java.util.concurrent.atomic.AtomicBoolean(false);
+                      java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio> job = new java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio>() {
+                          @Override public com.k2fsa.sherpa.onnx.GeneratedAudio call() {
+                              return engine.generateWithCallback(state.text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
+                                  @Override public Integer invoke(float[] samples) {
+                                      return (abort.get() || state.abandoned || state.stopRequested) ? Integer.valueOf(0) : Integer.valueOf(1);
+                                  }
+                              });
+                          }
+                      };
+                      java.util.concurrent.Future<com.k2fsa.sherpa.onnx.GeneratedAudio> future;
+                      try { future = packSynthExecutor.submit(job); }
+                      catch (Exception e) { packFailToDevice(state, "the voice pack could not start"); return; }
+                      long synthStartedAt = System.currentTimeMillis();
+                      long timeoutMs = Math.min(55000L, Math.max(10000L, 10000L + (long) state.text.length() * 80L));
+                      long deadline = synthStartedAt + timeoutMs;
+                      com.k2fsa.sherpa.onnx.GeneratedAudio audio = null;
+                      boolean timedOut = false;
+                      Throwable synthFailure = null;
+                      while (true) {
+                          try {
+                              audio = future.get(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+                              break;
+                          } catch (java.util.concurrent.TimeoutException te) {
+                              if (state.abandoned) { abort.set(true); future.cancel(false); return; }
+                              if (state.stopRequested) { abort.set(true); future.cancel(false); packResolve(state); return; }
+                              if (System.currentTimeMillis() >= deadline) { timedOut = true; abort.set(true); future.cancel(false); break; }
+                          } catch (java.util.concurrent.ExecutionException ee) {
+                              synthFailure = ee.getCause();
+                              break;
+                          } catch (InterruptedException ie) {
+                              Thread.currentThread().interrupt();
+                              synthFailure = ie;
+                              break;
+                          }
+                      }
+                      long synthMs = System.currentTimeMillis() - synthStartedAt;
+                      if (timedOut) { packFailToDevice(state, "making the speech took too long"); return; }
+                      if (synthFailure != null) { packFailToDevice(state, "the voice pack errored (" + packReason(synthFailure) + ")"); return; }
+                      if (audio == null) { packFailToDevice(state, "the voice pack produced no sound"); return; }
+                      float[] samples = audio.getSamples();
+                      int rate = audio.getSampleRate();
+                      if (samples == null || samples.length == 0 || rate <= 0) { packFailToDevice(state, "the voice pack produced no sound"); return; }
+                      if (state.abandoned) return;
+                      if (state.stopRequested) { packResolve(state); return; }
+                      lastSpokenEngine = "joe";
+                      speakInfo = "Joe voice: " + state.text.length() + " chars";
+                      int minBuf = android.media.AudioTrack.getMinBufferSize(rate, android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_FLOAT);
+                      if (minBuf <= 0) minBuf = 8192;
+                      track = new android.media.AudioTrack(android.media.AudioManager.STREAM_MUSIC, rate, android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_FLOAT, Math.max(minBuf, 8192), android.media.AudioTrack.MODE_STREAM);
+                      state.track = track;
+                      if (track.getState() != android.media.AudioTrack.STATE_INITIALIZED) throw new IllegalStateException("the sound output could not start");
+                      track.play();
+                      int written = 0;
+                      while (written < samples.length) {
+                          if (state.abandoned) return;
+                          if (state.stopRequested) { packResolve(state); return; }
+                          int chunk = Math.min(4096, samples.length - written);
+                          int n = track.write(samples, written, chunk, android.media.AudioTrack.WRITE_BLOCKING);
+                          if (n < 0) throw new IllegalStateException("the sound output failed");
+                          if (n == 0) Thread.sleep(10);
+                          else written += n;
+                      }
+                      long drainDeadline = System.currentTimeMillis() + ((samples.length * 1000L) / rate) + 10000L;
+                      while (track.getPlaybackHeadPosition() < written) {
+                          if (state.abandoned) return;
+                          if (state.stopRequested) { packResolve(state); return; }
+                          if (System.currentTimeMillis() >= drainDeadline) throw new IllegalStateException("the sound output stalled");
+                          Thread.sleep(40);
+                      }
+                      if (!packFirstSynthLogged) {
+                          packFirstSynthLogged = true;
+                          double synthSecs = synthMs / 1000.0;
+                          double audioSecs = samples.length / (double) rate;
+                          reportProblem("Voice: Joe read his first report. Making the speech took " + String.format(Locale.US, "%.1f", synthSecs) + " seconds for " + String.format(Locale.US, "%.1f", audioSecs) + " seconds of audio.");
+                      }
+                      packResolve(state);
+                  } catch (Throwable th) {
+                      if (state.abandoned) return;
+                      if (state.stopRequested) { packResolve(state); return; }
+                      packFailToDevice(state, "the voice pack errored (" + packReason(th) + ")");
+                  } finally {
+                      if (track != null) {
+                          try { track.stop(); } catch (Exception ignored) {}
+                          try { track.release(); } catch (Exception ignored) {}
+                          if (state.track == track) state.track = null;
+                      }
+                  }
+              }              @Override
               public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
                   super.onRequestPermissionsResult(requestCode, permissions, grantResults);
                   if (requestCode == LOCATION_REQUEST) {
@@ -1233,6 +1586,18 @@ jobs:
               }
               @Override
               protected void onDestroy() {
+                  PackLive packState = packLive;
+                  packLive = null;
+                  if (packState != null) {
+                      packState.abandoned = true;
+                      packStopTrack(packState);
+                  }
+                  try { packExecutor.shutdownNow(); } catch (Exception ignored) {}
+                  try { packSynthExecutor.shutdownNow(); } catch (Exception ignored) {}
+                  if (packTts != null) {
+                      try { packTts.release(); } catch (Exception ignored) {}
+                      packTts = null;
+                  }
                   if (voiceStartRetry != null) {
                       try { voiceHandler.removeCallbacks(voiceStartRetry); } catch (Exception ignored) {}
                       voiceStartRetry = null;
