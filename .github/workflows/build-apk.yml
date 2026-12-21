@@ -1340,8 +1340,17 @@ jobs:
                  resolution, so the page safeguards see the truth throughout. */
               private String voiceChoicePref() {
                   try {
-                      String v = getSharedPreferences("weather_realtime", MODE_PRIVATE).getString("voice_choice", "device");
-                      return "joe".equals(v) ? "joe" : "device";
+                      // v3.9.64 (change 3): the default flipped at
+                      // Justin's order — with nothing stored, the
+                      // choice is Joe (Joe starts; the device
+                      // voice is the fallback). A stored "device"
+                      // still wins, and routing still requires
+                      // the proof (packActive) before Joe speaks,
+                      // so the default only decides who is asked
+                      // first. A prefs error still fails toward
+                      // the device voice (the catch below).
+                      String v = getSharedPreferences("weather_realtime", MODE_PRIVATE).getString("voice_choice", "joe");
+                      return "device".equals(v) ? "device" : "joe";
                   } catch (Exception ignored) { return "device"; }
               }
               /* ============ v3.9.63: health, marker, extraction, proof ============
@@ -1625,6 +1634,13 @@ jobs:
                   model.setProvider("cpu");
                   com.k2fsa.sherpa.onnx.OfflineTtsConfig config = new com.k2fsa.sherpa.onnx.OfflineTtsConfig();
                   config.setModel(model);
+                  // v3.9.64 (change 2): halve the engine's
+                  // sentence-boundary silence for Joe — long
+                  // announcements and mesoscale discussions
+                  // paused between sentences at the default
+                  // scale. Joe only; the device voice path has
+                  // no such setting and is untouched.
+                  config.setSilenceScale(0.5f);
                   com.k2fsa.sherpa.onnx.OfflineTts created = new com.k2fsa.sherpa.onnx.OfflineTts(null, config);
                   if (created.sampleRate() <= 0) throw new IllegalStateException("the voice pack reported no sample rate");
                   return created;
