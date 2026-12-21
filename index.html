@@ -922,7 +922,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
     </div>
     <div class="setting-row">
       <span>Voice choice (who reads the weather)</span>
-      <button type="button" class="toggle" id="tgl-voice-choice" aria-pressed="false" style="min-width:140px;">Device voice</button>
+      <button type="button" class="toggle" id="tgl-voice-choice" aria-pressed="true" style="min-width:140px;">Joe</button>
     </div>
     <div class="setting-row">
       <span>Reports (problems the app has logged)</span>
@@ -967,8 +967,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.63";
-const WRT_VERSION_CODE = 121;
+const WRT_VERSION = "3.9.64";
+const WRT_VERSION_CODE = 122;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1096,6 +1096,44 @@ function expandMarineUnits(text) {
   t = t.replace(/(\d+(?:\.\d+)?)-(ft)(\.)?/gi,
     (m, a, unit, dot, off, full) => ftIsPlaceName(unit, full, off, m) ? m
       : a + (parseFloat(a) === 1 ? " foot" : " feet") + ftTrailingDot(dot, full, off, m));
+  // v3.9.64 (change 1): the rest of the letter-spelled unit
+  // family. Same discipline as the kin above — number-adjacent
+  // only, ranges at both ends, hyphen-glued forms included.
+  // cm/mm/yd are pure renames (the value already stands in
+  // that unit; only the word was missing). hPa renames to
+  // millibars: one hectopascal IS one millibar, so the value
+  // is untouched and the word matches the mb handling above
+  // and US broadcast usage. The barometer compound "IN HG"
+  // after a number becomes "inches of mercury"; a bare HG
+  // never stands alone in a product and is left. Bare IN is
+  // deliberately NOT expanded: it is the state code and the
+  // English word first (EXPAND_STATES_STOP exists because of
+  // it), engines read it as the word, and a wrong guess
+  // (inches where the word was meant) is worse than the token.
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*cm\b/gi,
+    (m, a, b) => a + " to " + b + (parseFloat(b) === 1 ? " centimeter" : " centimeters"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*cm\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " centimeter" : " centimeters"));
+  t = t.replace(/(\d+(?:\.\d+)?)-cm\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " centimeter" : " centimeters"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*mm\b/gi,
+    (m, a, b) => a + " to " + b + (parseFloat(b) === 1 ? " millimeter" : " millimeters"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*mm\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " millimeter" : " millimeters"));
+  t = t.replace(/(\d+(?:\.\d+)?)-mm\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " millimeter" : " millimeters"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*yds?\b/gi,
+    (m, a, b) => a + " to " + b + (parseFloat(b) === 1 ? " yard" : " yards"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*yds?\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " yard" : " yards"));
+  t = t.replace(/(\d+(?:\.\d+)?)-yds?\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " yard" : " yards"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*hpa\b/gi,
+    (m, a, b) => a + " to " + b + " millibars");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*hpa\b/gi, (m, a) => a + " millibars");
+  t = t.replace(/(\d+(?:\.\d+)?)-hpa\b/gi, (m, a) => a + " millibars");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*in\s+hg\b/gi,
+    (m, a) => a + " inches of mercury");
   return t;
 }
 
@@ -1193,7 +1231,7 @@ function inAllCapsRun(s, off) {
   // uppercase MILES still counts as caps.)
   // v3.9.60: the ft expansion's inserted foot/feet join the
   // strip for the same reason.
-  const seg = capsSegment(s, off).replace(/nautical miles?|millibars|\bmiles\b|\bfeet\b|\bfoot\b/g, " ");
+  const seg = capsSegment(s, off).replace(/nautical miles?|millibars|inches of mercury|centimeters?|millimeters?|yards?|\bmiles\b|\bfeet\b|\bfoot\b/g, " ");
   const letters = seg.replace(/[^A-Za-z]/g, "");
   if (letters.length < 8) return false;
   const upper = seg.replace(/[^A-Z]/g, "").length;
@@ -1283,10 +1321,10 @@ function normalizeSpokenUnits(text) {
   let t = String(text);
   const mphOf = (n) => Math.round(parseFloat(n) * 1.15078);
   const milesOf = (n) => Math.round(parseFloat(n) * 0.621);
-  const mphWording = (v) => v + (v === 1 ? " mile an hour" : " miles an hour");
+  const mphWording = (v) => v + (v === 1 ? " mile per hour" : " miles per hour");
   const milesWording = (v) => v + (v === 1 ? " mile" : " miles");
   // Ranges first, so both ends convert as one phrase:
-  // "50-60 knots" -> "58 to 69 miles an hour", "0-6 km" -> "0 to 4 miles".
+  // "50-60 knots" -> "58 to 69 miles per hour", "0-6 km" -> "0 to 4 miles".
   t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*(knots?|kts?|kt)\b/gi,
     (m, a, b) => mphOf(a) + " to " + mphWording(mphOf(b)));
   t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*(kilometers?|kilometres?|km)\b/gi,
@@ -1295,6 +1333,19 @@ function normalizeSpokenUnits(text) {
     (m, a) => mphWording(mphOf(a)));
   t = t.replace(/(\d+(?:\.\d+)?)\s*(kilometers?|kilometres?|km)\b/gi,
     (m, a) => milesWording(milesOf(a)));
+  // MPH itself (v3.9.64, change 1): quoted prose states wind
+  // in "mph" at least as often as in knots, and Joe reads the
+  // raw letters out loud where the device voice used to expand
+  // them on its own. Same speak-boundary treatment: number-
+  // adjacent only, ranges at both ends, hyphen-glued forms
+  // included. The token is never an English word or a place
+  // name, so it needs no guard of its own.
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*mph\b/gi,
+    (m, a, b) => a + " to " + b + (parseFloat(b) === 1 ? " mile per hour" : " miles per hour"));
+  t = t.replace(/(\d+(?:\.\d+)?)-mph\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " mile per hour" : " miles per hour"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*mph\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " mile per hour" : " miles per hour"));
   // Word-form meters/metres -> feet (v3.9.48, audit F.2): the
   // bare token "m" is never touched (it collides with too much);
   // only the spelled-out words convert, ranges at both ends.
@@ -2149,10 +2200,10 @@ const presenter = {
           // already-read framing, the same two-fact shape the
           // 15-minute check-in already uses. On a genuinely
           // empty feed the original line stands unchanged.
-          let idleNoticeText = "That is everything current. No new weather or traffic reports right now — still watching.";
+          let idleNoticeText = "That's everything current. No new weather or traffic reports right now — still watching.";
           try {
             const standing = (typeof currentFeatures !== "undefined" && currentFeatures) ? currentFeatures.length : 0;
-            if (standing > 0) idleNoticeText = "That is everything current. No new weather or traffic reports right now — all " + standing + (standing === 1 ? " active alert has" : " active alerts have") + " been read. Still watching.";
+            if (standing > 0) idleNoticeText = "That's everything current. No new weather or traffic reports right now — all " + standing + (standing === 1 ? " active alert has" : " active alerts have") + " been read. Still watching.";
           } catch (e) {}
           this.queue.push({ text: idleNoticeText, move: null, score: 30, alertId: null, bannerProps: null, dedupeKey: "idle-notice" });
           this.pump();
@@ -3461,7 +3512,7 @@ async function loadStormCells() {
             if (mph >= 5) {
               const compass8 = ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"];
               const dirWord = compass8[Math.round(((drct % 360) + 360) % 360 / 45) % 8];
-              tvsLine += " It is moving " + dirWord + " at " + mph + " miles an hour.";
+              tvsLine += " It is moving " + dirWord + " at " + mph + " miles per hour.";
               let tvsCounties = countiesInPath(lat, lon, drct);
               // Second-chance pass, storm cells ONLY (v3.9.49,
               // audit F2): Alaska borough centroids are few and
@@ -5985,7 +6036,7 @@ function buildAnnouncement(p, f) {
     if (haz) text += " " + haz;
     text += " Get inside now.";
   } else if (/flash flood warning/i.test(ev)) {
-    text = "FLASH FLOODING: A Flash Flood Warning is active" +
+    text = "Flash flooding: a flash flood warning is in effect" +
            (area ? " for " + area : "") + (exp ? " " + exp : "") + ".";
     const rate = extractRainRate(desc);
     if (rate) text += " " + rate + ".";
@@ -6075,7 +6126,7 @@ function extractImpact(desc) {
 function extractHazards(desc) {
   const bits = [];
   const g = desc.match(/(\d+)\s*mph\s*(?:wind\s*)?gusts/i);
-  if (g) bits.push(g[1] + " mile an hour gusts");
+  if (g) bits.push("wind gusts to " + g[1] + " miles per hour");
   const h = desc.match(/(penny|nickel|quarter|golf ball|tennis ball|baseball|softball)\s*(?:size[d]?)?\s*hail/i);
   if (h) bits.push(h[1].toLowerCase() + " hail");
   if (!bits.length) return null;
@@ -7158,7 +7209,7 @@ function stormDetail(desc, f) {
   if (!sm) return null;
   const bits = [];
   if (sm.locPhrase) bits.push("The storm's " + sm.locPhrase);
-  if (sm.dirWord) bits.push("moving " + sm.dirWord + (sm.speedMph ? " at " + sm.speedMph + " miles an hour" : ""));
+  if (sm.dirWord) bits.push("moving " + sm.dirWord + (sm.speedMph ? " at " + sm.speedMph + " miles per hour" : ""));
   if (sm.lat != null && sm.dirDeg != null) {
     const ahead = citiesInPath(sm.lat, sm.lon, sm.dirDeg);
     if (ahead.length) bits.push("tracking toward " + ahead.join(" and "));
@@ -9210,7 +9261,7 @@ function parseMdFull(text) {
   // The peak-value line is either a WIND GUST or a HAIL SIZE —
   // they share one field, so the kind is captured too: SPC
   // states the gust in knots, and (v3.9.47, audit U-B) it is
-  // converted to miles an hour HERE, at extraction, so the
+  // converted to miles per hour HERE, at extraction, so the
   // spoken head line is already in plain units. A hail size is
   // never unit-converted.
   const gustM = flat.match(/MOST PROBABLE PEAK (WIND GUST|HAIL SIZE)\.\.\.([^\n]+)/i);
@@ -9219,9 +9270,9 @@ function parseMdFull(text) {
     gust = gustM[2].replace(/\.\.\./g, ", ").replace(/\s+/g, " ").trim();
     if (/WIND/i.test(gustM[1])) {
       gust = gust.replace(/(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*(?:knots?|kts?|kt)\b/i,
-        (m, a, b) => Math.round(parseFloat(a) * 1.15078) + " to " + Math.round(parseFloat(b) * 1.15078) + " miles an hour");
+        (m, a, b) => Math.round(parseFloat(a) * 1.15078) + " to " + Math.round(parseFloat(b) * 1.15078) + " miles per hour");
       gust = gust.replace(/(\d+(?:\.\d+)?)\s*(?:knots?|kts?|kt)\b/i,
-        (m, a) => Math.round(parseFloat(a) * 1.15078) + " miles an hour");
+        (m, a) => Math.round(parseFloat(a) * 1.15078) + " miles per hour");
     }
   }
   return { concerning, areas, prob, summary, discussion, gust };
@@ -9286,9 +9337,9 @@ async function fetchMesoscaleDiscussions() {
         // Headline: what it's concerning, where, and the watch odds.
         let head = "The Storm Prediction Center just issued mesoscale discussion " + parseInt(num, 10) + ". ";
         if (parsed.concerning) head += "Concerning " + parsed.concerning + ". ";
-        if (parsed.areas) head += "Areas affected: " + parsed.areas + ". ";
-        if (parsed.prob) head += "Probability of a watch being issued: " + parsed.prob + ". ";
-        if (parsed.gust) head += "Most probable peak wind gust: " + parsed.gust + ". ";
+        if (parsed.areas) head += "It covers " + parsed.areas + ". ";
+        if (parsed.prob) head += "The chance of a watch being issued is " + parsed.prob + ". ";
+        if (parsed.gust) head += "The most likely peak wind gust is " + parsed.gust + ". ";
         // v3.9.48 (audit Part A/B): the head and the body chunks
         // are ONE discussion, queued under a shared group key.
         // The presenter chains a group's pieces with the fast
@@ -9498,13 +9549,13 @@ function lsrMagText(p, type) {
   const unit = String(p.unit || "").toLowerCase();
   const val = parseFloat(p.magnitude);
   if (unit === "knots" || unit === "kt" || unit === "kts") {
-    if (isFinite(val)) return ", " + Math.round(val * 1.15078) + " mile an hour";
+    if (isFinite(val)) { const mphV = Math.round(val * 1.15078); return ", " + mphV + (mphV === 1 ? " mile per hour" : " miles per hour"); }
     return ", " + p.magnitude;
   }
   let mag = ", " + p.magnitude;
   if (/hail/.test(type)) mag += (val === 1 ? " inch" : " inches");
   else if (unit === "inch" || unit === "inches" || unit === "in") mag += (val === 1 ? " inch" : " inches");
-  else if (/wind|gust/.test(type)) mag += " mile an hour";
+  else if (/wind|gust/.test(type)) mag += (val === 1 ? " mile per hour" : " miles per hour");
   else if (/snow|rain/.test(type)) mag += (val === 1 ? " inch" : " inches");
   return mag;
 }
@@ -10289,7 +10340,7 @@ document.getElementById("tgl-voice").addEventListener("click", () => {
    choice says Joe but Joe is NOT live (he failed at boot) runs
    the proof again — the deliberate re-pick the audit's rail C
    promises. */
-function voiceChoice() { return store.get("voice_choice", "device") === "joe" ? "joe" : "device"; }
+function voiceChoice() { return store.get("voice_choice", "joe") === "device" ? "device" : "joe"; }
 let voiceTestPending = false;
 function packIsActiveNow() {
   try { return typeof LynxosTts !== "undefined" && !!LynxosTts.packIsActive && !!LynxosTts.packIsActive(); } catch (e) { return false; }
@@ -10306,6 +10357,14 @@ function syncVoiceChoiceToggle() {
   t.setAttribute("aria-pressed", String(joe));
   t.textContent = joe ? "Joe" : "Device voice";
 }
+/* v3.9.64 (change 3): the default flipped at Justin's order
+   — with nothing stored, the choice is Joe (Joe starts; the
+   device voice is the fallback). A stored "device" still
+   wins, and nothing about the rails changed: the proof still
+   gates every Joe utterance, so a fresh install's opening is
+   read by the device voice until the proof lands and Joe
+   takes over from the first report. The native side mirrors
+   this default (voiceChoicePref). */
 function onPackTestResult(ok, reason) {
   voiceTestPending = false;
   if (ok) {
