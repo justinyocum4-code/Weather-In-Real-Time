@@ -1625,7 +1625,7 @@ jobs:
                   model.setProvider("cpu");
                   com.k2fsa.sherpa.onnx.OfflineTtsConfig config = new com.k2fsa.sherpa.onnx.OfflineTtsConfig();
                   config.setModel(model);
-                  com.k2fsa.sherpa.onnx.OfflineTts created = new com.k2fsa.sherpa.onnx.OfflineTts(config);
+                  com.k2fsa.sherpa.onnx.OfflineTts created = new com.k2fsa.sherpa.onnx.OfflineTts(null, config);
                   if (created.sampleRate() <= 0) throw new IllegalStateException("the voice pack reported no sample rate");
                   return created;
               }
