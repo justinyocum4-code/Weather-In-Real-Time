@@ -70,7 +70,7 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
-      - name: Fetch the voice packs and sherpa-onnx engine (v3.9.67)
+      - name: Fetch the voice packs and sherpa-onnx engine (v3.9.68)
         run: |
           set -euo pipefail
           mkdir -p voice-assets app-libs
@@ -413,6 +413,12 @@ jobs:
                   // mid-proof (see packReleaseEngine).
                   volatile double synthRatio = 0;
                   volatile boolean releasePending = false;
+                  // v3.9.68: the measured gap between the streaming
+                  // callback's audio blocks (ms, an even blend; 0 =
+                  // not measured yet) — the no-audio-progress
+                  // watchdog in packRunUtterance prices its window
+                  // from it.
+                  volatile long blockGapMs = 0;
                   PackState(String id, String name, String nameCap, String possessive, String infoLabel, String infoName,
                             String modelAsset, String modelFile, long modelBytes, String keyPrefix, float noiseScale, float noiseScaleW) {
                       this.id = id; this.name = name; this.nameCap = nameCap; this.possessive = possessive;
@@ -445,32 +451,10 @@ jobs:
                       this.pack = pack;
                   }
               }
-              /* v3.9.67: the synthesize-ahead bank — ONE chunk of
-                 pack audio synthesized while the previous chunk
-                 plays, so the chain's next hand-over finds its
-                 audio already made instead of synthesizing in
-                 silence (the discussion pauses: the serial pipeline
-                 paid a full synthesis of dead air at every chunk
-                 boundary). The bank is a single slot keyed by the
-                 exact chunk text; it is dropped on stop, on abandon,
-                 on a voice-choice change, on a pack failure latch,
-                 and whenever a speak or a prepare names a different
-                 text, so stale audio can never play for the wrong
-                 reading. A failed or unfinished bank is simply not
-                 used — the live path runs exactly as before. */
-              private static class PackBank {
-                  final PackState pack;
-                  final String text;
-                  final java.util.concurrent.atomic.AtomicBoolean abort = new java.util.concurrent.atomic.AtomicBoolean(false);
-                  volatile java.util.concurrent.Future<com.k2fsa.sherpa.onnx.GeneratedAudio> future = null;
-                  volatile long submittedAt = 0;
-                  volatile long doneAt = 0;
-                  PackBank(PackState pack, String text) {
-                      this.pack = pack;
-                      this.text = text;
-                  }
-              }
-              private volatile PackBank packBank = null;
+              /* v3.9.68: the v3.9.67 synthesize-ahead bank is GONE —
+                 the pack streams each piece as it plays it (see
+                 packRunUtterance), so there is no next chunk whose
+                 audio needs making ahead of time. */
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -824,16 +808,6 @@ jobs:
                          (single-engine residency). */
                       @JavascriptInterface
                       public void packChoicePersisted(String choice) { packOnChoicePersisted(choice); }
-                      /* v3.9.67: the page's synthesize-ahead ask —
-                         while a chunk plays, the NEXT chunk's text
-                         is handed over so its audio can be banked
-                         before the chain asks for it. Fire-and-
-                         forget: the speak path falls back to live
-                         synthesis whenever no completed bank
-                         matches, so a prepare can never delay or
-                         break a reading. */
-                      @JavascriptInterface
-                      public void prepareChunk(String text) { packPrepareChunk(text); }
                       /* v3.9.62: which engine most recently started
                          real audio. The page's boot stamp reads this
                          so its first-report sentence names the actual
@@ -1562,7 +1536,6 @@ jobs:
                   }
               }
               private void packRecordFailure(PackState ps, String reason) {
-                  packDropBank(); // v3.9.67: a latched pack's banked audio is never used
                   ps.active = false;
                   ps.sessionOff = true;
                   packHealthSet(ps, "failed", reason);
@@ -1613,20 +1586,6 @@ jobs:
                   PackLive live;
                   synchronized (packLock) { live = packLive; }
                   if (live != null && live.pack == ps) { ps.releasePending = true; return; }
-                  // v3.9.67: a banked synthesis in flight is engine
-                  // use too — releasing under it would free the
-                  // model mid-generation. The bank is dropped (its
-                  // abort ends the generation at the next sample
-                  // block) and the release defers; the bank's own
-                  // completion lands it through
-                  // packReleasePendingEngines.
-                  PackBank bank;
-                  synchronized (packLock) { bank = packBank; }
-                  if (bank != null && bank.pack == ps) {
-                      java.util.concurrent.Future<com.k2fsa.sherpa.onnx.GeneratedAudio> bf = bank.future;
-                      packDropBank();
-                      if (bf != null && !bf.isDone()) { ps.releasePending = true; return; }
-                  }
                   com.k2fsa.sherpa.onnx.OfflineTts eng;
                   synchronized (packLock) { eng = ps.tts; ps.tts = null; }
                   ps.active = false;
@@ -1655,13 +1614,6 @@ jobs:
                   // "device" names no pack, so both shed.
                   PackState keep = packById(choice);
                   if (keep == null && !"device".equals(choice)) keep = packChosenState();
-                  // v3.9.67: a choice change retires the bank too —
-                  // it was synthesized under the old routing, and
-                  // the pack that made it is about to shed its
-                  // engine in the sweep below.
-                  PackBank bank;
-                  synchronized (packLock) { bank = packBank; }
-                  if (bank != null && bank.pack != keep) packDropBank();
                   for (PackState ps : packAll) {
                       if (ps != keep) packReleaseEngine(ps);
                   }
@@ -1937,7 +1889,6 @@ jobs:
                       state = packLive;
                   }
                   state.stopRequested = true;
-                  packDropBank(); // v3.9.67: a stopped reading's banked next chunk dies with it
                   packStopTrack(state);
                   packResolve(state);
                   return true;
@@ -1953,7 +1904,6 @@ jobs:
                   }
                   if (state == null) return false;
                   state.abandoned = true;
-                  packDropBank(); // v3.9.67: preemption and resync retire the bank with the utterance
                   packStopTrack(state);
                   return true;
               }
@@ -1970,99 +1920,6 @@ jobs:
                   voiceHandler.post(new Runnable() {
                       @Override public void run() { voiceAttemptSpeak(state.text, state.score, state.pid, false); }
                   });
-              }
-              /* v3.9.67: bank the next chunk's audio. Runs the same
-                 generateWithCallback job as a live utterance (same
-                 abort pattern), submitted to the synth executor —
-                 which is idle while a chunk plays, because a live
-                 utterance's synthesis always finishes before its
-                 playback begins — so a bank never makes the engine
-                 run two generations at once. A no-op unless the
-                 chosen pack is proven, active, and resident: the
-                 device voice streams and needs no bank. Nothing is
-                 reported from here: a bank that fails is invisible,
-                 because the speak path simply synthesizes live. */
-              private void packPrepareChunk(final String text) {
-                  if (text == null || text.length() == 0) return;
-                  final PackState ps = packChosenState();
-                  if (ps == null || !ps.active || ps.sessionOff) return;
-                  final com.k2fsa.sherpa.onnx.OfflineTts engine = ps.tts;
-                  if (engine == null) return;
-                  synchronized (packLock) {
-                      if (packBank != null && packBank.pack == ps && packBank.text.equals(text)) return;
-                  }
-                  packDropBank();
-                  final PackBank bank = new PackBank(ps, text);
-                  bank.submittedAt = System.currentTimeMillis();
-                  try {
-                      bank.future = packSynthExecutor.submit(new java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio>() {
-                          @Override public com.k2fsa.sherpa.onnx.GeneratedAudio call() {
-                              try {
-                                  return engine.generateWithCallback(text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
-                                      @Override public Integer invoke(float[] samples) {
-                                          return bank.abort.get() ? Integer.valueOf(0) : Integer.valueOf(1);
-                                      }
-                                  });
-                              } finally {
-                                  bank.doneAt = System.currentTimeMillis();
-                                  // A release deferred against this
-                                  // synthesis lands now that the
-                                  // engine is idle again (see
-                                  // packReleaseEngine).
-                                  if (ps.releasePending) {
-                                      try {
-                                          packExecutor.execute(new Runnable() {
-                                              @Override public void run() { packReleasePendingEngines(); }
-                                          });
-                                      } catch (Exception ignored) {}
-                                  }
-                              }
-                          }
-                      });
-                  } catch (Exception e) { return; }
-                  synchronized (packLock) {
-                      // A stop or a newer prepare may have landed
-                      // while the job was being submitted; the
-                      // newest word wins and a superseded bank is
-                      // dropped, never played.
-                      PackBank stale = packBank;
-                      packBank = bank;
-                      if (stale != null && stale != bank) {
-                          stale.abort.set(true);
-                          if (stale.future != null) { try { stale.future.cancel(false); } catch (Exception ignored) {} }
-                      }
-                  }
-              }
-              /* v3.9.67: drop the banked chunk, if any — abort its
-                 synthesis (the generate callback checks the flag per
-                 sample block) and forget the slot. Banked audio is
-                 never used after a drop. */
-              private void packDropBank() {
-                  PackBank bank;
-                  synchronized (packLock) { bank = packBank; packBank = null; }
-                  if (bank != null) {
-                      bank.abort.set(true);
-                      if (bank.future != null) { try { bank.future.cancel(false); } catch (Exception ignored) {} }
-                  }
-              }
-              /* v3.9.67: take the bank for (pack, text) when it is
-                 COMPLETE — the only form in which it is used. Any
-                 other bank (different words, a different pack, a
-                 synthesis still running, one that was cancelled) is
-                 discarded here: stale audio must never play, and an
-                 unfinished bank must not leave its duplicate
-                 synthesis queued ahead of the live job this
-                 utterance is about to submit. */
-              private PackBank packTakeBank(PackState ps, String text) {
-                  PackBank bank;
-                  synchronized (packLock) { bank = packBank; packBank = null; }
-                  if (bank == null) return null;
-                  boolean usable = bank.pack == ps && text != null && bank.text.equals(text)
-                          && bank.future != null && bank.future.isDone() && !bank.future.isCancelled();
-                  if (usable) return bank;
-                  bank.abort.set(true);
-                  if (bank.future != null) { try { bank.future.cancel(false); } catch (Exception ignored) {} }
-                  return null;
               }
               private void packAttemptSpeak(final PackState ps, final String text, final int score, final String pid) {
                   final PackLive state = new PackLive(pid, text, score, ps);
@@ -2100,96 +1957,124 @@ jobs:
                           return;
                       }
                       speakInfo = state.pack.infoName + ": making speech";
-                      com.k2fsa.sherpa.onnx.GeneratedAudio audio = null;
-                      long synthMs = 0;
-                      // v3.9.67: the synthesize-ahead bank — if the
-                      // previous chunk's playback window was used to
-                      // make THIS chunk's audio (same pack, exact same
-                      // text, synthesis complete), it plays now with
-                      // no synthesis wait and the boundary pause is
-                      // gone. Anything else — no bank, a bank for
-                      // other words, one still making, one that
-                      // failed — drops the bank and runs the live
-                      // path below, untouched.
-                      PackBank bank = packTakeBank(state.pack, state.text);
-                      if (bank != null) {
-                          try {
-                              com.k2fsa.sherpa.onnx.GeneratedAudio banked = bank.future.get();
-                              if (banked != null && banked.getSamples() != null && banked.getSamples().length > 0 && banked.getSampleRate() > 0) {
-                                  audio = banked;
-                                  synthMs = bank.doneAt > bank.submittedAt ? bank.doneAt - bank.submittedAt : 0;
-                              }
-                          } catch (Exception ignored) { audio = null; }
-                      }
-                      if (audio == null) {
-                          final java.util.concurrent.atomic.AtomicBoolean abort = new java.util.concurrent.atomic.AtomicBoolean(false);
-                          java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio> job = new java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio>() {
-                              @Override public com.k2fsa.sherpa.onnx.GeneratedAudio call() {
-                                  return engine.generateWithCallback(state.text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
-                                      @Override public Integer invoke(float[] samples) {
-                                          return (abort.get() || state.abandoned || state.stopRequested) ? Integer.valueOf(0) : Integer.valueOf(1);
+                      // v3.9.68 (longform audit, workstream A): the
+                      // piece STREAMS. The old pipeline synthesized
+                      // the whole chunk in silence before a single
+                      // sample played — the dead air inside long
+                      // reports that v3.9.67's bank could only hide
+                      // at chunk boundaries. The engine has always
+                      // delivered its audio in blocks through this
+                      // callback; now each block is written straight
+                      // into the already-playing track, so playback
+                      // starts with the first block (0.15 s in the
+                      // audit's proof) and generation stays ahead of
+                      // it (the proof's generation never fell behind
+                      // playback, and its slowest block gap was
+                      // 1.39 s). Completion is generation done plus
+                      // the track drained, as before. The adaptive
+                      // total-synthesis deadline is replaced by a
+                      // no-audio-progress watchdog, priced from the
+                      // pack's measured block gap (3x, floored at
+                      // 15 s before the first block and 10 s after,
+                      // capped at 60 s): it fires only when audio
+                      // STOPS arriving, so a slow-but-moving
+                      // synthesis is never cut off, and a stalled one
+                      // hands the whole piece to the device voice.
+                      final int rate = engine.sampleRate();
+                      if (rate <= 0) { packFailToDevice(state, "the voice pack produced no sound"); return; }
+                      int minBuf = android.media.AudioTrack.getMinBufferSize(rate, android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_FLOAT);
+                      if (minBuf <= 0) minBuf = 8192;
+                      track = new android.media.AudioTrack(android.media.AudioManager.STREAM_MUSIC, rate, android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_FLOAT, Math.max(minBuf, 8192), android.media.AudioTrack.MODE_STREAM);
+                      state.track = track;
+                      if (track.getState() != android.media.AudioTrack.STATE_INITIALIZED) throw new IllegalStateException("the sound output could not start");
+                      track.play();
+                      speakInfo = state.pack.infoName + ": " + state.text.length() + " chars";
+                      final android.media.AudioTrack streamTrack = track;
+                      final java.util.concurrent.atomic.AtomicBoolean abort = new java.util.concurrent.atomic.AtomicBoolean(false);
+                      final java.util.concurrent.atomic.AtomicBoolean markerSet = new java.util.concurrent.atomic.AtomicBoolean(false);
+                      final java.util.concurrent.atomic.AtomicLong writtenSamples = new java.util.concurrent.atomic.AtomicLong(0);
+                      final java.util.concurrent.atomic.AtomicLong lastAudioAt = new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis());
+                      final java.util.concurrent.atomic.AtomicLong lastBlockAt = new java.util.concurrent.atomic.AtomicLong(0);
+                      final java.util.concurrent.atomic.AtomicReference<Throwable> streamError = new java.util.concurrent.atomic.AtomicReference<Throwable>(null);
+                      final long synthStartedAt = System.currentTimeMillis();
+                      java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio> job = new java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio>() {
+                          @Override public com.k2fsa.sherpa.onnx.GeneratedAudio call() {
+                              return engine.generateWithCallback(state.text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
+                                  @Override public Integer invoke(float[] samples) {
+                                      if (abort.get() || state.abandoned || state.stopRequested) return Integer.valueOf(0);
+                                      if (samples == null || samples.length == 0) return Integer.valueOf(1);
+                                      long blockAt = System.currentTimeMillis();
+                                      long prevBlockAt = lastBlockAt.getAndSet(blockAt);
+                                      if (prevBlockAt > 0) {
+                                          long gapMs = blockAt - prevBlockAt;
+                                          if (gapMs > 0) {
+                                              synchronized (state.pack) {
+                                                  long curGap = state.pack.blockGapMs;
+                                                  state.pack.blockGapMs = curGap > 0 ? (curGap + gapMs) / 2 : gapMs;
+                                              }
+                                          }
                                       }
-                                  });
-                              }
-                          };
-                          java.util.concurrent.Future<com.k2fsa.sherpa.onnx.GeneratedAudio> future;
-                          try { future = packSynthExecutor.submit(job); }
-                          catch (Exception e) { packFailToDevice(state, "the voice pack could not start"); return; }
-                          long synthStartedAt = System.currentTimeMillis();
-                          // v3.9.66: the deadline adapts to this pack's
-                          // measured synthesis cost (synthRatio: ms of
-                          // synthesis per ms of finished audio, kept per
-                          // pack from its real utterances; unmeasured
-                          // reads as 1.0). The estimate prices the chunk's
-                          // expected audio (100 ms per character — the
-                          // app's own delivery rate) at that ratio, adds
-                          // half again plus a flat 10 s, and clamps to
-                          // [20 s, 120 s]: a fast pack keeps a snappy
-                          // deadline, while a slow pack on a long chunk
-                          // gets the room the old fixed 55 s cap denied
-                          // it (the Dec 28 discussion-chunk timeouts).
-                          double packRatio = state.pack.synthRatio;
-                          if (!(packRatio > 0)) packRatio = 1.0;
-                          long estAudioMs = (long) state.text.length() * 100L;
-                          long timeoutMs = 10000L + (long) (estAudioMs * packRatio * 1.5);
-                          if (timeoutMs < 20000L) timeoutMs = 20000L;
-                          if (timeoutMs > 120000L) timeoutMs = 120000L;
-                          long deadline = synthStartedAt + timeoutMs;
-                          boolean timedOut = false;
-                          Throwable synthFailure = null;
-                          while (true) {
-                              try {
-                                  audio = future.get(100, java.util.concurrent.TimeUnit.MILLISECONDS);
-                                  break;
-                              } catch (java.util.concurrent.TimeoutException te) {
-                                  if (state.abandoned) { abort.set(true); future.cancel(false); return; }
-                                  if (state.stopRequested) { abort.set(true); future.cancel(false); packResolve(state); return; }
-                                  if (System.currentTimeMillis() >= deadline) { timedOut = true; abort.set(true); future.cancel(false); break; }
-                              } catch (java.util.concurrent.ExecutionException ee) {
-                                  synthFailure = ee.getCause();
-                                  break;
-                              } catch (InterruptedException ie) {
-                                  Thread.currentThread().interrupt();
-                                  synthFailure = ie;
-                                  break;
-                              }
+                                      int off = 0;
+                                      while (off < samples.length) {
+                                          if (abort.get() || state.abandoned || state.stopRequested) return Integer.valueOf(0);
+                                          int chunk = Math.min(4096, samples.length - off);
+                                          int n;
+                                          try { n = streamTrack.write(samples, off, chunk, android.media.AudioTrack.WRITE_BLOCKING); }
+                                          catch (Throwable th) { streamError.compareAndSet(null, th); return Integer.valueOf(0); }
+                                          if (n < 0) { streamError.compareAndSet(null, new IllegalStateException("the sound output failed")); return Integer.valueOf(0); }
+                                          if (n == 0) {
+                                              try { Thread.sleep(10); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return Integer.valueOf(0); }
+                                          } else off += n;
+                                      }
+                                      writtenSamples.addAndGet(samples.length);
+                                      lastAudioAt.set(System.currentTimeMillis());
+                                      if (markerSet.compareAndSet(false, true)) lastSpokenEngine = state.pack.id;
+                                      return Integer.valueOf(1);
+                                  }
+                              });
                           }
-                          synthMs = System.currentTimeMillis() - synthStartedAt;
-                          if (timedOut) { packFailToDevice(state, "making the speech took too long"); return; }
-                          if (synthFailure != null) { packFailToDevice(state, "the voice pack errored (" + packReason(synthFailure) + ")"); return; }
-                          if (audio == null) { packFailToDevice(state, "the voice pack produced no sound"); return; }
+                      };
+                      java.util.concurrent.Future<com.k2fsa.sherpa.onnx.GeneratedAudio> future;
+                      try { future = packSynthExecutor.submit(job); }
+                      catch (Exception e) { packFailToDevice(state, "the voice pack could not start"); return; }
+                      com.k2fsa.sherpa.onnx.GeneratedAudio audio = null;
+                      Throwable synthFailure = null;
+                      boolean stalled = false;
+                      while (true) {
+                          try {
+                              audio = future.get(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+                              break;
+                          } catch (java.util.concurrent.TimeoutException te) {
+                              if (state.abandoned) { abort.set(true); future.cancel(false); return; }
+                              if (state.stopRequested) { abort.set(true); future.cancel(false); packResolve(state); return; }
+                              Throwable se = streamError.get();
+                              if (se != null) { synthFailure = se; abort.set(true); future.cancel(false); break; }
+                              long gapMs = state.pack.blockGapMs;
+                              long watchdogMs = gapMs > 0 ? Math.max(10000L, Math.min(60000L, 3L * gapMs)) : 15000L;
+                              if (writtenSamples.get() == 0 && watchdogMs < 15000L) watchdogMs = 15000L;
+                              if (System.currentTimeMillis() - lastAudioAt.get() > watchdogMs) { stalled = true; abort.set(true); future.cancel(false); break; }
+                          } catch (java.util.concurrent.ExecutionException ee) {
+                              synthFailure = ee.getCause();
+                              break;
+                          } catch (InterruptedException ie) {
+                              Thread.currentThread().interrupt();
+                              synthFailure = ie;
+                              break;
+                          }
                       }
-                      float[] samples = audio.getSamples();
-                      int rate = audio.getSampleRate();
-                      if (samples == null || samples.length == 0 || rate <= 0) { packFailToDevice(state, "the voice pack produced no sound"); return; }
+                      long synthMs = System.currentTimeMillis() - synthStartedAt;
                       if (state.abandoned) return;
                       if (state.stopRequested) { packResolve(state); return; }
-                      // v3.9.66: fold this synthesis into the pack's
-                      // measured ratio (an even blend; wild readings
-                      // clamped) — the adaptive deadline above prices
-                      // the next chunk from it.
+                      if (synthFailure == null) synthFailure = streamError.get();
+                      if (stalled) { packFailToDevice(state, "making the speech took too long"); return; }
+                      if (synthFailure != null) { packFailToDevice(state, "the voice pack errored (" + packReason(synthFailure) + ")"); return; }
+                      long totalWritten = writtenSamples.get();
+                      if (totalWritten == 0) { packFailToDevice(state, "the voice pack produced no sound"); return; }
+                      // v3.9.66's ratio bookkeeping, kept: the fold
+                      // now prices the generation time against the
+                      // audio actually streamed.
                       try {
-                          double audioMs = (samples.length * 1000.0) / rate;
+                          double audioMs = (totalWritten * 1000.0) / rate;
                           if (audioMs > 0 && synthMs > 0) {
                               double measured = synthMs / audioMs;
                               if (measured < 0.05) measured = 0.05;
@@ -2198,26 +2083,8 @@ jobs:
                               state.pack.synthRatio = prevRatio > 0 ? (prevRatio * 0.5 + measured * 0.5) : measured;
                           }
                       } catch (Exception ignored) {}
-                      lastSpokenEngine = state.pack.id;
-                      speakInfo = state.pack.infoName + ": " + state.text.length() + " chars";
-                      int minBuf = android.media.AudioTrack.getMinBufferSize(rate, android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_FLOAT);
-                      if (minBuf <= 0) minBuf = 8192;
-                      track = new android.media.AudioTrack(android.media.AudioManager.STREAM_MUSIC, rate, android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_FLOAT, Math.max(minBuf, 8192), android.media.AudioTrack.MODE_STREAM);
-                      state.track = track;
-                      if (track.getState() != android.media.AudioTrack.STATE_INITIALIZED) throw new IllegalStateException("the sound output could not start");
-                      track.play();
-                      int written = 0;
-                      while (written < samples.length) {
-                          if (state.abandoned) return;
-                          if (state.stopRequested) { packResolve(state); return; }
-                          int chunk = Math.min(4096, samples.length - written);
-                          int n = track.write(samples, written, chunk, android.media.AudioTrack.WRITE_BLOCKING);
-                          if (n < 0) throw new IllegalStateException("the sound output failed");
-                          if (n == 0) Thread.sleep(10);
-                          else written += n;
-                      }
-                      long drainDeadline = System.currentTimeMillis() + ((samples.length * 1000L) / rate) + 10000L;
-                      while (track.getPlaybackHeadPosition() < written) {
+                      long drainDeadline = System.currentTimeMillis() + ((totalWritten * 1000L) / rate) + 10000L;
+                      while (track.getPlaybackHeadPosition() < totalWritten) {
                           if (state.abandoned) return;
                           if (state.stopRequested) { packResolve(state); return; }
                           if (System.currentTimeMillis() >= drainDeadline) throw new IllegalStateException("the sound output stalled");
@@ -2226,7 +2093,7 @@ jobs:
                       if (!state.pack.firstSynthLogged) {
                           state.pack.firstSynthLogged = true;
                           double synthSecs = synthMs / 1000.0;
-                          double audioSecs = samples.length / (double) rate;
+                          double audioSecs = totalWritten / (double) rate;
                           reportProblem("Voice: " + state.pack.name + " read " + state.pack.possessive + " first report. Making the speech took " + String.format(Locale.US, "%.1f", synthSecs) + " seconds for " + String.format(Locale.US, "%.1f", audioSecs) + " seconds of audio.");
                       }
                       packResolve(state);
