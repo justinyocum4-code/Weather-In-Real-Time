@@ -70,7 +70,7 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
-      - name: Fetch the Joe voice pack and sherpa-onnx engine (v3.9.63)
+      - name: Fetch the voice packs and sherpa-onnx engine (v3.9.65)
         run: |
           set -euo pipefail
           mkdir -p voice-assets app-libs
@@ -83,6 +83,14 @@ jobs:
           cp -r /tmp/vits-piper-en_US-joe-medium/espeak-ng-data voice-assets/espeak-ng-data
           curl -fL -o app-libs/sherpa-onnx-1.12.34.aar "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.34/sherpa-onnx-1.12.34.aar"
           echo "9042637b206ef2dd98ea3a2fe28ffaa7e8767557848d94b5e25c268db188535b  app-libs/sherpa-onnx-1.12.34.aar" | sha256sum -c -
+          # v3.9.65: the Lynxos voice pack (Justin's own trained
+          # Piper fine-tune) ships as a release asset on this
+          # repo: the exact bytes proven in the v3.9.65 prep
+          # (sherpa-onnx metadata written onto the raw piper
+          # export). The build fails unless the download
+          # matches the proven pack byte for byte.
+          curl -fL -o voice-assets/en_US-lynxos-medium.onnx "https://github.com/justinyocum4-code/Weather-In-Real-Time/releases/download/voice-pack-lynxos-v1/en_US-lynxos-medium.onnx"
+          echo "09278f366fb0c698f7a3339fab4a8b5e861adbc48cb19ca1b1c1340f13c86055  voice-assets/en_US-lynxos-medium.onnx" | sha256sum -c -
 
       - name: Set up Java 17
         uses: actions/setup-java@v5
@@ -111,7 +119,11 @@ jobs:
           cp voice-assets/en_US-joe-medium.onnx app/src/main/assets/voice/joe/en_US-joe-medium.onnx
           cp voice-assets/tokens.txt app/src/main/assets/voice/joe/tokens.txt
           cp -r voice-assets/espeak-ng-data app/src/main/assets/voice/joe/espeak-ng-data
+          mkdir -p app/src/main/assets/voice/lynxos
+          cp voice-assets/en_US-lynxos-medium.onnx app/src/main/assets/voice/lynxos/en_US-lynxos-medium.onnx
+          cp voice-assets/tokens.txt app/src/main/assets/voice/lynxos/tokens.txt
           test -s app/src/main/assets/voice/joe/en_US-joe-medium.onnx
+          test -s app/src/main/assets/voice/lynxos/en_US-lynxos-medium.onnx
           test -s app/src/main/assets/voice/joe/tokens.txt
           test -s app/libs/sherpa-onnx-1.12.34.aar
           mkdir -p app/src/main/res/drawable
@@ -351,34 +363,73 @@ jobs:
               private final Object packLock = new Object();
               private final java.util.concurrent.ExecutorService packExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
               private volatile java.util.concurrent.ExecutorService packSynthExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
-              private volatile com.k2fsa.sherpa.onnx.OfflineTts packTts = null;
-              private volatile boolean packSessionOff = false;
-              /* v3.9.63: packActive is the routing gate — set ONLY by
-                 a passed proof run (extraction + construction + one
-                 bounded test synthesis), never by the stored choice
-                 alone. packProveRunning/packToggleAwaiting coordinate
-                 the one proof in flight and who is waiting on it. */
-              private volatile boolean packActive = false;
-              private volatile boolean packProveRunning = false;
-              private volatile boolean packToggleAwaiting = false;
               private static final String PACK_TEST_TEXT = "The National Weather Service has issued a severe thunderstorm warning for Johnson County until 8:45 PM.";
               private static final long PACK_INIT_TIMEOUT_MS = 60000L;
               private static final long PACK_TEST_TIMEOUT_MS = 20000L;
-              private static final long PACK_MODEL_BYTES = 63149198L;
-              private volatile boolean packFirstSynthLogged = false;
+              /* v3.9.65: the pack machinery is per-pack now. A PackState
+                 carries one pack's identity — asset paths, model size,
+                 persisted-key prefix, its own Piper inference values,
+                 and the words its Reports and Settings lines use — plus
+                 its runtime state (engine, proof flags). active is the
+                 routing gate (v3.9.63): set ONLY by a passed proof run
+                 (extraction + construction + one bounded test
+                 synthesis), never by the stored choice alone;
+                 proveRunning/toggleAwaiting coordinate the one proof in
+                 flight for that pack and who is waiting on it. Joe keeps
+                 the legacy unprefixed prefs keys, so his rails are
+                 exactly the v3.9.63 ones; the Lynxos pack's keys are
+                 lynxos_-prefixed. The executors, the synth executor, and
+                 the one live utterance stay shared: only the chosen
+                 pack ever speaks. */
+              private static class PackState {
+                  final String id;
+                  final String name;
+                  final String nameCap;
+                  final String possessive;
+                  final String infoLabel;
+                  final String infoName;
+                  final String modelAsset;
+                  final String modelFile;
+                  final long modelBytes;
+                  final String keyPrefix;
+                  final float noiseScale;
+                  final float noiseScaleW;
+                  volatile com.k2fsa.sherpa.onnx.OfflineTts tts = null;
+                  volatile boolean active = false;
+                  volatile boolean sessionOff = false;
+                  volatile boolean proveRunning = false;
+                  volatile boolean toggleAwaiting = false;
+                  volatile boolean firstSynthLogged = false;
+                  PackState(String id, String name, String nameCap, String possessive, String infoLabel, String infoName,
+                            String modelAsset, String modelFile, long modelBytes, String keyPrefix, float noiseScale, float noiseScaleW) {
+                      this.id = id; this.name = name; this.nameCap = nameCap; this.possessive = possessive;
+                      this.infoLabel = infoLabel; this.infoName = infoName;
+                      this.modelAsset = modelAsset; this.modelFile = modelFile; this.modelBytes = modelBytes;
+                      this.keyPrefix = keyPrefix; this.noiseScale = noiseScale; this.noiseScaleW = noiseScaleW;
+                  }
+              }
+              private final PackState packJoe = new PackState("joe", "Joe", "Joe", "his",
+                      "Joe (in-app voice pack)", "Joe voice",
+                      "voice/joe/en_US-joe-medium.onnx", "en_US-joe-medium.onnx", 63149198L, "", 0.5f, 0.333f);
+              private final PackState packLynxos = new PackState("lynxos", "the Lynxos voice", "The Lynxos voice", "her",
+                      "Lynxos voice (in-app voice pack)", "Lynxos voice",
+                      "voice/lynxos/en_US-lynxos-medium.onnx", "en_US-lynxos-medium.onnx", 63516181L, "lynxos_", 0.667f, 0.8f);
+              private final PackState[] packAll = new PackState[] { packJoe, packLynxos };
               private volatile String lastSpokenEngine = "";
               private volatile PackLive packLive = null;
               private static class PackLive {
                   final String pid;
                   final String text;
                   final int score;
+                  final PackState pack;
                   volatile boolean abandoned = false;
                   volatile boolean stopRequested = false;
                   volatile android.media.AudioTrack track = null;
-                  PackLive(String pid, String text, int score) {
+                  PackLive(String pid, String text, int score, PackState pack) {
                       this.pid = pid;
                       this.text = text;
                       this.score = score;
+                      this.pack = pack;
                   }
               }
               @Override
@@ -525,7 +576,9 @@ jobs:
                   }, "LynxosNative");
                   // v3.9.63 (audit B2/B3): a leftover pack
                   // boot-attempt marker means the last launch died
-                  // while Joe was starting. Heal it HERE — prefs
+                  // while a voice pack was starting (v3.9.65: every
+                  // pack's marker is healed, each under its own keys).
+                  // Heal it HERE — prefs
                   // only, no engine contact — and note that NO pack
                   // work of any kind runs in onCreate anymore: the
                   // v3.9.62 warm-up re-ran the fatal native init
@@ -549,17 +602,19 @@ jobs:
                           final String pid = "spk" + (++ttsUtteranceSeq);
                           voicePendingPid = pid;
                           // v3.9.62: the Settings voice choice is
-                          // read here, at speak time. Joe goes to
-                          // the in-process pack; every other value
-                          // takes the device path exactly as before.
+                          // read here, at speak time. A pack choice
+                          // goes to the in-process pack engine; the
+                          // device value takes the device path exactly
+                          // as before.
                           // v3.9.63: the choice alone no longer
-                          // routes — Joe must also be PROVEN and
-                          // active (packActive, set only by a passed
-                          // proof run after the page has loaded).
-                          // Until then, and whenever the pack is
-                          // latched off, this is the device path,
-                          // exactly as before.
-                          if ("joe".equals(voiceChoicePref()) && packActive && !packSessionOff) packAttemptSpeak(text, score, pid);
+                          // routes — the chosen pack must also be
+                          // PROVEN and active (its PackState.active,
+                          // set only by a passed proof run after the
+                          // page has loaded). Until then, and whenever
+                          // the chosen pack is latched off, this is
+                          // the device path, exactly as before.
+                          PackState chosenPack = packChosenState();
+                          if (chosenPack != null && chosenPack.active && !chosenPack.sessionOff) packAttemptSpeak(chosenPack, text, score, pid);
                           else voiceAttemptSpeak(text, score, pid, false);
                           return pid;
                       }
@@ -685,14 +740,15 @@ jobs:
                           try { return speakInfo == null ? "" : speakInfo; }
                           catch (Throwable th) { return ""; }
                       }
-                      /* One voice, no picker: the device voice. The line
-                         names the engine speaking (Google, Samsung, or
-                         the system default) so Settings says plainly who
-                         is talking. */
+                      /* The line names who is speaking: the chosen pack
+                         when it is live, else the device voice and its
+                         engine (Google, Samsung, or the system default),
+                         so Settings says plainly who is talking. */
                       @JavascriptInterface
                       public String getVoiceInfo() {
                           try {
-                              if ("joe".equals(voiceChoicePref()) && packActive && !packSessionOff) return "Joe (in-app voice pack)";
+                              PackState chosenPack = packChosenState();
+                              if (chosenPack != null && chosenPack.active && !chosenPack.sessionOff) return chosenPack.infoLabel;
                               String eng = engineLabel(ttsEnginePkg);
                               if (eng != null && eng.length() > 0) return "Device voice (" + eng + ")";
                               return "Device voice";
@@ -701,18 +757,27 @@ jobs:
                       /* v3.9.63: the pack's page-facing controls.
                          packPageReady is the page's word that the
                          weather has loaded; requestPackTest is the
-                         Settings toggle asking Joe to prove himself
+                         Settings toggle asking a pack to prove itself
                          BEFORE the choice may be saved; packIsActive
-                         tells the toggle whether Joe is live. All
-                         three only ever SCHEDULE pack work on the
+                         tells the toggle whether a pack is live.
+                         v3.9.65: the bridge carries the pack id both
+                         ways — the page names the pack it is asking
+                         about, and the proof result names it back.
+                         All three only ever SCHEDULE pack work on the
                          pack executors — no engine is touched on
                          this bridge thread. */
                       @JavascriptInterface
                       public void packPageReady() { packOnPageReady(); }
                       @JavascriptInterface
-                      public void requestPackTest() { packProveAsync(true); }
+                      public void requestPackTest(String packId) {
+                          PackState ps = packById(packId);
+                          if (ps != null) packProveAsync(ps, true);
+                      }
                       @JavascriptInterface
-                      public boolean packIsActive() { return packActive && !packSessionOff; }
+                      public boolean packIsActive(String packId) {
+                          PackState ps = packById(packId);
+                          return ps != null && ps.active && !ps.sessionOff;
+                      }
                       /* v3.9.62: which engine most recently started
                          real audio. The page's boot stamp reads this
                          so its first-report sentence names the actual
@@ -1324,7 +1389,7 @@ jobs:
                  on a throwaway init thread inside packProveRun,
                  gated by the persisted health state and a
                  commit()-written boot-attempt marker, and only a
-                 passed proof sets packActive. onCreate performs
+                 passed proof sets that pack's active flag. onCreate performs
                  no pack work; the pack wakes on the page's
                  packPageReady signal or a Settings proof request.
 
@@ -1337,21 +1402,38 @@ jobs:
                  characters, 18 s against a 30 s floor. Playback itself is
                  real-time and is not cut off by the synthesis bound. packLive
                  makes isSpeaking() true from synthesis start until the single
-                 resolution, so the page safeguards see the truth throughout. */
+                 resolution, so the page safeguards see the truth throughout.
+
+                 v3.9.65: a second pack — the Lynxos voice, Justin's own
+                 trained Piper fine-tune — rides these same rails, and
+                 she is the default choice. Everything in this section
+                 is parameterized by PackState; with Joe's PackState
+                 every string, key, and value below is exactly what
+                 v3.9.63/v3.9.64 shipped. */
               private String voiceChoicePref() {
                   try {
-                      // v3.9.64 (change 3): the default flipped at
-                      // Justin's order — with nothing stored, the
-                      // choice is Joe (Joe starts; the device
-                      // voice is the fallback). A stored "device"
-                      // still wins, and routing still requires
-                      // the proof (packActive) before Joe speaks,
-                      // so the default only decides who is asked
-                      // first. A prefs error still fails toward
-                      // the device voice (the catch below).
-                      String v = getSharedPreferences("weather_realtime", MODE_PRIVATE).getString("voice_choice", "joe");
-                      return "device".equals(v) ? "device" : "joe";
+                      // v3.9.65: the default moved at Justin's order —
+                      // with nothing stored, the choice is the Lynxos
+                      // voice (she starts; Joe and the device voice are
+                      // the fallbacks). A stored "joe" or "device"
+                      // still wins, and routing still requires the
+                      // chosen pack's proof (its PackState.active)
+                      // before the pack speaks, so the default only
+                      // decides who is asked first. A prefs error still
+                      // fails toward the device voice (the catch below).
+                      String v = getSharedPreferences("weather_realtime", MODE_PRIVATE).getString("voice_choice", "lynxos");
+                      return ("device".equals(v) || "joe".equals(v) || "lynxos".equals(v)) ? v : "lynxos";
                   } catch (Exception ignored) { return "device"; }
+              }
+              private PackState packById(String packId) {
+                  if ("joe".equals(packId)) return packJoe;
+                  if ("lynxos".equals(packId)) return packLynxos;
+                  return null;
+              }
+              /* The pack the stored choice names, or null when the
+                 choice is the device voice. */
+              private PackState packChosenState() {
+                  return packById(voiceChoicePref());
               }
               /* ============ v3.9.63: health, marker, extraction, proof ============
                  The persisted rails the crash audit ordered. Health
@@ -1363,7 +1445,7 @@ jobs:
                  into a one-time self-reporting event; extraction
                  gives the engine real files; and the proof — one
                  bounded representative synthesis — is the only
-                 road to packActive. */
+                 road to a pack's active flag. */
               private android.content.SharedPreferences packPrefs() {
                   return getSharedPreferences("weather_realtime", MODE_PRIVATE);
               }
@@ -1373,110 +1455,117 @@ jobs:
                       return pi.versionCode;
                   } catch (Exception e) { return -1; }
               }
-              private String packHealth() {
+              private String packHealth(PackState ps) {
                   try {
                       android.content.SharedPreferences p = packPrefs();
-                      if (p.getInt("pack_state_version", -1) != packAppVersionCode()) return "untested";
-                      String s = p.getString("pack_state", "untested");
+                      if (p.getInt(ps.keyPrefix + "pack_state_version", -1) != packAppVersionCode()) return "untested";
+                      String s = p.getString(ps.keyPrefix + "pack_state", "untested");
                       return ("ok".equals(s) || "failed".equals(s)) ? s : "untested";
                   } catch (Exception e) { return "untested"; }
               }
-              private void packHealthSet(String state, String reason) {
+              private void packHealthSet(PackState ps, String state, String reason) {
                   try {
                       packPrefs().edit()
-                          .putString("pack_state", state)
-                          .putInt("pack_state_version", packAppVersionCode())
-                          .putString("pack_state_reason", reason == null ? "" : reason)
+                          .putString(ps.keyPrefix + "pack_state", state)
+                          .putInt(ps.keyPrefix + "pack_state_version", packAppVersionCode())
+                          .putString(ps.keyPrefix + "pack_state_reason", reason == null ? "" : reason)
                           .commit();
                   } catch (Exception ignored) {}
               }
-              private void packBootMarkerWrite() {
-                  try { packPrefs().edit().putLong("pack_boot_attempt", System.currentTimeMillis()).commit(); } catch (Exception ignored) {}
+              private void packBootMarkerWrite(PackState ps) {
+                  try { packPrefs().edit().putLong(ps.keyPrefix + "pack_boot_attempt", System.currentTimeMillis()).commit(); } catch (Exception ignored) {}
               }
-              private void packBootMarkerClear() {
-                  try { packPrefs().edit().remove("pack_boot_attempt").commit(); } catch (Exception ignored) {}
+              private void packBootMarkerClear(PackState ps) {
+                  try { packPrefs().edit().remove(ps.keyPrefix + "pack_boot_attempt").commit(); } catch (Exception ignored) {}
               }
               private void packBootMarkerCheck() {
-                  try {
-                      android.content.SharedPreferences p = packPrefs();
-                      if (!p.contains("pack_boot_attempt")) return;
-                      p.edit().remove("pack_boot_attempt").commit();
-                      packHealthSet("failed", "the app stopped while Joe was starting");
-                      nativeAddReport("Voice: Joe caused trouble last time the app started, so the device voice is on. You can try Joe again in Settings.");
-                  } catch (Exception ignored) {}
+                  // v3.9.65: every pack's marker is healed here, each
+                  // under its own keys and in its own words.
+                  for (PackState ps : packAll) {
+                      try {
+                          android.content.SharedPreferences p = packPrefs();
+                          if (!p.contains(ps.keyPrefix + "pack_boot_attempt")) continue;
+                          p.edit().remove(ps.keyPrefix + "pack_boot_attempt").commit();
+                          packHealthSet(ps, "failed", "the app stopped while " + ps.name + " was starting");
+                          nativeAddReport("Voice: " + ps.nameCap + " caused trouble last time the app started, so the device voice is on. You can try " + ps.name + " again in Settings.");
+                      } catch (Exception ignored) {}
+                  }
               }
-              private void packRecordFailure(String reason) {
-                  packActive = false;
-                  packSessionOff = true;
-                  packHealthSet("failed", reason);
-                  reportProblem("Voice: Joe could not start (" + reason + "), so the device voice is reading instead. You can try Joe again in Settings.");
+              private void packRecordFailure(PackState ps, String reason) {
+                  ps.active = false;
+                  ps.sessionOff = true;
+                  packHealthSet(ps, "failed", reason);
+                  reportProblem("Voice: " + ps.name + " could not start (" + reason + "), so the device voice is reading instead. You can try " + ps.name + " again in Settings.");
               }
-              private void packTestResult(final boolean ok, final String reason) {
-                  jsCall("window.__onPackTestResult && window.__onPackTestResult(" + (ok ? "true" : "false") + ", " + org.json.JSONObject.quote(reason == null ? "" : reason) + ")");
+              private void packTestResult(PackState ps, final boolean ok, final String reason) {
+                  jsCall("window.__onPackTestResult && window.__onPackTestResult(" + (ok ? "true" : "false") + ", " + org.json.JSONObject.quote(reason == null ? "" : reason) + ", " + org.json.JSONObject.quote(ps.id) + ")");
               }
               private void packOnPageReady() {
                   // The page has loaded and the weather with it.
                   // A failed pack is left alone until a deliberate
                   // pick in Settings (rail C); a proven or untested
-                  // one earns the proof run below.
-                  if (!"joe".equals(voiceChoicePref())) return;
-                  if (packActive || packSessionOff) return;
-                  if ("failed".equals(packHealth())) return;
-                  packProveAsync(false);
+                  // one earns the proof run below. v3.9.65: this wakes
+                  // the CHOSEN pack only — the other pack stays asleep
+                  // until it is picked in Settings.
+                  PackState ps = packChosenState();
+                  if (ps == null) return;
+                  if (ps.active || ps.sessionOff) return;
+                  if ("failed".equals(packHealth(ps))) return;
+                  packProveAsync(ps, false);
               }
-              private void packProveAsync(final boolean forToggle) {
+              private void packProveAsync(final PackState ps, final boolean forToggle) {
                   if (forToggle) {
                       // A deliberate pick re-runs the proof even
                       // after a failure (rail C) — the session
                       // latch does not bar the user's own knock.
-                      packSessionOff = false;
-                  } else if (packSessionOff) {
+                      ps.sessionOff = false;
+                  } else if (ps.sessionOff) {
                       return;
                   }
-                  if (packActive && packTts != null) {
+                  if (ps.active && ps.tts != null) {
                       // Already proven and live this session: a
                       // re-pick succeeds on the spot.
-                      if (forToggle) packTestResult(true, "");
+                      if (forToggle) packTestResult(ps, true, "");
                       return;
                   }
                   synchronized (packLock) {
-                      if (packProveRunning) {
-                          if (forToggle) packToggleAwaiting = true;
+                      if (ps.proveRunning) {
+                          if (forToggle) ps.toggleAwaiting = true;
                           return;
                       }
-                      packProveRunning = true;
-                      if (forToggle) packToggleAwaiting = true;
+                      ps.proveRunning = true;
+                      if (forToggle) ps.toggleAwaiting = true;
                   }
                   try {
                       packExecutor.execute(new Runnable() {
-                          @Override public void run() { packProveRun(); }
+                          @Override public void run() { packProveRun(ps); }
                       });
                   } catch (Exception e) {
-                      packProveFinish(false, "the voice pack could not start");
+                      packProveFinish(ps, false, "the voice pack could not start");
                   }
               }
-              private void packProveFinish(boolean ok, String reason) {
+              private void packProveFinish(PackState ps, boolean ok, String reason) {
                   boolean notifyToggle;
                   synchronized (packLock) {
-                      packProveRunning = false;
-                      notifyToggle = packToggleAwaiting;
-                      packToggleAwaiting = false;
+                      ps.proveRunning = false;
+                      notifyToggle = ps.toggleAwaiting;
+                      ps.toggleAwaiting = false;
                   }
                   if (ok) {
-                      packActive = true;
-                      packHealthSet("ok", "");
+                      ps.active = true;
+                      packHealthSet(ps, "ok", "");
                   } else {
-                      packRecordFailure(reason);
+                      packRecordFailure(ps, reason);
                   }
-                  if (notifyToggle) packTestResult(ok, ok ? "" : reason);
+                  if (notifyToggle) packTestResult(ps, ok, ok ? "" : reason);
               }
-              private void packProveRun() {
+              private void packProveRun(final PackState ps) {
                   // Runs on packExecutor (orchestration only). The
                   // marker goes down BEFORE any native work and is
                   // cleared when the proof ends, however it ends.
-                  packBootMarkerWrite();
+                  packBootMarkerWrite(ps);
                   String failReason = null;
-                  com.k2fsa.sherpa.onnx.OfflineTts engine = packTts;
+                  com.k2fsa.sherpa.onnx.OfflineTts engine = ps.tts;
                   if (engine == null) {
                       // Extraction + construction run on a
                       // throwaway thread (audit B4): if the native
@@ -1488,8 +1577,8 @@ jobs:
                       try {
                           fut = initExec.submit(new java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.OfflineTts>() {
                               @Override public com.k2fsa.sherpa.onnx.OfflineTts call() throws Exception {
-                                  java.io.File dir = packExtractIfNeeded();
-                                  return packConstruct(dir);
+                                  java.io.File dir = packExtractIfNeeded(ps);
+                                  return packConstruct(ps, dir);
                               }
                           });
                       } catch (Exception e) { failReason = "the voice pack could not start"; }
@@ -1497,7 +1586,7 @@ jobs:
                           try {
                               engine = fut.get(PACK_INIT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
                           } catch (java.util.concurrent.TimeoutException te) {
-                              failReason = "starting Joe took too long";
+                              failReason = "starting " + ps.name + " took too long";
                               // If the abandoned construction ever
                               // lands, release it — it is never
                               // installed from the late path.
@@ -1519,15 +1608,15 @@ jobs:
                       try { initExec.shutdownNow(); } catch (Exception ignored) {}
                       if (engine != null && failReason == null) {
                           synchronized (packLock) {
-                              if (packTts == null) packTts = engine;
-                              else if (packTts != engine) { try { engine.release(); } catch (Exception ignored) {} engine = packTts; }
+                              if (ps.tts == null) ps.tts = engine;
+                              else if (ps.tts != engine) { try { engine.release(); } catch (Exception ignored) {} engine = ps.tts; }
                           }
                       }
                   }
                   if (failReason == null && engine == null) failReason = "the voice pack could not be loaded";
                   if (failReason == null) {
                       // The proof itself: one representative line,
-                      // synthesized silently and bounded. Joe is
+                      // synthesized silently and bounded. A pack is
                       // not proven by constructing — only by
                       // speaking.
                       final com.k2fsa.sherpa.onnx.OfflineTts eng = engine;
@@ -1559,11 +1648,11 @@ jobs:
                           }
                       }
                   }
-                  packBootMarkerClear();
-                  packProveFinish(failReason == null, failReason == null ? "" : failReason);
+                  packBootMarkerClear(ps);
+                  packProveFinish(ps, failReason == null, failReason == null ? "" : failReason);
               }
-              private java.io.File packDir() {
-                  return new java.io.File(getFilesDir(), "voice/joe/v" + packAppVersionCode());
+              private java.io.File packDir(PackState ps) {
+                  return new java.io.File(getFilesDir(), "voice/" + ps.id + "/v" + packAppVersionCode());
               }
               private long packCopyAsset(String assetPath, java.io.File out) throws Exception {
                   java.io.InputStream in = null;
@@ -1591,23 +1680,28 @@ jobs:
                   if (!target.isDirectory() && !target.mkdirs()) throw new IllegalStateException("the voice pack folder could not be made");
                   for (String k : kids) packCopyAssetTree(assetPath + "/" + k, new java.io.File(target, k));
               }
-              private java.io.File packExtractIfNeeded() throws Exception {
-                  java.io.File dir = packDir();
-                  java.io.File model = new java.io.File(dir, "en_US-joe-medium.onnx");
+              private java.io.File packExtractIfNeeded(PackState ps) throws Exception {
+                  java.io.File dir = packDir(ps);
+                  java.io.File model = new java.io.File(dir, ps.modelFile);
                   java.io.File tokens = new java.io.File(dir, "tokens.txt");
                   java.io.File espeak = new java.io.File(dir, "espeak-ng-data");
                   java.io.File doneMark = new java.io.File(dir, "pack-extracted.ok");
-                  if (doneMark.isFile() && model.isFile() && model.length() == PACK_MODEL_BYTES
+                  if (doneMark.isFile() && model.isFile() && model.length() == ps.modelBytes
                           && tokens.isFile() && tokens.length() > 0
                           && new java.io.File(espeak, "phonindex").isFile()) {
                       return dir;
                   }
                   if (!dir.isDirectory() && !dir.mkdirs()) throw new IllegalStateException("the voice pack folder could not be made");
-                  long modelBytes = packCopyAsset("voice/joe/en_US-joe-medium.onnx", model);
-                  if (modelBytes != PACK_MODEL_BYTES || model.length() != PACK_MODEL_BYTES)
+                  long modelBytes = packCopyAsset(ps.modelAsset, model);
+                  if (modelBytes != ps.modelBytes || model.length() != ps.modelBytes)
                       throw new IllegalStateException("the voice pack model copied badly");
-                  if (packCopyAsset("voice/joe/tokens.txt", tokens) <= 0)
+                  if (packCopyAsset("voice/" + ps.id + "/tokens.txt", tokens) <= 0)
                       throw new IllegalStateException("the voice pack tokens copied badly");
+                  // v3.9.65: the espeak data ships ONCE in the APK,
+                  // under Joe's asset folder; each pack extracts its
+                  // own real-files copy from it, because the engine
+                  // needs a real directory per pack (the v3.9.63
+                  // real-paths rail).
                   packCopyAssetTree("voice/joe/espeak-ng-data", espeak);
                   if (!new java.io.File(espeak, "phonindex").isFile() || !new java.io.File(espeak, "intonations").isFile())
                       throw new IllegalStateException("the voice pack speech data copied badly");
@@ -1615,18 +1709,22 @@ jobs:
                   try { okOut.write(("model " + modelBytes + "\n").getBytes("UTF-8")); } finally { okOut.close(); }
                   return dir;
               }
-              private com.k2fsa.sherpa.onnx.OfflineTts packConstruct(java.io.File dir) {
+              private com.k2fsa.sherpa.onnx.OfflineTts packConstruct(PackState ps, java.io.File dir) {
                   // Real filesystem paths and NO AssetManager —
                   // sherpa-onnx's own Android pattern for a voice
                   // with an espeak data dir (audit Q1-1a).
                   com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig vits = new com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig();
-                  vits.setModel(new java.io.File(dir, "en_US-joe-medium.onnx").getAbsolutePath());
+                  vits.setModel(new java.io.File(dir, ps.modelFile).getAbsolutePath());
                   vits.setTokens(new java.io.File(dir, "tokens.txt").getAbsolutePath());
                   vits.setDataDir(new java.io.File(dir, "espeak-ng-data").getAbsolutePath());
-                  // Joe's own inference values (noise 0.5 / W 0.333 /
-                  // length 1.0 from his Piper config), not lessac's.
-                  vits.setNoiseScale(0.5f);
-                  vits.setNoiseScaleW(0.333f);
+                  // Each pack's own Piper inference values, from its
+                  // Piper config: Joe's are noise 0.5 / W 0.333; the
+                  // Lynxos voice's are noise 0.667 / W 0.8 — the
+                  // values her training config carries and her
+                  // approved bench clips were made with. Length 1.0
+                  // for both.
+                  vits.setNoiseScale(ps.noiseScale);
+                  vits.setNoiseScaleW(ps.noiseScaleW);
                   vits.setLengthScale(1.0f);
                   com.k2fsa.sherpa.onnx.OfflineTtsModelConfig model = new com.k2fsa.sherpa.onnx.OfflineTtsModelConfig();
                   model.setVits(vits);
@@ -1635,11 +1733,11 @@ jobs:
                   com.k2fsa.sherpa.onnx.OfflineTtsConfig config = new com.k2fsa.sherpa.onnx.OfflineTtsConfig();
                   config.setModel(model);
                   // v3.9.64 (change 2): halve the engine's
-                  // sentence-boundary silence for Joe — long
-                  // announcements and mesoscale discussions
-                  // paused between sentences at the default
-                  // scale. Joe only; the device voice path has
-                  // no such setting and is untouched.
+                  // sentence-boundary silence — long announcements
+                  // and mesoscale discussions paused between
+                  // sentences at the default scale. v3.9.65: the
+                  // Lynxos pack takes the same scale. The device
+                  // voice path has no such setting and is untouched.
                   config.setSilenceScale(0.5f);
                   com.k2fsa.sherpa.onnx.OfflineTts created = new com.k2fsa.sherpa.onnx.OfflineTts(null, config);
                   if (created.sampleRate() <= 0) throw new IllegalStateException("the voice pack reported no sample rate");
@@ -1705,14 +1803,14 @@ jobs:
                       packLive = null;
                   }
                   if (reason != null && reason.length() > 0) {
-                      reportProblem("Voice: Joe could not read that report (\"" + firstWords(state.text) + "\u2026\") \u2014 " + reason + " \u2014 so the device voice read it instead.");
+                      reportProblem("Voice: " + state.pack.name + " could not read that report (\"" + firstWords(state.text) + "\u2026\") \u2014 " + reason + " \u2014 so the device voice read it instead.");
                   }
                   voiceHandler.post(new Runnable() {
                       @Override public void run() { voiceAttemptSpeak(state.text, state.score, state.pid, false); }
                   });
               }
-              private void packAttemptSpeak(final String text, final int score, final String pid) {
-                  final PackLive state = new PackLive(pid, text, score);
+              private void packAttemptSpeak(final PackState ps, final String text, final int score, final String pid) {
+                  final PackLive state = new PackLive(pid, text, score, ps);
                   PackLive previous;
                   synchronized (packLock) {
                       previous = packLive;
@@ -1722,7 +1820,7 @@ jobs:
                       previous.abandoned = true;
                       packStopTrack(previous);
                   }
-                  speakInfo = "Joe voice: making speech";
+                  speakInfo = ps.infoName + ": making speech";
                   try {
                       packExecutor.execute(new Runnable() {
                           @Override public void run() { packRunUtterance(state); }
@@ -1735,18 +1833,18 @@ jobs:
                   android.media.AudioTrack track = null;
                   try {
                       if (state.abandoned) return;
-                      final com.k2fsa.sherpa.onnx.OfflineTts engine = packTts;
+                      final com.k2fsa.sherpa.onnx.OfflineTts engine = state.pack.tts;
                       if (engine == null) {
                           // v3.9.63: an utterance is routed here
                           // only after a passed proof, so a missing
                           // engine means the pack died mid-session.
                           // Record it once, latch Joe off, and let
                           // the device voice read this chunk.
-                          packRecordFailure("the voice pack stopped running");
+                          packRecordFailure(state.pack, "the voice pack stopped running");
                           packFailToDevice(state, null);
                           return;
                       }
-                      speakInfo = "Joe voice: making speech";
+                      speakInfo = state.pack.infoName + ": making speech";
                       final java.util.concurrent.atomic.AtomicBoolean abort = new java.util.concurrent.atomic.AtomicBoolean(false);
                       java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio> job = new java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio>() {
                           @Override public com.k2fsa.sherpa.onnx.GeneratedAudio call() {
@@ -1792,8 +1890,8 @@ jobs:
                       if (samples == null || samples.length == 0 || rate <= 0) { packFailToDevice(state, "the voice pack produced no sound"); return; }
                       if (state.abandoned) return;
                       if (state.stopRequested) { packResolve(state); return; }
-                      lastSpokenEngine = "joe";
-                      speakInfo = "Joe voice: " + state.text.length() + " chars";
+                      lastSpokenEngine = state.pack.id;
+                      speakInfo = state.pack.infoName + ": " + state.text.length() + " chars";
                       int minBuf = android.media.AudioTrack.getMinBufferSize(rate, android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_FLOAT);
                       if (minBuf <= 0) minBuf = 8192;
                       track = new android.media.AudioTrack(android.media.AudioManager.STREAM_MUSIC, rate, android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_FLOAT, Math.max(minBuf, 8192), android.media.AudioTrack.MODE_STREAM);
@@ -1817,11 +1915,11 @@ jobs:
                           if (System.currentTimeMillis() >= drainDeadline) throw new IllegalStateException("the sound output stalled");
                           Thread.sleep(40);
                       }
-                      if (!packFirstSynthLogged) {
-                          packFirstSynthLogged = true;
+                      if (!state.pack.firstSynthLogged) {
+                          state.pack.firstSynthLogged = true;
                           double synthSecs = synthMs / 1000.0;
                           double audioSecs = samples.length / (double) rate;
-                          reportProblem("Voice: Joe read his first report. Making the speech took " + String.format(Locale.US, "%.1f", synthSecs) + " seconds for " + String.format(Locale.US, "%.1f", audioSecs) + " seconds of audio.");
+                          reportProblem("Voice: " + state.pack.name + " read " + state.pack.possessive + " first report. Making the speech took " + String.format(Locale.US, "%.1f", synthSecs) + " seconds for " + String.format(Locale.US, "%.1f", audioSecs) + " seconds of audio.");
                       }
                       packResolve(state);
                   } catch (Throwable th) {
@@ -1895,9 +1993,11 @@ jobs:
                   }
                   try { packExecutor.shutdownNow(); } catch (Exception ignored) {}
                   try { packSynthExecutor.shutdownNow(); } catch (Exception ignored) {}
-                  if (packTts != null) {
-                      try { packTts.release(); } catch (Exception ignored) {}
-                      packTts = null;
+                  for (PackState ps : packAll) {
+                      if (ps.tts != null) {
+                          try { ps.tts.release(); } catch (Exception ignored) {}
+                          ps.tts = null;
+                      }
                   }
                   if (voiceStartRetry != null) {
                       try { voiceHandler.removeCallbacks(voiceStartRetry); } catch (Exception ignored) {}
