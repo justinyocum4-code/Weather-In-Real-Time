@@ -967,8 +967,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.66";
-const WRT_VERSION_CODE = 124;
+const WRT_VERSION = "3.9.67";
+const WRT_VERSION_CODE = 125;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1537,6 +1537,22 @@ function pvSpeakChunk(id) {
   if (pid) {
     pvIdMap[pid] = id;
     pvLiveSeg[id] = { len: chunk.length, at: Date.now(), idx: sess.idx, count: sess.chunks.length };
+    // v3.9.67: synthesize-ahead — while this chunk plays,
+    // hand the NEXT chunk's text to the native side so a
+    // voice pack can bank its audio before the chain asks
+    // for it. The serial pipeline used to synthesize each
+    // chunk only after the previous one finished, which
+    // put a whole synthesis of dead air at every chunk
+    // boundary (the discussion pauses). Fire-and-forget:
+    // the native side no-ops for the device voice (it
+    // streams, and has no such gap), and a bank that is
+    // missing, unfinished, failed, or for a different
+    // text is simply not used — the next chunk then
+    // synthesizes live, exactly as before.
+    const nextChunk = sess.chunks[sess.idx + 1];
+    if (nextChunk) {
+      try { if (typeof LynxosTts !== "undefined" && LynxosTts.prepareChunk) LynxosTts.prepareChunk(nextChunk); } catch (e) {}
+    }
   }
   return pid;
 }
@@ -3940,6 +3956,7 @@ async function loadRadarNow() {
   radarTailHeld = [];
   radarLayers = installLayers;
   radarDetachedFrames = []; // v3.9.41: the retired generation's detached frames go with it
+  radarPaintedSet = new Set(); // v3.9.67: the painted-once latch is per generation — the new frames have painted nothing yet
   warmedTileUrls.clear(); // tile URLs changed with the new frame set
   radarFrameIndex = 0;
   radarLayers[0].setOpacity(0.85);
@@ -4027,10 +4044,28 @@ function radarAnimTick() {
   // display order. Frame 0 is never detached, so the cap is
   // always at least 1.
   const attachedSpan = Math.max(1, radarLayers.length - radarDetachedFrames.length);
+  // v3.9.67: the cycle also never visits a frame that has
+  // not PAINTED. After a gated landing only frame 0 is
+  // verified painted; the detached tail returns staggered
+  // and each frame's tiles drain in behind it — the old
+  // span counted ATTACHED frames only, so the loop faded
+  // through empty frames (hiding the painted one under a
+  // blank) and the colors seemed frozen until the tail
+  // landed. A frame joins the cycle once its tiles read
+  // ready, and a painted-once latch keeps it joined, so
+  // the span only grows — no oscillation as later tiles
+  // stream in. Frame 0 is gate-verified, so the painted
+  // span is always at least 1.
+  let paintedSpan = 0;
+  for (let i = 0; i < attachedSpan; i++) {
+    const l = radarLayers[i];
+    if (radarPaintedSet.has(l) || layerTilesReady(l)) { radarPaintedSet.add(l); paintedSpan = i + 1; }
+    else break;
+  }
   const span = Math.min(
     (map && map.getZoom() >= 13) ? 1
       : memoryPressureActive() ? Math.min(8, radarLayers.length) : radarLayers.length,
-    attachedSpan);
+    attachedSpan, Math.max(1, paintedSpan));
   if (radarFrameIndex >= span) radarFrameIndex = 0;
   if (span === 1) {
     try { radarLayers[0].setOpacity(0.85); } catch (e) {}
@@ -4089,6 +4124,7 @@ let radarMoveResumeTimer = null;
    as the tail returns, in display order, and frame 0 is never
    left dark waiting for an off-map frame's turn. */
 let radarDetachedFrames = [];
+let radarPaintedSet = new Set(); // v3.9.67: frames that have painted at least once in this generation (the anim cycle's painted latch; reset at every generation swap in loadRadarNow)
 let radarReattachTimer = null;
 const RADAR_REATTACH_STEP_MS = 150;
 function stopRadarReattach() {
@@ -4526,6 +4562,19 @@ function settleFlight(flight, how) {
   if (!flight || flight.settled) return;
   flight.settled = true;
   flight.how = how;
+  // v3.9.67: a gated landing releases the radar from HERE,
+  // so every settle path gets it at the same +1.5 s — the
+  // tile-wait paths armed the release themselves, but a
+  // flight that settled by its deadline ("timeout") or as
+  // "fadedForced" (verifyFadeLanding's forced landing)
+  // only ever got its radar back from the flight-start
+  // fallbacks, ~8 s late. scheduleRadarRelease re-arms
+  // cleanly, so the paths that already called it are
+  // unaffected; a supersede is not a landing (the flight
+  // replacing this one releases on its own settle), and
+  // releaseRadarAfterMove still refuses to reattach
+  // mid-flight.
+  if (flight.gated && how !== "superseded") { try { scheduleRadarRelease(); } catch (e) {} }
   // v3.9.56 (item 4): the tile hold dies with the flight that
   // armed it — every settle path (arrival, timeout, supersede)
   // passes through here exactly once.
