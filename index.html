@@ -922,7 +922,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
     </div>
     <div class="setting-row">
       <span>Voice choice (who reads the weather)</span>
-      <button type="button" class="toggle" id="tgl-voice-choice" aria-pressed="true" style="min-width:140px;">Joe</button>
+      <button type="button" class="toggle" id="tgl-voice-choice" aria-pressed="true" style="min-width:140px;">Lynxos voice</button>
     </div>
     <div class="setting-row">
       <span>Reports (problems the app has logged)</span>
@@ -967,8 +967,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.64";
-const WRT_VERSION_CODE = 122;
+const WRT_VERSION = "3.9.65";
+const WRT_VERSION_CODE = 123;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -10340,68 +10340,103 @@ document.getElementById("tgl-voice").addEventListener("click", () => {
    choice says Joe but Joe is NOT live (he failed at boot) runs
    the proof again — the deliberate re-pick the audit's rail C
    promises. */
-function voiceChoice() { return store.get("voice_choice", "joe") === "device" ? "device" : "joe"; }
+/* v3.9.65: a third voice — the Lynxos voice, Justin's own
+   trained pack — joins the choice, and she is the default:
+   with nothing stored, the choice is "lynxos" (she starts;
+   the device voice is the fallback). The toggle now CYCLES
+   Lynxos voice -> Joe -> Device voice -> Lynxos voice. Every
+   rail above holds per pack: a tap toward either pack asks
+   the native side to prove THAT pack (the bridge now carries
+   the pack id both ways) and only the proof's success stores
+   the pick; a tap on a stored pack pick that is not live
+   re-runs its proof (rail C, either pack); a tap toward the
+   device voice stores at once. Stored "joe" and "device"
+   picks still win over the new default, exactly as a stored
+   "device" won over the v3.9.64 one. */
+function voiceChoice() {
+  const v = store.get("voice_choice", "lynxos");
+  return (v === "device" || v === "joe" || v === "lynxos") ? v : "lynxos";
+}
+const VOICE_NAMES = { joe: "Joe", lynxos: "the Lynxos voice" };
+const VOICE_LABELS = { joe: "Joe", lynxos: "Lynxos voice", device: "Device voice" };
+const VOICE_TESTING = { joe: "Testing Joe…", lynxos: "Testing Lynxos…" };
 let voiceTestPending = false;
-function packIsActiveNow() {
-  try { return typeof LynxosTts !== "undefined" && !!LynxosTts.packIsActive && !!LynxosTts.packIsActive(); } catch (e) { return false; }
+function packIsActiveNow(pack) {
+  try { return typeof LynxosTts !== "undefined" && !!LynxosTts.packIsActive && !!LynxosTts.packIsActive(pack); } catch (e) { return false; }
+}
+function voiceReaderName() {
+  const cur = voiceChoice();
+  if (cur !== "device" && packIsActiveNow(cur)) return VOICE_NAMES[cur];
+  return "the device voice";
 }
 function syncVoiceChoiceToggle() {
   const t = document.getElementById("tgl-voice-choice");
   if (!t) return;
   if (voiceTestPending) {
-    t.setAttribute("aria-pressed", String(voiceChoice() === "joe"));
-    t.textContent = "Testing Joe…";
+    t.setAttribute("aria-pressed", String(voiceChoice() !== "device"));
+    t.textContent = VOICE_TESTING[voiceTestPending] || "Testing…";
     return;
   }
-  const joe = voiceChoice() === "joe";
-  t.setAttribute("aria-pressed", String(joe));
-  t.textContent = joe ? "Joe" : "Device voice";
+  const cur = voiceChoice();
+  t.setAttribute("aria-pressed", String(cur !== "device"));
+  t.textContent = VOICE_LABELS[cur];
 }
-/* v3.9.64 (change 3): the default flipped at Justin's order
-   — with nothing stored, the choice is Joe (Joe starts; the
-   device voice is the fallback). A stored "device" still
-   wins, and nothing about the rails changed: the proof still
-   gates every Joe utterance, so a fresh install's opening is
-   read by the device voice until the proof lands and Joe
-   takes over from the first report. The native side mirrors
-   this default (voiceChoicePref). */
-function onPackTestResult(ok, reason) {
+/* v3.9.65: the default moved again at Justin's order — with
+   nothing stored, the choice is the Lynxos voice (she starts;
+   Joe and the device voice stand behind her). Stored "joe"
+   and "device" picks still win, and nothing about the rails
+   changed: the proof still gates every pack utterance, so a
+   fresh install's opening is read by the device voice until
+   her proof lands and she takes over from the first report.
+   The native side mirrors this default (voiceChoicePref). */
+function onPackTestResult(ok, reason, pack) {
+  const target = pack || voiceTestPending || "joe";
   voiceTestPending = false;
   if (ok) {
     /* The confirmation is queued BEFORE the choice is stored,
        in the same breath: the native side reads the stored
        choice when an utterance starts, so a confirmation queued
-       now starts on the device voice, and Joe takes over from
-       the next report. The settings confirmation is never the
-       pack's first live exercise — the proof was. */
-    queueSpeech("Voice choice: Joe. He will read the weather from the next report on.", 999);
-    store.set("voice_choice", "joe");
+       now starts on the device voice, and the proven pack
+       takes over from the next report. The settings
+       confirmation is never the pack's first live exercise
+       — the proof was. */
+    queueSpeech("Voice choice: " + VOICE_NAMES[target] + (target === "joe" ? ". He" : ". She") + " will read the weather from the next report on.", 999);
+    store.set("voice_choice", target);
     syncVoiceChoiceToggle();
   } else {
     syncVoiceChoiceToggle();
-    queueSpeech("Voice choice: Joe could not start, so the device voice stays on. The reason is in Reports.", 999);
+    queueSpeech("Voice choice: " + VOICE_NAMES[target] + " could not start, so " + voiceReaderName() + " stays on. The reason is in Reports.", 999);
   }
 }
 window.__onPackTestResult = onPackTestResult;
+function askPackTest(pack) {
+  voiceTestPending = pack;
+  syncVoiceChoiceToggle();
+  let asked = false;
+  try {
+    if (typeof LynxosTts !== "undefined" && LynxosTts.requestPackTest) { LynxosTts.requestPackTest(pack); asked = true; }
+  } catch (e) {}
+  if (!asked) {
+    voiceTestPending = false;
+    syncVoiceChoiceToggle();
+    queueSpeech("Voice choice: " + VOICE_NAMES[pack] + " is not available in this build, so " + voiceReaderName() + " stays on.", 999);
+  }
+}
 document.getElementById("tgl-voice-choice").addEventListener("click", () => {
   if (voiceTestPending) return;
-  if (voiceChoice() === "joe" && packIsActiveNow()) {
+  const cur = voiceChoice();
+  /* A stored pack pick that is not live (it failed at boot)
+     re-runs its own proof — rail C, either pack — instead of
+     cycling away from it. */
+  if (cur !== "device" && !packIsActiveNow(cur)) { askPackTest(cur); return; }
+  const next = cur === "lynxos" ? "joe" : (cur === "joe" ? "device" : "lynxos");
+  if (next === "device") {
     store.set("voice_choice", "device");
     syncVoiceChoiceToggle();
     queueSpeech("Voice choice: the device voice.", 999);
     return;
   }
-  voiceTestPending = true;
-  syncVoiceChoiceToggle();
-  let asked = false;
-  try {
-    if (typeof LynxosTts !== "undefined" && LynxosTts.requestPackTest) { LynxosTts.requestPackTest(); asked = true; }
-  } catch (e) {}
-  if (!asked) {
-    voiceTestPending = false;
-    syncVoiceChoiceToggle();
-    queueSpeech("Voice choice: Joe is not available in this build, so the device voice stays on.", 999);
-  }
+  askPackTest(next);
 });
 
 function syncMusicToggle() {
@@ -10732,6 +10767,7 @@ function stampEngineName() {
   try {
     if (typeof LynxosTts !== "undefined" && LynxosTts.getLastEngine) {
       if (LynxosTts.getLastEngine() === "joe") return "Joe";
+      if (LynxosTts.getLastEngine() === "lynxos") return "the Lynxos voice";
     }
   } catch (e) {}
   return "the device voice";
