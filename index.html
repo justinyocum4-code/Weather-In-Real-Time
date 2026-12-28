@@ -967,8 +967,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.67";
-const WRT_VERSION_CODE = 125;
+const WRT_VERSION = "3.9.68";
+const WRT_VERSION_CODE = 126;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1281,10 +1281,180 @@ function attributionStatePosition(s, off) {
   const hasIssued = /^\s+HAS ISSUED\b/.test(after);
   if (/\bNWS\s+(?:[A-Za-z][\w.]*\s+)+$/.test(before) &&
       (hasIssued || /^\s*$/.test(after) || /^[.!?]/.test(after))) return true;
+  // v3.9.68: the spoken-terms pass expands NWS before this
+  // guard runs (expandStates calls it on the expanded
+  // string), so the attribution shape now also closes on
+  // the expanded phrase — the same slot, the same rule.
+  if (/\bNational Weather Service\s+(?:[A-Za-z][\w.]*\s+)+$/.test(before) &&
+      (hasIssued || /^\s*$/.test(after) || /^[.!?]/.test(after))) return true;
   if (!hasIssued) return false;
   if (/\bIN\s+(?:[A-Z][A-Z.]*\s+)+$/.test(before)) return true;
   if (/(?:^|[.!?]\s)(?:[A-Z][A-Z.]*\s+)+$/.test(before)) return true;
   return false;
+}
+
+/* v3.9.68 (longform audit, workstream B): the spoken-terms
+   pass — the abbreviations the audit caught the voices
+   reading raw (or wrong) in live NWS/SPC prose, expanded
+   at the same speak boundary as everything else here, so
+   the DISPLAYED text, the fingerprints, and the dedupe
+   inputs stay raw. The table is the audit's verified hit
+   list, nothing speculative: time zones in the app's own
+   "... Time" forms (the forms expiresSpoken already
+   speaks), NWS, MLLW, the model names, Zulu shorthand,
+   and the discussion tokens TSTM, SFC, CDFNT, VS, APPROX,
+   PCT, J/KG, QLCS. CAPE is deliberately absent — it reads
+   as the ordinary word, which is not a defect. Two of the
+   pass's jobs are GUARDS, not expansions, and they are why
+   it runs BEFORE expandStates: a compass point in a
+   movement, street, or wind position is a direction
+   ("STORM MOVING NE" reached the voice as "MOVING
+   Nebraska"), and MT before a place name is Mount ("MT
+   VERNON" reached it as "Montana VERNON"). The position
+   rules mirror the attribution guard's discipline:
+   narrow shapes, proven contexts, and a stop list so
+   ordinary prose is never touched. The pass is
+   idempotent, like the rest of the chain — a repeat-last
+   re-speak finds no tokens left to change. */
+const COMPASS_POINT_WORDS = { N: "north", S: "south", E: "east", W: "west",
+  NE: "northeast", SE: "southeast", SW: "southwest", NW: "northwest",
+  NNE: "north-northeast", ENE: "east-northeast", ESE: "east-southeast", SSE: "south-southeast",
+  SSW: "south-southwest", WSW: "west-southwest", WNW: "west-northwest", NNW: "north-northwest" };
+const COMPASS_POINT_REC = "(NNE|NNW|ENE|ESE|SSE|SSW|WSW|WNW|NE|NW|SE|SW|N|S|E|W)";
+/* All-caps words that can stand after MT/ST without being
+   a place name — the Mount/Saint guards step aside. */
+const NAME_POSITION_STOP = { THE: 1, AND: 1, INTO: 1, WITH: 1, FROM: 1, TO: 1, OF: 1, IN: 1, ON: 1, FOR: 1,
+  AT: 1, BY: 1, WILL: 1, ARE: 1, WAS: 1, HAS: 1, HAVE: 1, THIS: 1, THAT: 1, THROUGH: 1, ACROSS: 1,
+  NEAR: 1, OVER: 1, UNDER: 1, BETWEEN: 1, ALONG: 1, IS: 1, AS: 1, OR: 1 };
+/* "THE HRRR" must not come out "THE the ...": when the
+   word "the" already stands before a token, an expansion
+   that starts with its own article drops it. */
+function spokenDropArticle(before, phrase) {
+  return /\bthe\s+$/i.test(before) ? phrase.replace(/^the /, "") : phrase;
+}
+/* A model name followed by its own noun in the source
+   ("THE HRRR MODEL") keeps the source's noun, not a
+   second one from the expansion. */
+function spokenModelPhrase(before, after, phrase, noun) {
+  let p = spokenDropArticle(before, phrase);
+  if (new RegExp("^\\s+" + noun + "\\b", "i").test(after) && p.slice(-(noun.length + 1)) === " " + noun) {
+    p = p.slice(0, p.length - noun.length - 1);
+  }
+  return p;
+}
+/* Is the ST at `off` Saint, not a street suffix? Saint
+   stands at a sentence start, after a preposition, or in
+   mixed-case prose after a lowercase word; a street suffix
+   stands right after a name word (MAIN ST, Main St) or
+   behind a number (3rd St, 120 Main St). */
+function saintPosition(full, off) {
+  const before = full.slice(Math.max(0, off - 14), off);
+  if (/\d/.test(before)) return false;
+  if (off === 0 || /[.!?]\s*$/.test(before)) return true;
+  // A list comma fires too ("...ST LOUIS, ST CHARLES
+  // COUNTY"): street ST never follows a comma in these
+  // texts, and the digit guard above still covers the
+  // numbered-street lists.
+  if (/,\s*$/.test(before)) return true;
+  const pw = (before.match(/([A-Za-z]+)\s*$/) || [])[1] || "";
+  if (!pw) return true;
+  if (/^(IN|NEAR|AT|OF|FOR|TO|THE|A|AN|AND|INTO|TOWARD|TOWARDS|AROUND|BY|FROM)$/i.test(pw)) return true;
+  if (pw.length > 1 && pw === pw.toUpperCase()) return false;
+  if (/^[A-Z][a-z]+$/.test(pw)) return false;
+  return true;
+}
+function expandSpokenTerms(text) {
+  let t = String(text || "");
+  // Mount before a name — the guard expandStates needs
+  // first, because after it runs MT is already Montana.
+  // An all-caps function word after MT keeps the state
+  // reading ("ACROSS MT INTO THE DAKOTAS" is Montana).
+  t = t.replace(/\b(MT|Mt)\.?\s+([A-Z][A-Za-z]*)\b/g, (m, tok, w, off, full) => {
+    if (w.length > 1 && w === w.toUpperCase() && NAME_POSITION_STOP[w]) return m;
+    if (off > 0 && full.charAt(off - 1) === ",") return m;
+    return "Mount " + w;
+  });
+  // Saint before a name (ST is not a state code, but the
+  // raw letters reached the voice as "street" or spelled
+  // out). The guards are saintPosition's, above.
+  t = t.replace(/\b(ST|St)\.?\s+([A-Z][A-Za-z]*)\b/g, (m, tok, w, off, full) => {
+    if (w.length > 1 && w === w.toUpperCase() && NAME_POSITION_STOP[w]) return m;
+    if (!saintPosition(full, off)) return m;
+    return "Saint " + w;
+  });
+  // Compass points in position. Movement first: after a
+  // movement verb, or right before AT + a speed, the point
+  // is a heading — never a state.
+  t = t.replace(new RegExp("\\b(MOVING|HEADED|HEADING|DRIFTING|TRACKING|MOVEMENT)\\s+" + COMPASS_POINT_REC + "\\b", "g"),
+    (m, verb, pt) => verb + " " + COMPASS_POINT_WORDS[pt]);
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "(\\s+AT\\s+\\d)", "g"),
+    (m, pt, rest) => COMPASS_POINT_WORDS[pt] + rest);
+  // Streets: the point before an ordinal street number, a
+  // named street, or a loop/freeway number is the street's
+  // own prefix ("SW 3rd St", "N Main St", "NE Loop 820").
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "(\\s+\\d+(?:ST|ND|RD|TH)\\b)", "gi"),
+    (m, pt, rest) => COMPASS_POINT_WORDS[pt.toUpperCase()] + rest);
+  const STREET_SUFFIX_WORDS = { ST: "Street", STREET: "Street", AVE: "Avenue", AVENUE: "Avenue",
+    BLVD: "Boulevard", BOULEVARD: "Boulevard", RD: "Road", ROAD: "Road", DR: "Drive", DRIVE: "Drive",
+    LN: "Lane", LANE: "Lane", HWY: "Highway", HIGHWAY: "Highway" };
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "\\s+([A-Z][A-Za-z]*)\\s+(STREET|ST|AVENUE|AVE|BOULEVARD|BLVD|ROAD|RD|DRIVE|DR|LANE|LN|HIGHWAY|HWY)\\b", "g"),
+    (m, pt, name, suf) => COMPASS_POINT_WORDS[pt] + " " + name + " " + (STREET_SUFFIX_WORDS[suf.toUpperCase()] || suf));
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "(\\s+(?:LOOP|FWY|FREEWAY)\\s+\\d+)", "gi"),
+    (m, pt, rest) => COMPASS_POINT_WORDS[pt.toUpperCase()] + rest);
+  // Wind positions: the point beside the word WIND(S), or
+  // after FROM (THE), is the direction the wind moves.
+  t = t.replace(new RegExp("\\b(WINDS?)\\s+" + COMPASS_POINT_REC + "\\b", "g"),
+    (m, w, pt) => w + " " + COMPASS_POINT_WORDS[pt]);
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "\\s+(WINDS?)\\b", "g"),
+    (m, pt, w) => COMPASS_POINT_WORDS[pt] + " " + w);
+  t = t.replace(new RegExp("\\b(FROM(?:\\s+THE)?)\\s+" + COMPASS_POINT_REC + "\\b", "g"),
+    (m, from, pt) => from + " " + COMPASS_POINT_WORDS[pt]);
+  // Zulu shorthand and UTC: "BY 18Z" and "12 UTC" both
+  // name a clock time in Zulu. The four-digit forms run
+  // first, and a match may not start mid-number.
+  t = t.replace(/\b(\d{2})(\d{2})[zZ]\b/g, (m, a, b) => a + b + " Zulu");
+  t = t.replace(/\b(\d{1,2})[zZ]\b/g, (m, h, off, full) =>
+    (off > 0 && /\d/.test(full.charAt(off - 1))) ? m : String(parseInt(h, 10)).padStart(2, "0") + "00 Zulu");
+  t = t.replace(/\b(\d{2})(\d{2})\s*UTC\b/g, (m, a, b) => a + b + " Zulu");
+  t = t.replace(/\b(\d{1,2})\s*UTC\b/g, (m, h, off, full) =>
+    (off > 0 && /\d/.test(full.charAt(off - 1))) ? m : String(parseInt(h, 10)).padStart(2, "0") + "00 Zulu");
+  t = t.replace(/\bUTC\b/g, "Zulu time");
+  // Time zones, in the app's own "... Time" forms.
+  const SPOKEN_TIME_ZONES = { EST: "Eastern Time", EDT: "Eastern Time", CST: "Central Time", CDT: "Central Time",
+    MST: "Mountain Time", MDT: "Mountain Time", PST: "Pacific Time", PDT: "Pacific Time",
+    AKST: "Alaska Time", AKDT: "Alaska Time", HAST: "Hawaii Time", HST: "Hawaii Time",
+    SST: "Samoa Time", CHST: "Chamorro Time" };
+  t = t.replace(/\b(EST|EDT|CST|CDT|MST|MDT|PST|PDT|AKST|AKDT|HAST|HST|SST|CHST)\b/g,
+    (m) => SPOKEN_TIME_ZONES[m] || m);
+  // The National Weather Service and the model names —
+  // article-aware, so "THE NWS" and "THE HRRR MODEL"
+  // come out clean (see the helpers above).
+  t = t.replace(/\bNWS\b/g, (m, off, full) => spokenDropArticle(full.slice(0, off), "the National Weather Service"));
+  t = t.replace(/\bHRRR\b/g, (m, off, full) => spokenModelPhrase(full.slice(0, off), full.slice(off + m.length), "the high-resolution Rapid Refresh model", "model"));
+  t = t.replace(/\bRRFS\b/g, (m, off, full) => spokenModelPhrase(full.slice(0, off), full.slice(off + m.length), "the Rapid Refresh Forecast System", "system"));
+  t = t.replace(/\bREFS\b/g, (m, off, full) => spokenModelPhrase(full.slice(0, off), full.slice(off + m.length), "the Rapid Refresh ensemble", "ensemble"));
+  t = t.replace(/\bRAP\b/g, (m, off, full) => spokenModelPhrase(full.slice(0, off), full.slice(off + m.length), "the Rapid Refresh model", "model"));
+  // The discussion tokens.
+  t = t.replace(/\bMLLW\b/g, "mean lower low water");
+  t = t.replace(/\bQLCS\b/g, "quasi-linear convective system");
+  t = t.replace(/\bTSTMS\b/g, "thunderstorms");
+  t = t.replace(/\bTSTM\b/g, "thunderstorm");
+  t = t.replace(/\bSFC\b/g, "surface");
+  t = t.replace(/\bCDFNT\b/g, "cold front");
+  t = t.replace(/\bVS\.(?=\s+[a-z0-9])/g, "versus");
+  t = t.replace(/\bVS\b/g, "versus");
+  t = t.replace(/\bAPPROX\.(?=\s+[a-z0-9])/g, "approximately");
+  t = t.replace(/\bAPPROX\b/g, "approximately");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*PCT\b/g,
+    (m, a, b) => a + " to " + b + " percent");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*PCT\b/g, (m, a) => a + " percent");
+  t = t.replace(/\bJ\/KG\b/g, "joules per kilogram");
+  // A US highway number: "US 27" respelled so the voice
+  // says the letters as a name, not the pronoun. Digit-
+  // locked — the country word is never followed by a bare
+  // route number in these products.
+  t = t.replace(/\bUS\s+(?=\d)/g, "U.S. ");
+  return t;
 }
 
 function expandStates(text) {
@@ -1355,6 +1525,29 @@ function normalizeSpokenUnits(text) {
     (m, a, b) => feetOf(a) + " to " + feetWording(feetOf(b)));
   t = t.replace(/(\d+(?:\.\d+)?)\s*(meters?|metres?)\b/gi,
     (m, a) => feetWording(feetOf(a)));
+  // v3.9.68 (longform audit, workstream B): bare F after a
+  // number is a temperature — "HIGH NEAR 85F", "LOWS 60 TO
+  // 65 F" — and the engines read the raw letter as a grade
+  // or a name. The guard is structural: the pattern needs
+  // a NUMBER before the F, and the EF scale puts its
+  // number after the F ("EF3") or carries no number before
+  // it at all ("EF SCALE"), so a tornado rating can never
+  // match. FT is safe the same way — the F there is not at
+  // a word boundary.
+  t = t.replace(/(-?\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(-?\d+(?:\.\d+)?)\s*°?F\b/g,
+    (m, a, b) => a + " to " + b + " degrees");
+  t = t.replace(/(-?\d+(?:\.\d+)?)-F\b/g, (m, a) => a + " degrees");
+  t = t.replace(/(-?\d+(?:\.\d+)?)\s*°?F\b/g, (m, a) => a + " degrees");
+  // v3.9.68: the inch mark — "1-2"/hour" in a rain or
+  // coastal product reached the engine as a stray quote.
+  // A " right after a number (or a number range) is
+  // inches; a rate slash after it becomes "per hour".
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*"\s*\/\s*(hour|hr)\b/gi,
+    (m, a, b) => a + " to " + b + " inches per hour");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*"\s*\/\s*(hour|hr)\b/gi, (m, a) => a + " inches per hour");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*"/g,
+    (m, a, b) => a + " to " + b + " inches");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*"/g, (m, a) => a + " inches");
   return t;
 }
 
@@ -1388,6 +1581,15 @@ function ttsSpeak(text, score) {
   // New Mexico; expandStates itself is now guarded inside
   // all-caps quoted prose (see EXPAND_STATES_STOP).
   text = expandMarineUnits(text);
+  // v3.9.68 (longform audit, workstream B): the spoken-terms
+  // pass — time zones, the National Weather Service, model
+  // names, Zulu times, and the discussion abbreviations —
+  // runs here, BEFORE expandStates, because two of its jobs
+  // are position guards the state expander would otherwise
+  // defeat: a compass point in a movement or street position
+  // (NE in "STORM MOVING NE") is a direction, not Nebraska,
+  // and MT before a place name is Mount, not Montana.
+  text = expandSpokenTerms(text);
   text = expandStates(text);
   // v3.9.47: plain units at the same boundary (audit U-A) —
   // after expandStates so state codes are already words, and
@@ -1421,7 +1623,23 @@ function ttsSpeakNative(text, score, id) {
   // pvSplitChunks below); the presenter still sees ONE
   // utterance that completes once, when its final chunk ends.
   // A short text keeps the exact single hand-off below.
-  const pvChunksForText = pvSplitChunks(text);
+  // v3.9.68 (longform audit, workstream A): when her voice
+  // pack is the live engine, the chain's cap is the
+  // PRESENTER PIECE, not 300 chars. The pack streams now —
+  // its audio starts with the first generated block and
+  // generation stays ahead of playback — so the silent
+  // synthesis wait the 300 cap existed to bound is gone,
+  // and what remains is the memory rule: one streaming
+  // call per piece of at most PV_STREAM_MAX chars, the
+  // size the producers already split discussions at. The
+  // decision mirrors the native routing exactly (the
+  // chosen pack proven and active), so a piece is handed
+  // whole precisely when the pack will stream it; if the
+  // pack dies between the check and the speak, the native
+  // side falls the WHOLE piece back to the device voice,
+  // as the audit's design specifies. The device voice
+  // keeps the 300-char chain, exactly as it always has.
+  const pvChunksForText = packStreamingNow() ? pvStreamChunks(text) : pvSplitChunks(text);
   if (pvChunksForText.length > 1) {
     pvChunks[id] = { chunks: pvChunksForText, idx: 0, score: score };
     if (pvSpeakChunk(id)) return id;
@@ -1485,9 +1703,10 @@ const PV_CHUNK_MAX = 300;
 const pvChunks = {};  // page speaker id -> { chunks, idx, score }
 const pvLiveSeg = {}; // page speaker id -> { len, at, idx, count }
 
-function pvSplitChunks(text) {
+function pvSplitChunks(text, maxOverride) {
+  const max = maxOverride || PV_CHUNK_MAX;
   const str = String(text);
-  if (str.length <= PV_CHUNK_MAX) return [str];
+  if (str.length <= max) return [str];
   const sentences = [];
   const re = /[^.!?]+[.!?]+/g;
   let m, lastEnd = 0;
@@ -1500,18 +1719,45 @@ function pvSplitChunks(text) {
   for (let s of sentences) {
     s = s.trim();
     if (!s) continue;
-    while (s.length > PV_CHUNK_MAX) {
+    while (s.length > max) {
       if (cur) { chunks.push(cur); cur = ""; }
-      let cut = s.lastIndexOf(" ", PV_CHUNK_MAX);
-      if (cut < PV_CHUNK_MAX / 2) cut = PV_CHUNK_MAX;
+      let cut = s.lastIndexOf(" ", max);
+      if (cut < max / 2) cut = max;
       chunks.push(s.slice(0, cut).trim());
       s = s.slice(cut).trim();
     }
-    if (cur && (cur + " " + s).length > PV_CHUNK_MAX) { chunks.push(cur); cur = ""; }
+    if (cur && (cur + " " + s).length > max) { chunks.push(cur); cur = ""; }
     cur = cur ? cur + " " + s : s;
   }
   if (cur) chunks.push(cur);
   return chunks.length ? chunks : [str];
+}
+
+/* v3.9.68: the streaming splitter — the pvSplitChunks
+   algorithm at the presenter-piece cap. In practice every
+   producer already hands the presenter pieces at or under
+   this size (discussions are pre-split at 1,100), so the
+   common case is the single whole piece; the split is the
+   safety valve that keeps any one streaming call bounded
+   whatever a producer hands over, because the audit
+   measured the pack's memory growing with input size. */
+const PV_STREAM_MAX = 1100;
+function pvStreamChunks(text) {
+  return pvSplitChunks(text, PV_STREAM_MAX);
+}
+
+/* v3.9.68: is the next speak going to the voice pack's
+   streaming path? Mirrors the native routing condition
+   (speakInternal): the stored choice names a pack AND
+   that pack is proven and active right now. Anything else
+   — the device choice, an unproven or latched pack — takes
+   the device chain, exactly as before. */
+function packStreamingNow() {
+  try {
+    const choice = voiceChoice();
+    if (!choice || choice === "device") return false;
+    return packIsActiveNow(choice);
+  } catch (e) { return false; }
 }
 
 /* Hand the session's current chunk to the native voice,
@@ -1537,22 +1783,9 @@ function pvSpeakChunk(id) {
   if (pid) {
     pvIdMap[pid] = id;
     pvLiveSeg[id] = { len: chunk.length, at: Date.now(), idx: sess.idx, count: sess.chunks.length };
-    // v3.9.67: synthesize-ahead — while this chunk plays,
-    // hand the NEXT chunk's text to the native side so a
-    // voice pack can bank its audio before the chain asks
-    // for it. The serial pipeline used to synthesize each
-    // chunk only after the previous one finished, which
-    // put a whole synthesis of dead air at every chunk
-    // boundary (the discussion pauses). Fire-and-forget:
-    // the native side no-ops for the device voice (it
-    // streams, and has no such gap), and a bank that is
-    // missing, unfinished, failed, or for a different
-    // text is simply not used — the next chunk then
-    // synthesizes live, exactly as before.
-    const nextChunk = sess.chunks[sess.idx + 1];
-    if (nextChunk) {
-      try { if (typeof LynxosTts !== "undefined" && LynxosTts.prepareChunk) LynxosTts.prepareChunk(nextChunk); } catch (e) {}
-    }
+    // v3.9.68: the v3.9.67 synthesize-ahead prepare is
+    // GONE — the pack streams each piece as it plays it,
+    // so there is no next-chunk synthesis left to bank.
   }
   return pid;
 }
@@ -5614,7 +5847,24 @@ const nextOpener = cycler([
   "Breaking in,",
   "Update,",
   "New alert,",
+  // v3.9.68 (Part D): two warmer newsroom openers join the
+  // rotation — same neutral register, safe in front of any
+  // announcement these openers already lead.
+  "Here's the latest,",
+  "Coming in now,",
 ]);
+
+/* v3.9.68 (Part D): the mesoscale-discussion lead-ins.
+   Framing only — each one names the Storm Prediction
+   Center and the discussion number, and the facts that
+   follow it are the head's own, unchanged. */
+const MD_INTROS = [
+  (n) => "The Storm Prediction Center just issued mesoscale discussion " + n + ". ",
+  (n) => "The forecasters over at the Storm Prediction Center have been talking this one over — this is mesoscale discussion " + n + ". Here is what they are seeing. ",
+  (n) => "Fresh word from the Storm Prediction Center — mesoscale discussion " + n + " is out. ",
+  (n) => "The Storm Prediction Center has a new discussion out — mesoscale discussion " + n + ". ",
+];
+const nextMdIntro = cycler(MD_INTROS);
 
 /* v3.9.48 (audit Part D): the sassy-aside pool that used to
    ride along on SPC outlook reads is GONE — Justin's call
@@ -8329,7 +8579,7 @@ async function pollStormReports() {
     }
     saveLsrSeen();
     fresh.sort((a, b) => b.vt - a.vt);
-    for (const item of fresh.slice(0, 3)) onNewStormReport(item.f);
+    dispatchStormReports(fresh.slice(0, 3).map(item => item.f));
   } catch (e) {}
 }
 
@@ -9415,7 +9665,14 @@ async function fetchMesoscaleDiscussions() {
         const parsed = parseMdFull(decodeEntities(preM[1]));
         if (!parsed.concerning && !parsed.summary) continue;
         // Headline: what it's concerning, where, and the watch odds.
-        let head = "The Storm Prediction Center just issued mesoscale discussion " + parseInt(num, 10) + ". ";
+        // v3.9.68 (Part D): the lead-in rotates through a few
+        // friendly radio-host framings — Justin's ask for a
+        // little personality in the FRAMING. Every variant
+        // names the Center and the discussion number, and
+        // every fact after it (concerning, areas, odds, gust,
+        // and the whole body) is composed exactly as before:
+        // the warmth is in the doorway, never in the facts.
+        let head = nextMdIntro()(parseInt(num, 10));
         if (parsed.concerning) head += "Concerning " + parsed.concerning + ". ";
         if (parsed.areas) head += "It covers " + parsed.areas + ". ";
         if (parsed.prob) head += "The chance of a watch being issued is " + parsed.prob + ". ";
@@ -9670,6 +9927,154 @@ function lsrCitySpoken(city) {
   return dist + " " + LSR_DIR_WORDS[m[2]] + " of " + m[3];
 }
 
+/* v3.9.68 (longform audit, workstream C): same-area storm
+   reports are read as ONE combined report. The audit found
+   the repeat Justin heard: reports are keyed for the seen
+   set by city, so hail in Cleburne and hail in Joshua —
+   same storm, same county, minutes apart — each took a
+   full standalone reading with the same county framing.
+   Now reports admitted by the poll (the seen set, the
+   90-minute gate, and the per-poll cap all work exactly as
+   before — this layer only changes how admitted reports
+   are PRESENTED) group by (county, state, phenomenon):
+   the combined reading names the area once and lists each
+   place with its magnitude, time, and remark. A group
+   still waiting in the queue absorbs later reports for
+   the same key for up to 30 minutes, its text recomposed
+   in place. Tornado and funnel reports are never held —
+   they read alone, immediately, exactly as before. No
+   count is ever spoken in a group reading, so the spoken
+   count can never disagree with the members listed. */
+const pendingLsrGroups = new Map(); // group key -> { members, firstAt, dedupeKey }
+const LSR_GROUP_WINDOW_MS = 30 * 60 * 1000;
+const LSR_GROUP_BUDGET = 700;
+let lsrGroupSeq = 0;
+
+function lsrGroupKey(p, className) {
+  return String(p.county || "") + "|" + String(p.state || "") + "|" + className;
+}
+
+/* One member's line inside a combined reading: the type
+   and magnitude, the place, the reported-at time, and the
+   remark when there is one. */
+function lsrGroupMemberLine(f) {
+  const p = f.properties || {};
+  const type = lsrTypeName(p);
+  let line = type + lsrMagText(p, type);
+  const citySpoken = lsrCitySpoken(p.city || "");
+  if (citySpoken) line += " in " + citySpoken;
+  let vt = NaN;
+  try { vt = new Date(p.valid).getTime(); } catch (e) {}
+  if (isFinite(vt)) {
+    const vs = formatClockTimeWithDay(vt);
+    if (vs) line += ", reported at " + vs;
+  }
+  line += ".";
+  const remark = String(p.remark || "").trim();
+  if (remark) line += " " + remark + (/[.!?]$/.test(remark) ? "" : ".");
+  return line;
+}
+
+/* The combined reading for a group: the area named once,
+   each member listed newest-first, the source said once,
+   and the newest member's road line when it has one. The
+   budget trims whole member lines only — a member is
+   listed whole or not at all. */
+function composeLsrGroupText(members) {
+  const sorted = [...members].sort((a, b) => {
+    const ta = new Date((a.properties || {}).valid || "").getTime() || 0;
+    const tb = new Date((b.properties || {}).valid || "").getTime() || 0;
+    return tb - ta;
+  });
+  const p0 = sorted[0].properties || {};
+  const county = p0.county || "";
+  const state = STATE_NAMES[String(p0.state || "").toUpperCase()] || (p0.state || "");
+  const head = "Storm reports from " + (county ? county + " " + lsrCountyUnit(p0.state) : "the area") +
+    (state ? ", " + state : "") + ". ";
+  const lines = sorted.map(lsrGroupMemberLine);
+  const classLines = sorted.map(f => reportSourceLine((f.properties || {}).source || ""));
+  let sourceSentence;
+  if (classLines.length && classLines.every(x => x && x === classLines[0])) {
+    // The class line is already a full clause ("A trained
+    // storm spotter is reporting") — it closes the reading
+    // as-is; the members above carry the reports.
+    sourceSentence = classLines[0] + ".";
+  } else {
+    const names = [...new Set(sorted.map(f => String((f.properties || {}).source || "a spotter")))];
+    sourceSentence = names.length === 1
+      ? "These reports are from " + names[0] + "."
+      : "These came in from " + names.slice(0, -1).join(", ") + " and " + names[names.length - 1] + ".";
+  }
+  const roadLine = reportRoadLine(lsrTypeName(p0), p0.remark || "", lsrCitySpoken(p0.city || ""));
+  const tail = sourceSentence + (roadLine ? " " + roadLine : "");
+  let body = "";
+  for (let i = 0; i < lines.length; i++) {
+    const cand = body ? body + " " + lines[i] : lines[i];
+    if (i > 0 && (head + cand + " " + tail).length > LSR_GROUP_BUDGET) break;
+    body = cand;
+  }
+  let text = head + body + " " + tail;
+  if (text.length > LSR_GROUP_BUDGET) {
+    text = sentenceCut(text, LSR_GROUP_BUDGET);
+    if (!/[.!?]$/.test(text)) text += ".";
+  }
+  return text;
+}
+
+/* The presenter item a pending group rides on, found by
+   its dedupe key — a group can absorb new members only
+   while its reading is still waiting in the queue. */
+function lsrGroupQueuedItem(dedupeKey) {
+  try {
+    const q = presenter.queue || [];
+    for (const it of q) if (it && it.dedupeKey === dedupeKey) return it;
+  } catch (e) {}
+  return null;
+}
+
+function dispatchStormReports(batch) {
+  const now = Date.now();
+  // Retire groups whose window closed or whose reading
+  // already left the queue (spoken, or dropped whole by
+  // the queue cap — the presenter drops groups whole).
+  for (const [key, g] of [...pendingLsrGroups]) {
+    if (!lsrGroupQueuedItem(g.dedupeKey) || now - g.firstAt > LSR_GROUP_WINDOW_MS) pendingLsrGroups.delete(key);
+  }
+  const groups = new Map();
+  for (const f of batch) {
+    const p = f.properties || {};
+    const cls = lsrTypeName(p);
+    // Tornado and funnel reports are never held for a
+    // group: they read alone, at once, as they always have.
+    if (cls === "tornado" || cls === "funnel cloud") { try { onNewStormReport(f); } catch (e) {} continue; }
+    const key = lsrGroupKey(p, cls);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(f);
+  }
+  for (const [key, members] of groups) {
+    const pending = pendingLsrGroups.get(key);
+    if (pending) {
+      const item = lsrGroupQueuedItem(pending.dedupeKey);
+      if (item) {
+        pending.members.push(...members);
+        item.text = composeLsrGroupText(pending.members);
+        continue;
+      }
+      pendingLsrGroups.delete(key);
+    }
+    if (members.length >= 2) {
+      const first = members[0];
+      const fp = first.properties || {};
+      const bannerP = { event: "Storm report: " + lsrTypeName(fp), areaDesc: fp.county ? fp.county + ", " + (fp.state || "") : ((fp.city || "") + ", " + (fp.state || "")) };
+      const dedupeKey = "lsrgrp|" + key + "|" + (++lsrGroupSeq);
+      queueSpeech(composeLsrGroupText(members), 75, alertMove(first, 8), null, bannerP, dedupeKey);
+      pendingLsrGroups.set(key, { members: members.slice(), firstAt: now, dedupeKey });
+    } else {
+      try { onNewStormReport(members[0]); } catch (e) {}
+    }
+  }
+}
+
 function onNewStormReport(f) {
   const p = f.properties || {};
   const type = lsrTypeName(p);
@@ -9840,7 +10245,11 @@ function processAlerts(features) {
   if (readsPruned) saveAlertReads();
   if (!silentFirst && newOnes.length) {
     newOnes.sort((a, b) => scoreAlert(b.properties || {}) - scoreAlert(a.properties || {}));
-    for (const f of newOnes.slice(0, 5)) onNewAlert(f);
+    // v3.9.68 (workstream C): the dispatch groups sibling
+    // segments into one announcement (see dispatchNewAlerts)
+    // — the cap of 5 now counts announcements, as it did
+    // when every alert was its own announcement.
+    dispatchNewAlerts(newOnes);
   }
   // v3.9.27: rebuild the lists/markers/national panel only when the feed
   // data actually changed — an unchanged poll costs a hash, not a redraw.
@@ -9856,6 +10265,171 @@ function processAlerts(features) {
     renderAlertsList();
     renderMarkers();
     renderNational();
+  }
+}
+
+/* v3.9.68 (longform audit, workstream C): sibling segments
+   of one alert are read as ONE announcement. The audit
+   found the other half of the repeat Justin heard: the
+   seal keys an alert by its content fingerprint and its
+   event-and-zone identity, so the county segments of one
+   warning — the same issuance, split by the feed into one
+   feature per county group — each read as a full,
+   separate announcement. This layer is presentation only:
+   the seal, the fingerprints, and the seen ids are
+   untouched, and every member of a group is narrated
+   exactly as if it had been read alone. Segments group by
+   (event, office, sent-minute, expires); a group announces
+   once over the UNION of its areas, from the first
+   segment's description — and only when the siblings'
+   descriptions agree once the WHERE bullet (the one part
+   that legitimately differs) is set aside. A segment that
+   arrives after its group aired gets only the short "now
+   also covers" form, never a second full reading.
+   Emergencies and changed alerts never group: they take
+   the solo path below, exactly as they always have. */
+const alertGroupsAired = new Map(); // group key -> { at, areas:Set }
+const ALERT_GROUP_TTL_MS = 3 * 60 * 60 * 1000;
+
+function alertGroupKey(p) {
+  let sentMin = "";
+  try { const s = new Date(p.sent || "").getTime(); if (isFinite(s)) sentMin = String((s - (s % 60000)) / 60000); } catch (e) {}
+  return [p.event || "", p.senderName || "", sentMin, p.expires || p.ends || ""].join("|");
+}
+
+function alertAreaParts(p) {
+  return String(p.areaDesc || "").split(";").map(x => x.trim()).filter(Boolean);
+}
+
+/* The description with its WHERE bullet removed — the one
+   part that legitimately differs between segments of the
+   same warning. Siblings merge only when what remains is
+   identical: same wording, same hazards, same actions.
+   Anything else is a different message and reads alone. */
+function alertDescCompatKey(desc) {
+  let d = String(desc || "");
+  const m = d.match(/\*\s*WHERE\.{0,3}\s*/i);
+  if (m) {
+    const rest = d.slice(m.index + m[0].length);
+    const stop = rest.search(/\n[ \t]*\n|\n[ \t]*\*/);
+    d = d.slice(0, m.index) + (stop < 0 ? "" : rest.slice(stop));
+  }
+  return d.replace(/\s+/g, " ").trim().toUpperCase();
+}
+
+/* The same emergency test onNewAlert applies — tornado
+   events, flash flood emergencies, and particularly
+   dangerous situations. */
+function alertIsEmergency(p) {
+  const evLow = (p.event || "").toLowerCase();
+  const descLow = (p.description || "").toLowerCase();
+  return /tornado/i.test(p.event || "") ||
+    /flash flood emergency/.test(evLow) ||
+    /particularly dangerous situation/.test(descLow);
+}
+
+/* One announcement for a whole group: every member
+   narrated, the areas unioned, the first segment's
+   description carrying the wording. Mirrors onNewAlert's
+   bookkeeping (narration before the quiet-hours rule) and
+   its framing (whyThisAirs + buildAnnouncement). */
+function announceAlertGroup(members, key) {
+  for (const f of members) { tourSpokenIds.add(f.id); noteNarrated(f); }
+  const areas = new Set();
+  for (const f of members) for (const part of alertAreaParts(f.properties || {})) areas.add(part);
+  alertGroupsAired.set(key, { at: Date.now(), areas });
+  const first = members[0];
+  const fp = first.properties || {};
+  let score = 0;
+  for (const f of members) score = Math.max(score, scoreAlert(f.properties || {}));
+  if (isQuietHours() && score < 70) return;
+  const ugc = [];
+  for (const f of members) {
+    const u = (f.properties || {}).geocode && (f.properties || {}).geocode.UGC;
+    if (Array.isArray(u)) for (const z of u) if (!ugc.includes(z)) ugc.push(z);
+  }
+  const mergedP = Object.assign({}, fp, { areaDesc: [...areas].join("; "), geocode: { UGC: ugc } });
+  const mergedF = { id: first.id, properties: mergedP, geometry: first.geometry };
+  const why = whyThisAirs(fp);
+  const text = (why ? why + " " : "") + buildAnnouncement(mergedP, mergedF);
+  queueSpeech(text, score, alertMove(first, 8), first.id, mergedP);
+}
+
+/* Segments of a group that already aired: narrated like
+   every covered alert, and spoken ONLY for the areas that
+   are genuinely new — one short line, never a re-read.
+   Returns true when the line was owed (it counts against
+   the per-poll announcement cap, spoken or quiet-held,
+   exactly as a solo announcement would). */
+function announceLateSegments(members, key, aired) {
+  for (const f of members) { tourSpokenIds.add(f.id); noteNarrated(f); }
+  const newParts = [];
+  for (const f of members) {
+    for (const part of alertAreaParts(f.properties || {})) {
+      if (!aired.areas.has(part)) { aired.areas.add(part); newParts.push(part); }
+    }
+  }
+  if (!newParts.length) return false; // nothing new to say — settled silently above
+  const first = members[0];
+  const fp = first.properties || {};
+  const labels = newParts.map(x => areaPartLabel(x, fp)).filter(Boolean);
+  const areaText = joinSpokenList(labels.length ? labels : newParts);
+  if (!areaText) return false;
+  let score = 0;
+  for (const f of members) score = Math.max(score, scoreAlert(f.properties || {}));
+  if (isQuietHours() && score < 70) return true;
+  const exp = expiresSpoken(fp);
+  const text = "That " + (fp.event || "alert").toLowerCase() + " now also covers " +
+    areaText + (exp ? ", " + exp : "") + ".";
+  queueSpeech(text, score, alertMove(first, 8), first.id, fp);
+  return true;
+}
+
+/* The per-poll breaking dispatch (v3.9.68): newOnes
+   arrives score-sorted; the actions keep that order, and
+   the cap counts ANNOUNCEMENTS — a merged group is one.
+   Beyond the cap, alerts are left exactly as the old
+   slice left them: unnarrated, unannounced. */
+function dispatchNewAlerts(newOnes) {
+  const now = Date.now();
+  for (const [k, g] of [...alertGroupsAired]) {
+    if (now - (g.at || 0) > ALERT_GROUP_TTL_MS) alertGroupsAired.delete(k);
+  }
+  const actions = [];
+  const openGroups = new Map();
+  const openLate = new Map();
+  for (const f of newOnes) {
+    const p = f.properties || {};
+    if (alertIsEmergency(p) || alertReadStatus(f) === "changed") { actions.push({ solo: f }); continue; }
+    const key = alertGroupKey(p);
+    const aired = alertGroupsAired.get(key);
+    if (aired) {
+      if (!openLate.has(key)) { const a = { late: [], key, aired }; openLate.set(key, a); actions.push(a); }
+      openLate.get(key).late.push(f);
+      continue;
+    }
+    if (!openGroups.has(key)) { const a = { group: [], key }; openGroups.set(key, a); actions.push(a); }
+    openGroups.get(key).group.push(f);
+  }
+  let announced = 0;
+  for (const a of actions) {
+    if (announced >= 5) break;
+    if (a.solo) { onNewAlert(a.solo); announced++; continue; }
+    if (a.late) { if (announceLateSegments(a.late, a.key, a.aired)) announced++; continue; }
+    const members = a.group;
+    if (members.length >= 2) {
+      const ck = alertDescCompatKey((members[0].properties || {}).description);
+      if (members.every(f => alertDescCompatKey((f.properties || {}).description) === ck)) {
+        announceAlertGroup(members, a.key);
+        announced++;
+        continue;
+      }
+    }
+    for (const f of members) {
+      if (announced >= 5) break;
+      onNewAlert(f);
+      announced++;
+    }
   }
 }
 
