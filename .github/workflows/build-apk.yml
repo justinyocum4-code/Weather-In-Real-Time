@@ -70,15 +70,19 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
-      - name: Fetch the voice packs and sherpa-onnx engine (v3.9.65)
+      - name: Fetch the voice packs and sherpa-onnx engine (v3.9.66)
         run: |
           set -euo pipefail
           mkdir -p voice-assets app-libs
+          # v3.9.66: Joe is retired — his model is no longer
+          # fetched or bundled (the APK drops by ~63 MB).
+          # His sherpa tarball is still downloaded for one
+          # reason: it is the pinned source of tokens.txt
+          # and espeak-ng-data, which the Lynxos pack needs
+          # (they ship under her asset folder now).
           curl -fL -o /tmp/vits-piper-en_US-joe-medium.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-joe-medium.tar.bz2"
           echo "261b903a1fb2ce621e2b5b14233cd41223c3b9f9590f896c11daee4df22d9bd3  /tmp/vits-piper-en_US-joe-medium.tar.bz2" | sha256sum -c -
-          tar -xjf /tmp/vits-piper-en_US-joe-medium.tar.bz2 -C /tmp vits-piper-en_US-joe-medium/en_US-joe-medium.onnx vits-piper-en_US-joe-medium/tokens.txt vits-piper-en_US-joe-medium/espeak-ng-data
-          cp /tmp/vits-piper-en_US-joe-medium/en_US-joe-medium.onnx voice-assets/en_US-joe-medium.onnx
-          echo "5c262f54364ad8c75e5c536c2fba9a54a7375b605fcb14a3876013247a1caa6c  voice-assets/en_US-joe-medium.onnx" | sha256sum -c -
+          tar -xjf /tmp/vits-piper-en_US-joe-medium.tar.bz2 -C /tmp vits-piper-en_US-joe-medium/tokens.txt vits-piper-en_US-joe-medium/espeak-ng-data
           cp /tmp/vits-piper-en_US-joe-medium/tokens.txt voice-assets/tokens.txt
           cp -r /tmp/vits-piper-en_US-joe-medium/espeak-ng-data voice-assets/espeak-ng-data
           curl -fL -o app-libs/sherpa-onnx-1.12.34.aar "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.34/sherpa-onnx-1.12.34.aar"
@@ -114,17 +118,15 @@ jobs:
           if ! grep -q 'id="weather-realtime-app"' "$HTML_FILE"; then echo "ERROR: weather-realtime-app marker missing."; exit 1; fi
           mkdir -p app/src/main/java/com/weatherrealtime/app app/src/main/assets/www
           cp "$HTML_FILE" app/src/main/assets/www/index.html
-          mkdir -p app/libs app/src/main/assets/voice/joe
+          mkdir -p app/libs
           cp app-libs/sherpa-onnx-1.12.34.aar app/libs/sherpa-onnx-1.12.34.aar
-          cp voice-assets/en_US-joe-medium.onnx app/src/main/assets/voice/joe/en_US-joe-medium.onnx
-          cp voice-assets/tokens.txt app/src/main/assets/voice/joe/tokens.txt
-          cp -r voice-assets/espeak-ng-data app/src/main/assets/voice/joe/espeak-ng-data
           mkdir -p app/src/main/assets/voice/lynxos
           cp voice-assets/en_US-lynxos-medium.onnx app/src/main/assets/voice/lynxos/en_US-lynxos-medium.onnx
           cp voice-assets/tokens.txt app/src/main/assets/voice/lynxos/tokens.txt
-          test -s app/src/main/assets/voice/joe/en_US-joe-medium.onnx
+          cp -r voice-assets/espeak-ng-data app/src/main/assets/voice/lynxos/espeak-ng-data
           test -s app/src/main/assets/voice/lynxos/en_US-lynxos-medium.onnx
-          test -s app/src/main/assets/voice/joe/tokens.txt
+          test -s app/src/main/assets/voice/lynxos/tokens.txt
+          test -d app/src/main/assets/voice/lynxos/espeak-ng-data
           test -s app/libs/sherpa-onnx-1.12.34.aar
           mkdir -p app/src/main/res/drawable
           if [ -f tv_banner.png ]; then
@@ -352,7 +354,9 @@ jobs:
               // Device-TTS utterance id -> the presenter-facing id it
               // reports completion under.
               private final java.util.Map<String, String> utteranceAliases = new java.util.HashMap<String, String>();
-              /* v3.9.62: Joe, an optional in-app Piper voice pack. The engine
+              /* v3.9.62: an optional in-app Piper voice pack (Joe
+                 first; the Lynxos voice since v3.9.65, and hers
+                 alone since v3.9.66 retired him). The engine
                  is held directly by MainActivity and used on worker threads;
                  there is deliberately no bound speech service. The v3.9.3 to
                  v3.9.17 KittenTTS service died at construction/bind and was
@@ -375,10 +379,11 @@ jobs:
                  (extraction + construction + one bounded test
                  synthesis), never by the stored choice alone;
                  proveRunning/toggleAwaiting coordinate the one proof in
-                 flight for that pack and who is waiting on it. Joe keeps
-                 the legacy unprefixed prefs keys, so his rails are
-                 exactly the v3.9.63 ones; the Lynxos pack's keys are
-                 lynxos_-prefixed. The executors, the synth executor, and
+                 flight for that pack and who is waiting on it. The
+                 Lynxos pack's keys are lynxos_-prefixed. (v3.9.66:
+                 Joe — the v3.9.62 pack, who kept the legacy
+                 unprefixed keys — is retired; hers is the only
+                 pack.) The executors, the synth executor, and
                  the one live utterance stay shared: only the chosen
                  pack ever speaks. */
               private static class PackState {
@@ -400,6 +405,14 @@ jobs:
                   volatile boolean proveRunning = false;
                   volatile boolean toggleAwaiting = false;
                   volatile boolean firstSynthLogged = false;
+                  // v3.9.66: this pack's measured synthesis cost —
+                  // milliseconds of synthesis per millisecond of
+                  // finished audio (0 = not measured yet), kept from
+                  // its real utterances — and a deferred engine
+                  // release owed when the pack is mid-utterance or
+                  // mid-proof (see packReleaseEngine).
+                  volatile double synthRatio = 0;
+                  volatile boolean releasePending = false;
                   PackState(String id, String name, String nameCap, String possessive, String infoLabel, String infoName,
                             String modelAsset, String modelFile, long modelBytes, String keyPrefix, float noiseScale, float noiseScaleW) {
                       this.id = id; this.name = name; this.nameCap = nameCap; this.possessive = possessive;
@@ -408,13 +421,13 @@ jobs:
                       this.keyPrefix = keyPrefix; this.noiseScale = noiseScale; this.noiseScaleW = noiseScaleW;
                   }
               }
-              private final PackState packJoe = new PackState("joe", "Joe", "Joe", "his",
-                      "Joe (in-app voice pack)", "Joe voice",
-                      "voice/joe/en_US-joe-medium.onnx", "en_US-joe-medium.onnx", 63149198L, "", 0.5f, 0.333f);
               private final PackState packLynxos = new PackState("lynxos", "the Lynxos voice", "The Lynxos voice", "her",
                       "Lynxos voice (in-app voice pack)", "Lynxos voice",
                       "voice/lynxos/en_US-lynxos-medium.onnx", "en_US-lynxos-medium.onnx", 63516181L, "lynxos_", 0.667f, 0.8f);
-              private final PackState[] packAll = new PackState[] { packJoe, packLynxos };
+              /* v3.9.66: Joe's PackState is gone with his model —
+                 hers is the only pack (packAll keeps its shape so
+                 the residency and trim sweeps stay pack-generic). */
+              private final PackState[] packAll = new PackState[] { packLynxos };
               private volatile String lastSpokenEngine = "";
               private volatile PackLive packLive = null;
               private static class PackLive {
@@ -778,10 +791,17 @@ jobs:
                           PackState ps = packById(packId);
                           return ps != null && ps.active && !ps.sessionOff;
                       }
+                      /* v3.9.66: the page's word that a voice choice
+                         has been PERSISTED — the proof ran first and
+                         the store write second, so the native side
+                         may now shed the non-chosen pack's engine
+                         (single-engine residency). */
+                      @JavascriptInterface
+                      public void packChoicePersisted(String choice) { packOnChoicePersisted(choice); }
                       /* v3.9.62: which engine most recently started
                          real audio. The page's boot stamp reads this
                          so its first-report sentence names the actual
-                         reader, including a Joe report whose fallback
+                         reader, including a pack report whose fallback
                          was spoken by the device voice. */
                       @JavascriptInterface
                       public String getLastEngine() {
@@ -1371,11 +1391,13 @@ jobs:
                   ttsDoneCallback(utteranceId);
               }
 
-              /* ============ Joe voice pack (v3.9.62, rails v3.9.63) ============
-                 Joe is a ready-made Piper voice bundled in the APK assets.
-                 The presenter still sends the same <=600-character chunks and
-                 receives the same single ttsDoneCallback resolution. Only the
-                 engine behind a chunk changes.
+              /* ============ Voice pack (v3.9.62, rails v3.9.63) ============
+                 The Lynxos voice is a trained Piper voice bundled in
+                 the APK assets (Joe, the ready-made pack that rode
+                 these rails first, was retired in v3.9.66). The
+                 presenter still sends the same <=300-character
+                 chunks and receives the same single ttsDoneCallback
+                 resolution. Only the engine behind a chunk changes.
 
                  v3.9.63 (the crash audit's rails): the model is
                  sherpa-onnx's own conversion, extracted from assets
@@ -1393,13 +1415,15 @@ jobs:
                  no pack work; the pack wakes on the page's
                  packPageReady signal or a Settings proof request.
 
-                 Synthesis is bounded per chunk by 80 ms per character plus
-                 10 seconds, clamped to 10..55 seconds. The presenter's own
-                 per-chunk reconciliation bound is 100 ms per character plus
-                 15 seconds, floored at 30 seconds, so this bound always
-                 expires first: at 600 characters, synthesis gives up at 55 s
-                 while reconciliation would not convict until 75 s; at 100
-                 characters, 18 s against a 30 s floor. Playback itself is
+                 Synthesis is bounded per chunk ADAPTIVELY (v3.9.66):
+                 the deadline is 10 seconds plus the chunk's expected
+                 audio length times the pack's measured synthesis
+                 ratio times 1.5, clamped to 20..120 seconds — a slow
+                 device earns a long chunk more time instead of a
+                 mid-report bounce to the device voice, and a fast
+                 one keeps the old snap. The presenter's own per-chunk
+                 reconciliation bound is 100 ms per character plus
+                 15 seconds, floored at 30 seconds. Playback itself is
                  real-time and is not cut off by the synthesis bound. packLive
                  makes isSpeaking() true from synthesis start until the single
                  resolution, so the page safeguards see the truth throughout.
@@ -1409,7 +1433,13 @@ jobs:
                  she is the default choice. Everything in this section
                  is parameterized by PackState; with Joe's PackState
                  every string, key, and value below is exactly what
-                 v3.9.63/v3.9.64 shipped. */
+                 v3.9.63/v3.9.64 shipped.
+
+                 v3.9.66: Joe is retired — his PackState, his bundled
+                 model and his asset folder are gone, and the Lynxos
+                 pack is the only pack. A stored "joe" choice lands
+                 on her (voiceChoicePref below, and the page's
+                 voiceChoice, both migrate it). */
               private String voiceChoicePref() {
                   try {
                       // v3.9.65: the default moved at Justin's order —
@@ -1422,11 +1452,15 @@ jobs:
                       // decides who is asked first. A prefs error still
                       // fails toward the device voice (the catch below).
                       String v = getSharedPreferences("weather_realtime", MODE_PRIVATE).getString("voice_choice", "lynxos");
-                      return ("device".equals(v) || "joe".equals(v) || "lynxos".equals(v)) ? v : "lynxos";
+                      // v3.9.66: Joe is retired. A stored "joe" is not
+                      // a pack anymore (there is none to route to); it
+                      // falls through to the default and lands on the
+                      // Lynxos voice — the migration the page's
+                      // voiceChoice() also performs and writes back.
+                      return ("device".equals(v) || "lynxos".equals(v)) ? v : "lynxos";
                   } catch (Exception ignored) { return "device"; }
               }
               private PackState packById(String packId) {
-                  if ("joe".equals(packId)) return packJoe;
                   if ("lynxos".equals(packId)) return packLynxos;
                   return null;
               }
@@ -1507,11 +1541,72 @@ jobs:
                   // one earns the proof run below. v3.9.65: this wakes
                   // the CHOSEN pack only — the other pack stays asleep
                   // until it is picked in Settings.
+                  // v3.9.66: a (re)loaded page re-asks for the chosen
+                  // pack only — any other pack's engine still resident
+                  // from before the reload is shed here, so a session
+                  // never carries two engines across a page reload.
+                  packReleaseNonChosenEngines();
                   PackState ps = packChosenState();
                   if (ps == null) return;
                   if (ps.active || ps.sessionOff) return;
                   if ("failed".equals(packHealth(ps))) return;
                   packProveAsync(ps, false);
+              }
+              /* ============ v3.9.66: single-engine residency ============
+                 Each sherpa engine holds its ~63 MB model in native
+                 memory for as long as it lives. v3.9.65 could leave
+                 BOTH packs resident for a whole session — every voice
+                 switch added the new engine without shedding the old —
+                 and that weight is part of what killed the renderer
+                 on Dec 28. Now only the chosen pack's engine stays
+                 loaded: when a choice is persisted the other pack's
+                 engine is released (packOnChoicePersisted), memory
+                 pressure sheds it too (onTrimMemory), and a page
+                 (re)load sheds it before waking the chosen pack
+                 (packOnPageReady). A release never touches the pack
+                 that owns the live utterance or is mid-proof — it is
+                 deferred (releasePending) and lands when the
+                 utterance resolves or the proof finishes. Releasing
+                 is not a failure: no health write, no session latch —
+                 the pack simply proves again, from its cached
+                 extraction, if it is ever chosen again. */
+              private void packReleaseEngine(PackState ps) {
+                  if (ps == null) return;
+                  if (ps.proveRunning) { ps.releasePending = true; return; }
+                  PackLive live;
+                  synchronized (packLock) { live = packLive; }
+                  if (live != null && live.pack == ps) { ps.releasePending = true; return; }
+                  com.k2fsa.sherpa.onnx.OfflineTts eng;
+                  synchronized (packLock) { eng = ps.tts; ps.tts = null; }
+                  ps.active = false;
+                  ps.releasePending = false;
+                  if (eng != null) { try { eng.release(); } catch (Exception ignored) {} }
+              }
+              private void packReleaseNonChosenEngines() {
+                  PackState chosen = packChosenState();
+                  for (PackState ps : packAll) {
+                      if (ps != chosen) packReleaseEngine(ps);
+                  }
+              }
+              private void packReleasePendingEngines() {
+                  PackState chosen = packChosenState();
+                  for (PackState ps : packAll) {
+                      if (!ps.releasePending) continue;
+                      if (ps == chosen) { ps.releasePending = false; continue; }
+                      packReleaseEngine(ps);
+                  }
+              }
+              private void packOnChoicePersisted(String choice) {
+                  // The page calls this AFTER the new choice is in
+                  // the store — proof first, persist second, release
+                  // last, the v3.9.63 rail extended. The named pack
+                  // keeps its engine; every other pack sheds its own.
+                  // "device" names no pack, so both shed.
+                  PackState keep = packById(choice);
+                  if (keep == null && !"device".equals(choice)) keep = packChosenState();
+                  for (PackState ps : packAll) {
+                      if (ps != keep) packReleaseEngine(ps);
+                  }
               }
               private void packProveAsync(final PackState ps, final boolean forToggle) {
                   if (forToggle) {
@@ -1556,6 +1651,12 @@ jobs:
                       packHealthSet(ps, "ok", "");
                   } else {
                       packRecordFailure(ps, reason);
+                      // v3.9.66: a failed proof leaves no engine
+                      // resident — a pack that could not speak does
+                      // not get to hold its 63 MB. A later deliberate
+                      // re-pick (rail C) constructs it again from the
+                      // cached extraction.
+                      packReleaseEngine(ps);
                   }
                   if (notifyToggle) packTestResult(ps, ok, ok ? "" : reason);
               }
@@ -1697,12 +1798,13 @@ jobs:
                       throw new IllegalStateException("the voice pack model copied badly");
                   if (packCopyAsset("voice/" + ps.id + "/tokens.txt", tokens) <= 0)
                       throw new IllegalStateException("the voice pack tokens copied badly");
-                  // v3.9.65: the espeak data ships ONCE in the APK,
-                  // under Joe's asset folder; each pack extracts its
-                  // own real-files copy from it, because the engine
-                  // needs a real directory per pack (the v3.9.63
-                  // real-paths rail).
-                  packCopyAssetTree("voice/joe/espeak-ng-data", espeak);
+                  // v3.9.65: the espeak data ships ONCE in the APK;
+                  // the pack extracts its own real-files copy from
+                  // it, because the engine needs a real directory
+                  // (the v3.9.63 real-paths rail). v3.9.66: it now
+                  // ships under the Lynxos pack's own asset folder —
+                  // until now it lived under Joe's.
+                  packCopyAssetTree("voice/lynxos/espeak-ng-data", espeak);
                   if (!new java.io.File(espeak, "phonindex").isFile() || !new java.io.File(espeak, "intonations").isFile())
                       throw new IllegalStateException("the voice pack speech data copied badly");
                   java.io.FileOutputStream okOut = new java.io.FileOutputStream(doneMark);
@@ -1717,12 +1819,10 @@ jobs:
                   vits.setModel(new java.io.File(dir, ps.modelFile).getAbsolutePath());
                   vits.setTokens(new java.io.File(dir, "tokens.txt").getAbsolutePath());
                   vits.setDataDir(new java.io.File(dir, "espeak-ng-data").getAbsolutePath());
-                  // Each pack's own Piper inference values, from its
-                  // Piper config: Joe's are noise 0.5 / W 0.333; the
-                  // Lynxos voice's are noise 0.667 / W 0.8 — the
-                  // values her training config carries and her
-                  // approved bench clips were made with. Length 1.0
-                  // for both.
+                  // The pack's own Piper inference values, from her
+                  // Piper config: noise 0.667 / W 0.8 — the values
+                  // her training config carries and her approved
+                  // bench clips were made with. Length 1.0.
                   vits.setNoiseScale(ps.noiseScale);
                   vits.setNoiseScaleW(ps.noiseScaleW);
                   vits.setLengthScale(1.0f);
@@ -1767,6 +1867,7 @@ jobs:
                       if (packLive != state) return false;
                       packLive = null;
                   }
+                  packReleasePendingEngines();
                   ttsDoneCallback(state.pid);
                   return true;
               }
@@ -1802,6 +1903,7 @@ jobs:
                       if (packLive != state) return;
                       packLive = null;
                   }
+                  packReleasePendingEngines();
                   if (reason != null && reason.length() > 0) {
                       reportProblem("Voice: " + state.pack.name + " could not read that report (\"" + firstWords(state.text) + "\u2026\") \u2014 " + reason + " \u2014 so the device voice read it instead.");
                   }
@@ -1838,7 +1940,7 @@ jobs:
                           // v3.9.63: an utterance is routed here
                           // only after a passed proof, so a missing
                           // engine means the pack died mid-session.
-                          // Record it once, latch Joe off, and let
+                          // Record it once, latch the pack off, and let
                           // the device voice read this chunk.
                           packRecordFailure(state.pack, "the voice pack stopped running");
                           packFailToDevice(state, null);
@@ -1859,7 +1961,24 @@ jobs:
                       try { future = packSynthExecutor.submit(job); }
                       catch (Exception e) { packFailToDevice(state, "the voice pack could not start"); return; }
                       long synthStartedAt = System.currentTimeMillis();
-                      long timeoutMs = Math.min(55000L, Math.max(10000L, 10000L + (long) state.text.length() * 80L));
+                      // v3.9.66: the deadline adapts to this pack's
+                      // measured synthesis cost (synthRatio: ms of
+                      // synthesis per ms of finished audio, kept per
+                      // pack from its real utterances; unmeasured
+                      // reads as 1.0). The estimate prices the chunk's
+                      // expected audio (100 ms per character — the
+                      // app's own delivery rate) at that ratio, adds
+                      // half again plus a flat 10 s, and clamps to
+                      // [20 s, 120 s]: a fast pack keeps a snappy
+                      // deadline, while a slow pack on a long chunk
+                      // gets the room the old fixed 55 s cap denied
+                      // it (the Dec 28 discussion-chunk timeouts).
+                      double packRatio = state.pack.synthRatio;
+                      if (!(packRatio > 0)) packRatio = 1.0;
+                      long estAudioMs = (long) state.text.length() * 100L;
+                      long timeoutMs = 10000L + (long) (estAudioMs * packRatio * 1.5);
+                      if (timeoutMs < 20000L) timeoutMs = 20000L;
+                      if (timeoutMs > 120000L) timeoutMs = 120000L;
                       long deadline = synthStartedAt + timeoutMs;
                       com.k2fsa.sherpa.onnx.GeneratedAudio audio = null;
                       boolean timedOut = false;
@@ -1890,6 +2009,20 @@ jobs:
                       if (samples == null || samples.length == 0 || rate <= 0) { packFailToDevice(state, "the voice pack produced no sound"); return; }
                       if (state.abandoned) return;
                       if (state.stopRequested) { packResolve(state); return; }
+                      // v3.9.66: fold this synthesis into the pack's
+                      // measured ratio (an even blend; wild readings
+                      // clamped) — the adaptive deadline above prices
+                      // the next chunk from it.
+                      try {
+                          double audioMs = (samples.length * 1000.0) / rate;
+                          if (audioMs > 0 && synthMs > 0) {
+                              double measured = synthMs / audioMs;
+                              if (measured < 0.05) measured = 0.05;
+                              if (measured > 20.0) measured = 20.0;
+                              double prevRatio = state.pack.synthRatio;
+                              state.pack.synthRatio = prevRatio > 0 ? (prevRatio * 0.5 + measured * 0.5) : measured;
+                          }
+                      } catch (Exception ignored) {}
                       lastSpokenEngine = state.pack.id;
                       speakInfo = state.pack.infoName + ": " + state.text.length() + " chars";
                       int minBuf = android.media.AudioTrack.getMinBufferSize(rate, android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_FLOAT);
@@ -1968,7 +2101,12 @@ jobs:
                  freeing everything is the strongest survival signal,
                  and if the process dies anyway the cache is lost with
                  it, so the cold-map cost is only ever paid in the
-                 branch where the alternative was likely death. The
+                 branch where the alternative was likely death.
+                 v3.9.66: the handler also sheds a resident non-chosen
+                 voice-pack engine — on Dec 28 the two packs held
+                 ~126 MB between them while this handler only ever
+                 lightened the radar, and the renderer died four
+                 minutes after the warning. The
                  Reports entry says which response happened. This
                  method is an Activity override at MainActivity level. */
               @Override
@@ -1982,6 +2120,12 @@ jobs:
                       reportProblem("App: the device asked the app to free up memory, so the radar was parked on its newest picture and new picture loading was paused for a while.");
                   }
                   jsCall("window.__onMemoryPressure && window.__onMemoryPressure(" + level + ")");
+                  // v3.9.66: pressure sheds native weight too — a
+                  // resident NON-chosen pack engine (~63 MB) goes
+                  // before the renderer has to. The chosen pack is
+                  // never named here, and a pack mid-utterance
+                  // defers its release (see packReleaseEngine).
+                  packReleaseNonChosenEngines();
               }
               @Override
               protected void onDestroy() {
