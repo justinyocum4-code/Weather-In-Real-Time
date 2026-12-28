@@ -967,8 +967,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.65";
-const WRT_VERSION_CODE = 123;
+const WRT_VERSION = "3.9.66";
+const WRT_VERSION_CODE = 124;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1334,7 +1334,7 @@ function normalizeSpokenUnits(text) {
   t = t.replace(/(\d+(?:\.\d+)?)\s*(kilometers?|kilometres?|km)\b/gi,
     (m, a) => milesWording(milesOf(a)));
   // MPH itself (v3.9.64, change 1): quoted prose states wind
-  // in "mph" at least as often as in knots, and Joe reads the
+  // in "mph" at least as often as in knots, and the pack reads the
   // raw letters out loud where the device voice used to expand
   // them on its own. Same speak-boundary treatment: number-
   // adjacent only, ranges at both ends, hyphen-glued forms
@@ -1469,8 +1469,19 @@ function ttsSpeakNative(text, score, id) {
    chunker's sentence rule (chunkText, in the SPC region)
    and adds the hard split chunkText lacks: a single
    sentence over the cap is cut at its last word boundary
-   inside the cap, so no chunk ever exceeds it. */
-const PV_CHUNK_MAX = 600;
+   inside the cap, so no chunk ever exceeds it.
+   v3.9.66: the cap is 300 now, not 600. A voice pack
+   synthesizes a chunk WHOLE before any of it plays, so a
+   600-char chunk was up to a minute of silent synthesis
+   riding on one fixed deadline — the longest pieces (the
+   mesoscale discussions, pre-split at 1,100 chars into
+   ~600-char chunks) were the ones that could time out and
+   bounce to the device voice mid-report. At 300 chars
+   (~27 seconds of speech) the silent wait per chunk is
+   halved and the pack's adaptive deadline (native side)
+   has far less to cover; the device voice takes the same
+   chunks, exactly as it always has — the chain is shared. */
+const PV_CHUNK_MAX = 300;
 const pvChunks = {};  // page speaker id -> { chunks, idx, score }
 const pvLiveSeg = {}; // page speaker id -> { len, at, idx, count }
 
@@ -1805,6 +1816,12 @@ const presenter = {
   },
 
   clear() {
+    // v3.9.66: a stop settles the reading too — the voice
+    // switched off, an urgent item parking the current one
+    // (the park path owns it from here; it re-marks when it
+    // speaks again), or a replay replacing it. The
+    // now-reading marker clears with the rest of the state.
+    try { clearReadingMarker(); } catch (e) {}
     this.queue.length = 0;
     this.exitIdle(); // v3.9.38: a cleared presenter is not in an idle episode
     this.busy = false;
@@ -1953,6 +1970,12 @@ const presenter = {
         this.next(); return;
       }
       this.currentId = id;
+      // v3.9.66: the now-reading marker goes down as the
+      // item actually starts speaking — if the app dies
+      // mid-report, the next boot owes this report a full
+      // re-read (queueInterruptedReread, in the session
+      // region below).
+      try { noteReadingStart(item); } catch (e) {}
       // v3.9.40: remember where this item flew, so Repeat replays
       // the report at its own location instead of over whatever
       // the map happens to be showing by then (see repeatLast).
@@ -2670,6 +2693,10 @@ const presenter = {
     // v3.9.45: remember WHICH item finished before the slot is
     // cleared below — the check-in clock stamp depends on it.
     const finishedItem = this.currentItem;
+    // v3.9.66: the item resolved — its now-reading marker
+    // settles here, on the one path every completion
+    // (finish, resync, safeguard) funnels through.
+    try { noteReadingEnd(finishedItem); } catch (e) {}
     // v3.9.33: a gate item discarded here can never speak later —
     // its token is cancelled and its promise callback checks it.
     if (this.gateToken) { this.gateToken.cancelled = true; this.gateToken = null; }
@@ -7346,7 +7373,7 @@ function queueBootOpening() {
   // untouched: sessionWasReload is false and the opening queues
   // exactly as before. bootOpeningQueuedAt stays unset, so no
   // tour-start timing entry is written for a phantom opening.
-  if (sessionWasReload) { bootOpeningQueued = true; return; }
+  if (sessionWasReload) { bootOpeningQueued = true; try { queueInterruptedReread(); } catch (e) {} return; }
   bootOpeningQueued = true;
   bootOpeningQueuedAt = Date.now();
   queueSpeech(startupSummaryText(), 800);
@@ -7383,6 +7410,10 @@ function queueBootOpening() {
   // flushDeferredBootRenders, immediately after this function
   // returns, onto this home view.
   try { if (map) startHomeFlight({ boot: true }); } catch (e) {}
+  // v3.9.66: the interrupted reading is owed after the
+  // opening — queued last here, behind the summary and the
+  // top three (see queueInterruptedReread).
+  try { queueInterruptedReread(); } catch (e) {}
 }
 
 
@@ -8092,7 +8123,7 @@ async function pollAlerts() {
   retireBootLoading();
   // v3.9.63 (crash audit B1/B3): the weather has loaded and the
   // loading line is retired — only NOW may the native side wake
-  // the Joe pack, and only along the persisted health rails
+  // the voice pack, and only along the persisted health rails
   // (a pack proven under this version activates; an untested
   // one earns a single background proof; a failed one waits
   // for a deliberate pick in Settings). Until this moment
@@ -10056,12 +10087,29 @@ const SESSION_RELOAD_WINDOW_MS = 10 * 60 * 1000;
    "started in 0.0 seconds" scorecard. One source of truth:
    only noteSessionBoot sets this. */
 let sessionWasReload = false;
+/* v3.9.66: whether the PREVIOUS session left through the
+   clean-exit flag, read by noteSessionBoot before it
+   resets the flag — the interrupted-reading re-read
+   consults it: a report left unfinished by a deliberate
+   close is not owed (the app's restart rule re-baselines
+   everything), while one left by a death is. Only
+   noteSessionBoot sets this. */
+let sessionPrevCleanExit = false;
+/* v3.9.66: the now-reading marker as found at THIS boot,
+   snapshotted by noteSessionBoot before this session reads
+   anything of its own. queueInterruptedReread honors only
+   the snapshot: a marker this session wrote itself (its
+   opening summary starts the moment it is queued) is not
+   evidence of an interruption. */
+let bootReadingMarker = null;
 function noteSessionBoot() {
   let wrote = false;
   try {
     const now = Date.now();
     const lastAlive = parseInt(store.get(SESSION_ALIVE_KEY, "0"), 10) || 0;
     const cleanExit = store.get(SESSION_CLEAN_KEY, "") === "1";
+    sessionPrevCleanExit = cleanExit;
+    try { const rawBootMarker = store.get(NOW_READING_KEY, ""); bootReadingMarker = rawBootMarker ? JSON.parse(rawBootMarker) : null; } catch (e) { bootReadingMarker = null; }
     const bootCount = parseInt(store.get(SESSION_COUNT_KEY, "0"), 10) || 0;
     store.set(SESSION_COUNT_KEY, String(bootCount + 1));
     store.set(SESSION_CLEAN_KEY, "0");
@@ -10078,6 +10126,87 @@ function noteSessionBoot() {
     }, 30000);
   } catch (e) {}
   return wrote;
+}
+/* ============ The now-reading marker (v3.9.66) ============
+   The Dec 28 cut-off: the WebView renderer died under
+   memory pressure mid-report, the Activity recreated, and
+   the report being read was simply gone — the queue, the
+   current item and the chunk chain live only in the dead
+   page, and nothing anywhere remembered what was owed.
+   This marker is that memory. When a report actually
+   starts speaking, the presenter (doSpeak) writes the
+   item's identity and FULL text here; when the item
+   resolves, next() clears it; a stop (presenter.clear)
+   clears it too, and an urgent preemption that parks the
+   item clears it as the park takes ownership — the parked
+   item re-marks when it speaks again. If a boot finds the
+   marker still set, the previous session died mid-report:
+   queueInterruptedReread (called at the end of
+   queueBootOpening, both branches) reads the report again
+   in full, after the opening, as the SAME reading
+   completed — it is queued directly, with no alert id, no
+   banner payload and a dedupe key no producer uses, so it
+   settles no read state, fires no banner and can never be
+   mistaken for a new or changed report. A boot whose
+   predecessor left through the clean-exit flag owes no
+   re-read (a deliberate close re-baselines, like every
+   other restart in this app) — the marker is consumed
+   silently there. The re-read itself is never marked: one
+   completion is what is owed, and a report that killed
+   the reader twice must not loop forever. Status speech
+   (the idle notice, the check-in) and the score-999 UI
+   confirmations are never marked — they are not reports. */
+const NOW_READING_KEY = "now_reading";
+let readingTokenSeq = 0;
+function noteReadingStart(item) {
+  if (!item || !item.text) return;
+  if (item.dedupeKey === "idle-notice" || item.dedupeKey === "status-checkin") return;
+  if (item.dedupeKey === "interrupted-reread") return;
+  if ((item.score || 0) >= 999) return;
+  const token = "rd" + (++readingTokenSeq) + "-" + Date.now();
+  item.__readingToken = token;
+  try {
+    store.set(NOW_READING_KEY, JSON.stringify({
+      v: 1, token: token, text: item.text, score: item.score || 50,
+      move: item.move || null, alertId: item.alertId || null,
+      dedupeKey: item.dedupeKey || null, groupKey: item.groupKey || null,
+      at: Date.now()
+    }));
+  } catch (e) {}
+}
+function noteReadingEnd(item) {
+  if (!item || !item.__readingToken) return;
+  try {
+    const raw = store.get(NOW_READING_KEY, "");
+    if (!raw) return;
+    const m = JSON.parse(raw);
+    if (m && m.token === item.__readingToken) store.set(NOW_READING_KEY, "");
+  } catch (e) {}
+}
+function clearReadingMarker() {
+  try { store.set(NOW_READING_KEY, ""); } catch (e) {}
+}
+function queueInterruptedReread() {
+  // Only the boot snapshot is honored (see noteSessionBoot):
+  // a marker written by THIS session's own reading is never
+  // mistaken for the previous session's interrupted report.
+  const m = bootReadingMarker;
+  bootReadingMarker = null;
+  if (!m) return;
+  // The snapshot's marker is consumed either way — spent by
+  // being honored or by being deliberately not owed. The
+  // store copy is cleared only if it still holds THIS
+  // marker: this session's own first read may already have
+  // overwritten it with its own.
+  try {
+    const rawNow = store.get(NOW_READING_KEY, "");
+    if (rawNow) { const cur = JSON.parse(rawNow); if (cur && cur.token === m.token) store.set(NOW_READING_KEY, ""); }
+  } catch (e) {}
+  if (sessionPrevCleanExit) return;
+  if (!m.text) return;
+  if (!voice.enabled) return;
+  try { addReport("App: the app restarted while a report was being read, so that report was read again from the start."); } catch (e) {}
+  presenter.add(m.text, m.move || null, Math.min(m.score || 50, 800), null, null, "interrupted-reread", null);
 }
 function armSessionExitFlags() {
   const mark = () => { try { store.set(SESSION_CLEAN_KEY, "1"); } catch (e) {} };
@@ -10353,13 +10482,31 @@ document.getElementById("tgl-voice").addEventListener("click", () => {
    device voice stores at once. Stored "joe" and "device"
    picks still win over the new default, exactly as a stored
    "device" won over the v3.9.64 one. */
+/* v3.9.66: Joe is retired (Justin's call: her voice and
+   the device voice are the voices now — he was the
+   stand-in while she trained, and his engine was half
+   the memory the cut-off fix is fighting). The choice is
+   "lynxos" or "device" only, and the toggle is a two-way
+   flip. A stored "joe" from v3.9.64/v3.9.65 MIGRATES to
+   "lynxos" in voiceChoice() below — she is who a Joe pick
+   meant by "the in-app voice" — and the migration is
+   written back, so no install is stranded on a pack that
+   no longer exists and none falls to the device voice by
+   accident. The native side mirrors the same landing
+   (voiceChoicePref). */
 function voiceChoice() {
   const v = store.get("voice_choice", "lynxos");
-  return (v === "device" || v === "joe" || v === "lynxos") ? v : "lynxos";
+  if (v === "joe") {
+    // v3.9.66 migration (see the note above): land on her
+    // voice and write the landing back.
+    try { store.set("voice_choice", "lynxos"); } catch (e) {}
+    return "lynxos";
+  }
+  return v === "device" ? "device" : "lynxos";
 }
-const VOICE_NAMES = { joe: "Joe", lynxos: "the Lynxos voice" };
-const VOICE_LABELS = { joe: "Joe", lynxos: "Lynxos voice", device: "Device voice" };
-const VOICE_TESTING = { joe: "Testing Joe…", lynxos: "Testing Lynxos…" };
+const VOICE_NAMES = { lynxos: "the Lynxos voice" };
+const VOICE_LABELS = { lynxos: "Lynxos voice", device: "Device voice" };
+const VOICE_TESTING = { lynxos: "Testing Lynxos…" };
 let voiceTestPending = false;
 function packIsActiveNow(pack) {
   try { return typeof LynxosTts !== "undefined" && !!LynxosTts.packIsActive && !!LynxosTts.packIsActive(pack); } catch (e) { return false; }
@@ -10388,9 +10535,13 @@ function syncVoiceChoiceToggle() {
    changed: the proof still gates every pack utterance, so a
    fresh install's opening is read by the device voice until
    her proof lands and she takes over from the first report.
-   The native side mirrors this default (voiceChoicePref). */
+   The native side mirrors this default (voiceChoicePref).
+   v3.9.66 rider: Joe is retired — a stored "joe" no longer
+   wins; voiceChoice() migrates it to "lynxos" (see the
+   block above voiceChoice), and hers is the only pack
+   this function can be called for. */
 function onPackTestResult(ok, reason, pack) {
-  const target = pack || voiceTestPending || "joe";
+  const target = pack || voiceTestPending || "lynxos";
   voiceTestPending = false;
   if (ok) {
     /* The confirmation is queued BEFORE the choice is stored,
@@ -10400,8 +10551,14 @@ function onPackTestResult(ok, reason, pack) {
        takes over from the next report. The settings
        confirmation is never the pack's first live exercise
        — the proof was. */
-    queueSpeech("Voice choice: " + VOICE_NAMES[target] + (target === "joe" ? ". He" : ". She") + " will read the weather from the next report on.", 999);
+    queueSpeech("Voice choice: " + VOICE_NAMES[target] + ". She will read the weather from the next report on.", 999);
     store.set("voice_choice", target);
+    /* v3.9.66: the choice is persisted — the native side
+       may now release any resident pack engine the choice
+       does not name (single-engine residency). The order
+       is the rail: proof first, this store second, the
+       release last. */
+    try { if (typeof LynxosTts !== "undefined" && LynxosTts.packChoicePersisted) LynxosTts.packChoicePersisted(target); } catch (e) {}
     syncVoiceChoiceToggle();
   } else {
     syncVoiceChoiceToggle();
@@ -10426,12 +10583,15 @@ document.getElementById("tgl-voice-choice").addEventListener("click", () => {
   if (voiceTestPending) return;
   const cur = voiceChoice();
   /* A stored pack pick that is not live (it failed at boot)
-     re-runs its own proof — rail C, either pack — instead of
-     cycling away from it. */
+     re-runs its own proof — rail C — instead of flipping
+     away from it. */
   if (cur !== "device" && !packIsActiveNow(cur)) { askPackTest(cur); return; }
-  const next = cur === "lynxos" ? "joe" : (cur === "joe" ? "device" : "lynxos");
+  const next = cur === "lynxos" ? "device" : "lynxos"; // v3.9.66: a two-way flip — Joe is retired
   if (next === "device") {
     store.set("voice_choice", "device");
+    /* v3.9.66: the device voice is the choice now — the
+       native side releases any resident pack engine. */
+    try { if (typeof LynxosTts !== "undefined" && LynxosTts.packChoicePersisted) LynxosTts.packChoicePersisted("device"); } catch (e) {}
     syncVoiceChoiceToggle();
     queueSpeech("Voice choice: the device voice.", 999);
     return;
@@ -10756,17 +10916,17 @@ let bootPaintAt = 0, bootVoiceReadyAt = 0, bootSpeechAt = 0, bootTimingLogged = 
 let bootFirstResolution = "";
 let bootTimingForce = false;
 /* v3.9.62: the engine that actually read an utterance, as
-   the native side reports it: Joe the voice pack, or the
-   device voice. The boot record's first-report sentence is
-   built from this, so it names the real reader — a Joe
-   report that fell back partway is credited to the device
-   voice, because the native marker moves when the fallback
-   speaks. A shell without the method (an older build) reads
-   as the device voice: the only voice it ever had. */
+   the native side reports it: the Lynxos voice pack, or
+   the device voice. The boot record's first-report
+   sentence is built from this, so it names the real
+   reader — a pack report that fell back partway is
+   credited to the device voice, because the native marker
+   moves when the fallback speaks. A shell without the
+   method (an older build) reads as the device voice: the
+   only voice it ever had. */
 function stampEngineName() {
   try {
     if (typeof LynxosTts !== "undefined" && LynxosTts.getLastEngine) {
-      if (LynxosTts.getLastEngine() === "joe") return "Joe";
       if (LynxosTts.getLastEngine() === "lynxos") return "the Lynxos voice";
     }
   } catch (e) {}
