@@ -967,8 +967,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.69";
-const WRT_VERSION_CODE = 127;
+const WRT_VERSION = "3.9.70";
+const WRT_VERSION_CODE = 128;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -2165,6 +2165,11 @@ const presenter = {
     // speaks again), or a replay replacing it. The
     // now-reading marker clears with the rest of the state.
     try { clearReadingMarker(); } catch (e) {}
+    // v3.9.70: a cleared presenter is not narrating — the song
+    // bed returns to its resting level. (An urgent park rides
+    // this same clear; the interrupting item's own doSpeak
+    // re-ducks before the ramp can travel.)
+    try { bedNarrationEnd(); } catch (e) {}
     this.queue.length = 0;
     this.exitIdle(); // v3.9.38: a cleared presenter is not in an idle episode
     this.busy = false;
@@ -2290,10 +2295,10 @@ const presenter = {
           if (feat && alertExpired(feat)) { noteNarrated(feat); this.next(); return; }
         } catch (e) {}
       }
-      // v3.9.42: the ambient bed is never under a voice — it fades
-      // out fast here, before this item's first word, the check-in
-      // item included (see bedSetAudible).
-      try { bedSetAudible(false); } catch (e) {}
+      // v3.9.70: the song bed ducks here, before this item's
+      // first word — while the presenter speaks, the music is
+      // a low bed under the words (see bedNarrationStart).
+      try { bedNarrationStart(); } catch (e) {}
       // v3.9.50: the Repeat slot before this item claims it (the
       // idle notice's claim is undone below, beside lastMove).
       const prevSpokenText = voice.lastSpoken, prevSpokenMove = voice.lastMove;
@@ -2537,12 +2542,14 @@ const presenter = {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => { this.idleTimer = null; this.pump(); }, this.idleRecheckMs);
     // v3.9.42: the waiting stretches are audible, two ways. The
-    // ambient bed fades in HERE — the drain is the only place the
-    // presenter is known to be fully at rest — and the check-in
-    // clock is armed here, against the last completion (or the
-    // last check-in). Both follow the presenter state exactly:
-    // any add() exits idle and cancels them.
-    try { bedSetAudible(true); } catch (e) {}
+    // check-in clock is armed here, against the last completion
+    // (or the last check-in). Both follow the presenter state
+    // exactly: any add() exits idle and cancels them.
+    // v3.9.70: the drain is also where the presenter is known
+    // to be fully at rest, so the song bed returns to its
+    // resting level HERE — gentle, or the ducked level inside
+    // quiet hours (see bedNarrationEnd).
+    try { bedNarrationEnd(); } catch (e) {}
     this.armHeartbeat();
     // v3.9.45 (TV idle behaviours, Justin's asks): the wait is
     // SPOKEN and the map goes home. v3.9.50: Justin asked for
@@ -3154,182 +3161,194 @@ window.__onTtsDone = function (pid) {
   presenter.onUtteranceDone(id);
 };
 
-/* ============ Background music: a soft generative ambient pad ============
-   Synthesized live with the Web Audio API — no audio files, no network, no
-   copyright or licensing to worry about, ever. A few detuned sine
-   oscillators per chord voice through a lowpass filter with a slow
-   filter LFO; chords crossfade on a ~24-second cycle through a calm
-   warm progression; fixed low volume; no loop points, no clicks.
-   STATE DISCIPLINE (v3.9.42, Justin's design): the bed belongs to
-   the WAITING stretches only. It fades in (~2 s) when the presenter
-   reaches the fully drained idle state (enterIdle), and fades out
-   fast (~0.7 s) at doSpeak, before any item's first word — the
-   check-in item included. It is NEVER under speech (the pre-v3.9.42
-   duck-under-speech behavior is gone). Toggle in Settings ("music",
-   default on): off stops the bed immediately, even mid-idle, and
-   stays off across relaunch; on resumes it at the next drain, or
-   immediately if the presenter is already idle. The AudioContext
-   is created lazily at the first idle entry; if Web Audio is
-   unavailable or the context cannot start, the bed no-ops silently
-   — no Reports entries, ever, and a bed failure can never touch
-   the presenter (every hook is try/catch wrapped at its call site
-   and here). */
-let musicCtx = null, musicMaster = null, musicFilter = null, musicTimer = null;
-let musicChordIdx = 0, musicNextChordAt = 0, musicNextSparkleAt = 0;
-let bedAudible = false; // v3.9.42: the bed's state — true only inside presenter idle
-const BED_LEVEL = 0.05; // fixed low volume at the master gain
+/* ============ Background music: the Awakening song bed ============
+   v3.9.70: the generative Web Audio pad that lived here since
+   v3.9.42 is REMOVED, replaced by a real song — "Awakening" by
+   Vince McGill (Pixabay; royalty-free under the Pixabay Content
+   License), bundled in the APK as www/awakening.mp3 beside this
+   page and fetched hash-verified at build time. Two HTMLAudio
+   elements ping-pong the song: near the end of the live one,
+   the other starts from the top and the pair crossfade over
+   ~2 s, so the loop has no restart gap or click. An <audio>
+   element is the right engine here: it streams the file (a Web
+   Audio decode of the 5.3 MB MP3 would hold ~59 MB of PCM), it
+   never asks Android for audio focus (so it can never take
+   focus from the native narration path), and every piece of
+   state the bed answers to — the presenter, Settings, quiet
+   hours — already lives in this page; a Java player would put
+   the level logic behind the bridge for nothing.
+   STATE DISCIPLINE (v3.9.70, Justin's design — the inverse of
+   the old pad's): the song plays CONTINUOUSLY while the app is
+   in the foreground, and its level is a pure function of state,
+   recomputed on every tick:
+     - the presenter is speaking (either voice): BED_DUCKED
+       (0.06) — a bed under the words, never over them;
+     - quiet hours (22:00-07:00), speaking or not: BED_DUCKED —
+       the song never swells at night;
+     - otherwise (foreground, between reports): BED_GENTLE
+       (0.28).
+   Level changes ramp on a 50 ms tick with an exponential
+   approach (~0.7 s to travel) — no hard cuts, no gain jumps.
+   Narration state arrives from exactly three hooks: doSpeak
+   (start), enterIdle (the drained rest) and presenter.clear
+   (a stop for any reason); a preemption re-ducks at the
+   interrupting item's own doSpeak before the ramp can travel.
+   The music pauses when the page is hidden (the activity has
+   left the foreground) and resumes on return. Toggle in
+   Settings ("music", default on): off stops the song entirely
+   and stays off across relaunch; on resumes it.
+   FAILURE DISCIPLINE: the bed can never touch a report. If the
+   file is missing or will not play, the bed disables itself
+   for the session, writes ONE Reports entry saying so, and
+   every report path runs exactly as before — every hook is
+   try/catch wrapped here and at its call sites, and a world
+   with no Audio at all (a test rig) is a silent no-op, never
+   a failure. */
+const BED_SONG_SRC = "awakening.mp3";
+const BED_DUCKED = 0.06;
+const BED_GENTLE = 0.28;
+const BED_XFADE_S = 2.0;
+const BED_TICK_MS = 50;
+let bedEls = [null, null];   // the two ping-pong elements
+let bedLive = 0;             // which element is the live one
+let bedFade = [1, 0];        // per-element seam fades, 0..1
+let bedGain = 0;             // the shared level the fades ride on
+let bedNarration = false;    // the presenter is speaking
+let bedFailed = false;       // the song could not be played (this session)
+let bedNoAudio = false;      // no Audio exists here at all: silent no-op
+let bedWanted = false;       // playback desired (enabled + foreground)
+let bedTimer = null;
 function musicEnabled() { return store.get("music", "on") === "on"; }
-function midiHz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
-/* Warm, never tense: Cmaj9 -> Am9 -> Fmaj9 -> G add9, ~24 seconds each. */
-const MUSIC_CHORDS = [
-  [48, 55, 62, 64, 71],
-  [45, 52, 60, 64, 71],
-  [41, 48, 57, 60, 67],
-  [43, 50, 59, 62, 66]
-];
-const MUSIC_SPARKLE = [72, 74, 76, 79, 81, 84, 86];
-const MUSIC_CHORD_MS = 24000;
-function ensureMusic() {
-  if (!musicEnabled()) return;
-  if (musicCtx) {
-    if (musicCtx.state === "suspended") { try { musicCtx.resume(); } catch (e) {} }
+function bedTargetLevel() {
+  if (!musicEnabled() || bedFailed || bedNoAudio) return 0;
+  if (bedNarration) return BED_DUCKED;
+  try { if (isQuietHours()) return BED_DUCKED; } catch (e) {}
+  return BED_GENTLE;
+}
+function bedForeground() {
+  try { return !(typeof document !== "undefined" && document.hidden); } catch (e) { return true; }
+}
+function bedFail() {
+  if (bedFailed) return;
+  bedFailed = true;
+  bedWanted = false;
+  for (const el of bedEls) { try { if (el) el.pause(); } catch (e) {} }
+  try { addReport("Music: the background song could not be played, so there will be no background music. Reports are not affected."); } catch (e) {}
+}
+function bedMakeEl() {
+  const el = new Audio();
+  el.src = BED_SONG_SRC;
+  el.preload = "auto";
+  el.volume = 0;
+  el.addEventListener("error", () => bedFail());
+  return el;
+}
+function bedEnsure() {
+  if (bedEls[0] || bedFailed || bedNoAudio) return;
+  if (typeof Audio === "undefined") { bedNoAudio = true; return; }
+  try {
+    bedEls = [bedMakeEl(), bedMakeEl()];
+    bedLive = 0; bedFade = [1, 0];
+  } catch (e) { bedFail(); }
+}
+/* Playback desire, reconciled at every state change and on
+   the tick: enabled + foreground + a loadable song. A play()
+   rejection (a decode or source failure surfaces there too)
+   fails the bed once, never a report. */
+function bedReconcile() {
+  const want = musicEnabled() && !bedFailed && !bedNoAudio && bedForeground();
+  bedWanted = want;
+  if (!want) {
+    for (const el of bedEls) { try { if (el && !el.paused) el.pause(); } catch (e) {} }
     return;
   }
+  bedEnsure();
+  if (bedFailed || bedNoAudio || !bedEls[bedLive]) return;
+  const live = bedEls[bedLive];
   try {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    musicCtx = new AC();
-    // Chain: chord/sparkle voices -> lowpass filter -> master -> out.
-    // The filter's cutoff breathes on a slow LFO (0.06 Hz, roughly
-    // 500-1100 Hz) so the pad evolves without ever getting bright.
-    musicFilter = musicCtx.createBiquadFilter();
-    musicFilter.type = "lowpass";
-    musicFilter.frequency.value = 800;
-    musicFilter.Q.value = 0.4;
-    const lfo = musicCtx.createOscillator();
-    lfo.type = "sine";
-    lfo.frequency.value = 0.06;
-    const lfoDepth = musicCtx.createGain();
-    lfoDepth.gain.value = 280;
-    lfo.connect(lfoDepth);
-    lfoDepth.connect(musicFilter.frequency);
-    lfo.start();
-    musicMaster = musicCtx.createGain();
-    musicMaster.gain.value = 0;
-    musicFilter.connect(musicMaster);
-    musicMaster.connect(musicCtx.destination);
-    if (musicCtx.state === "suspended") {
-      const wake = () => { try { musicCtx.resume(); } catch (e) {} };
-      window.addEventListener("pointerdown", wake, { once: true });
-      window.addEventListener("touchstart", wake, { once: true });
-      window.addEventListener("keydown", wake, { once: true });
-    }
-    const now = Date.now();
-    musicNextChordAt = now;
-    musicNextSparkleAt = now + 12000;
-  } catch (e) { musicCtx = null; musicFilter = null; }
+    if (live.paused) { const p = live.play(); if (p && p.catch) p.catch(() => bedFail()); }
+  } catch (e) { bedFail(); }
 }
-function musicPlayChord(notes) {
-  if (!musicCtx || !musicFilter) return;
+/* The bed's one clock: ramps the shared gain toward the state
+   target (exponential approach, ~0.7 s to travel), advances
+   the loop-seam crossfade, and reconciles playback. It ticks
+   fast (50 ms) while anything is in motion — a ramp, a
+   crossfade, the seam approaching — and slow (1 s) at rest,
+   so a settled bed costs almost nothing while quiet-hours
+   and foreground changes are still picked up within a second.
+   A tick that finds nothing wanted, nothing playing and no
+   gain left stops the clock until the next kick. */
+function bedTick() {
+  bedTimer = null;
+  if (bedNoAudio) return;
+  if (!bedEls[0] && !bedWanted && !musicEnabled()) return;
+  bedReconcile();
+  const target = bedWanted ? bedTargetLevel() : 0;
+  bedGain += (target - bedGain) * 0.18;
+  if (Math.abs(target - bedGain) < 0.001) bedGain = target;
+  let seamNear = false, fading = false;
   try {
-    const t = musicCtx.currentTime;
-    const span = MUSIC_CHORD_MS / 1000;
-    for (const m of notes) {
-      for (const detune of [-5, 5]) {
-        const o = musicCtx.createOscillator();
-        o.type = "sine";
-        o.frequency.value = midiHz(m);
-        o.detune.value = detune;
-        const g = musicCtx.createGain();
-        // Slow attack, long sustain, slow release: consecutive
-        // chords overlap for the middle third of the cycle, which
-        // is what makes the change a crossfade instead of a seam.
-        g.gain.setValueAtTime(0, t);
-        g.gain.linearRampToValueAtTime(0.05, t + 6);
-        g.gain.setValueAtTime(0.05, t + span - 7);
-        g.gain.linearRampToValueAtTime(0, t + span);
-        o.connect(g); g.connect(musicFilter);
-        o.start(t); o.stop(t + span + 0.5);
+    const live = bedEls[bedLive], other = bedEls[1 - bedLive];
+    if (live && live.ended) { live.currentTime = 0; bedFade[bedLive] = 1; bedFade[1 - bedLive] = 0; }
+    if (live && other && bedWanted && !live.paused && isFinite(live.duration) && live.duration > 0) {
+      const remain = live.duration - live.currentTime;
+      seamNear = remain < BED_XFADE_S + 1.5;
+      if (remain <= BED_XFADE_S && other.paused && bedFade[1 - bedLive] === 0) {
+        other.currentTime = 0;
+        const p = other.play(); if (p && p.catch) p.catch(() => bedFail());
+      }
+      if (!other.paused) {
+        fading = true;
+        const step = (BED_TICK_MS / 1000) / BED_XFADE_S;
+        bedFade[bedLive] = Math.max(0, bedFade[bedLive] - step);
+        bedFade[1 - bedLive] = Math.min(1, bedFade[1 - bedLive] + step);
+        if (bedFade[1 - bedLive] >= 1) {
+          try { live.pause(); live.currentTime = 0; } catch (e) {}
+          bedLive = 1 - bedLive;
+          fading = false;
+        }
       }
     }
   } catch (e) {}
-}
-function musicSparkle() {
-  if (!musicCtx || !musicFilter) return;
-  try {
-    const t = musicCtx.currentTime;
-    const o = musicCtx.createOscillator();
-    o.type = "sine";
-    o.frequency.value = midiHz(MUSIC_SPARKLE[Math.floor(Math.random() * MUSIC_SPARKLE.length)]);
-    const g = musicCtx.createGain();
-    g.gain.setValueAtTime(0.02, t);
-    g.gain.exponentialRampToValueAtTime(0.0005, t + 3.5);
-    // A touch of echo so the chime hangs in the air.
-    const d = musicCtx.createDelay(1.0);
-    d.delayTime.value = 0.42;
-    const fb = musicCtx.createGain(); fb.gain.value = 0.35;
-    const wet = musicCtx.createGain(); wet.gain.value = 0.4;
-    o.connect(g);
-    g.connect(musicFilter);
-    g.connect(d); d.connect(fb); fb.connect(d); d.connect(wet); wet.connect(musicFilter);
-    o.start(t); o.stop(t + 4);
-  } catch (e) {}
-}
-/* The chord scheduler: a timeout chain, not an interval — it runs
-   only while the bed is audible and lapses on its own when the
-   bed fades out, so a non-idle presenter carries no scheduler. */
-function musicSchedule() {
-  if (musicTimer || !bedAudible) return;
-  musicTimer = setTimeout(() => {
-    musicTimer = null;
-    musicTick();
-    if (bedAudible) musicSchedule();
-  }, 2000);
-}
-function musicTick() {
-  if (!bedAudible || !musicEnabled() || !musicCtx || musicCtx.state !== "running") return;
-  const now = Date.now();
-  if (now >= musicNextChordAt) {
-    musicPlayChord(MUSIC_CHORDS[musicChordIdx % MUSIC_CHORDS.length]);
-    musicChordIdx++;
-    musicNextChordAt = now + MUSIC_CHORD_MS;
+  for (let i = 0; i < 2; i++) {
+    const el = bedEls[i];
+    if (el) { try { el.volume = Math.max(0, Math.min(1, bedGain * bedFade[i])); } catch (e) {} }
   }
-  if (now >= musicNextSparkleAt) {
-    musicSparkle();
-    musicNextSparkleAt = now + 15000 + Math.random() * 15000;
-  }
+  const anyPlaying = (bedEls[0] && !bedEls[0].paused) || (bedEls[1] && !bedEls[1].paused);
+  const inMotion = Math.abs(target - bedGain) > 0.001 || fading || seamNear;
+  if (inMotion) bedSchedule(BED_TICK_MS);
+  else if (bedWanted || bedGain > 0.001 || anyPlaying) bedSchedule(1000);
 }
-/* The bed's single state control (v3.9.42) — called from exactly
-   three places: enterIdle (fade in), doSpeak (fade out), and the
-   Settings toggle (immediate off / resume-if-idle). Fade in ~2 s
-   (setTargetAtTime tau 0.6 s), fade out ~0.7 s (tau 0.23 s), both
-   on the master gain so no oscillator is ever hard-cut. */
-function bedSetAudible(on) {
-  try {
-    if (on) {
-      if (!musicEnabled()) { bedAudible = false; return; }
-      bedAudible = true;
-      ensureMusic(); // lazy context creation, at the first idle entry
-      if (!musicCtx || !musicMaster) { bedAudible = false; return; }
-      if (musicCtx.state === "suspended") { try { musicCtx.resume(); } catch (e) {} }
-      musicSchedule();
-      const t = musicCtx.currentTime;
-      musicMaster.gain.cancelScheduledValues(t);
-      musicMaster.gain.setTargetAtTime(BED_LEVEL, t, 0.6);
-    } else {
-      bedAudible = false;
-      if (!musicCtx || !musicMaster) return;
-      const t = musicCtx.currentTime;
-      musicMaster.gain.cancelScheduledValues(t);
-      musicMaster.gain.setTargetAtTime(0, t, 0.23);
-    }
-  } catch (e) {}
+function bedSchedule(ms) {
+  if (bedTimer) return;
+  bedTimer = setTimeout(() => bedTick(), ms);
 }
+function bedKick() {
+  bedReconcile();
+  // A kick pre-empts a pending slow tick: the state change
+  // gets its fast tick now, not at the slow tick's leisure.
+  if (bedTimer) { clearTimeout(bedTimer); bedTimer = null; }
+  bedSchedule(BED_TICK_MS);
+}
+/* The presenter hooks (see the state discipline above). */
+function bedNarrationStart() { bedNarration = true; bedKick(); }
+function bedNarrationEnd() { bedNarration = false; bedKick(); }
+try {
+  document.addEventListener("visibilitychange", () => { try { bedKick(); } catch (e) {} });
+} catch (e) {}
+bedKick();
 function stopMusic() {
-  bedAudible = false;
-  if (musicTimer) { clearTimeout(musicTimer); musicTimer = null; }
-  try { if (musicCtx) musicCtx.close(); } catch (e) {}
-  musicCtx = null; musicMaster = null; musicFilter = null;
+  // The Settings toggle's off switch (its name is unchanged
+  // from the pad's era): silence now, elements released; the
+  // persisted "off" keeps the bed off across relaunch, and a
+  // later toggle-on rebuilds the elements via bedEnsure.
+  bedNarration = false;
+  bedWanted = false;
+  bedGain = 0;
+  for (const el of bedEls) { try { if (el) { el.pause(); el.removeAttribute("src"); el.load(); } } catch (e) {} }
+  bedEls = [null, null];
+  bedLive = 0; bedFade = [1, 0];
+  if (bedTimer) { clearTimeout(bedTimer); bedTimer = null; }
 }
 
 /* Queue speech. Higher score = sooner. 900+ interrupts what's playing.
@@ -11347,15 +11366,14 @@ document.getElementById("tgl-music").addEventListener("click", () => {
   store.set("music", on ? "on" : "off");
   syncMusicToggle();
   if (on) {
-    // v3.9.42: resume immediately only if the presenter is already
-    // waiting — otherwise the bed returns at the next drain, never
-    // under speech.
-    if (presenter.idleActive) bedSetAudible(true);
+    // v3.9.70: resume at once, at whatever level the current
+    // state prices — the confirmation line below speaks at
+    // once, and its own doSpeak ducks the bed under it.
+    bedKick();
     queueSpeech("Background music on.", 999);
   } else {
-    // Off stops the bed immediately, even mid-idle, and the saved
-    // "off" keeps it off across relaunch.
-    bedSetAudible(false);
+    // Off stops the song immediately, and the saved "off"
+    // keeps it off across relaunch.
     stopMusic();
   }
 });
