@@ -960,8 +960,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.76";
-const WRT_VERSION_CODE = 134;
+const WRT_VERSION = "3.9.77";
+const WRT_VERSION_CODE = 135;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -9538,6 +9538,42 @@ function flushDeferredBootRenders() {
    (2,500 alerts — several times the heaviest day observed);
    each page keeps the same 15-second timeout discipline. */
 const ALERT_FEED_MAX_PAGES = 5;
+/* v3.9.77 (TV audit, fix (a)4): the boot voice-pack proof
+   waits for the first radar paint to settle. The first
+   poll used to wake the pack the moment it finished —
+   mid-drain, in the same seconds the renderer was
+   compositing its first radar frames, the heaviest
+   moment of the whole boot. Now the wake is armed at
+   the end of the first poll and fires when the paint
+   watch's own predicate (allRadarFramesPainted, the
+   same signal that closes the paint watch) says every
+   expected frame has painted — or at a 60-second
+   bound, whichever comes first, so a radar that never
+   paints can never hold the pack hostage either. The
+   gate is shared by every device, phone included: the
+   Dec 28 renderer deaths happened on the phone, the
+   cost is a few seconds more of the device-voice
+   opening that already happens by design, and one
+   wake path cannot drift into two behaviours. The
+   wake itself is unchanged: packPageReady along the
+   persisted health rails, exactly once per boot. */
+let bootPackProofArmed = false;
+function armBootPackProof() {
+  if (bootPackProofArmed) return;
+  bootPackProofArmed = true;
+  const bridge = (typeof LynxosTts !== "undefined" && LynxosTts && LynxosTts.packPageReady) ? LynxosTts : null;
+  if (!bridge) return;
+  const startedAt = Date.now();
+  const timer = setInterval(() => {
+    let painted = false;
+    try { painted = !!allRadarFramesPainted(); } catch (e) {}
+    if (painted || Date.now() - startedAt >= 60000) {
+      clearInterval(timer);
+      try { bridge.packPageReady(); } catch (e) {}
+    }
+  }, 500);
+}
+
 async function pollAlerts() {
   // v3.9.55 (item 1): the whole poll — the streamed page-1
   // processing, the full-feed merge, the baselines, the prune —
@@ -9682,8 +9718,13 @@ async function pollAlerts() {
   // every boot speaks with the device voice, whatever the
   // saved choice says — and the pack never again stands
   // between the user and a usable app.
+  // v3.9.77 (TV audit, fix (a)4): the wake no longer fires
+  // here, at the end of the first poll mid-drain — it is
+  // ARMED here and fires from armBootPackProof once the
+  // first radar paint has settled, so the proof's native
+  // work never competes with the boot's heaviest seconds.
   if (bootPoll) {
-    try { if (typeof LynxosTts !== "undefined" && LynxosTts.packPageReady) LynxosTts.packPageReady(); } catch (e) {}
+    try { armBootPackProof(); } catch (e) {}
   }
   // v3.9.55 (item 1): the poll's single read-state save lands
   // here, before the storm-report poll spends its own writes.
