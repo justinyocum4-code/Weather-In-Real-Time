@@ -960,8 +960,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.75";
-const WRT_VERSION_CODE = 133;
+const WRT_VERSION = "3.9.76";
+const WRT_VERSION_CODE = 134;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1505,6 +1505,15 @@ function expandSpokenTerms(text) {
     (m, name, suf, dot, off, full) => name + " Lane" + ftTrailingDot(dot, full, off, m));
   t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Ave|AVE)\b(\.)?/g,
     (m, name, suf, dot, off, full) => name + " Avenue" + ftTrailingDot(dot, full, off, m));
+  // v3.9.76 (number audit, Issue 1 rider): Blvd
+  // joins the family — the compass rule's suffix
+  // table knew the word, but the general pass did
+  // not, so "Frank Sottile Blvd" in a storm-report
+  // remark reached the voice raw and garbled.
+  // Same name guard, same trailing boundary, same
+  // dot discipline as Rd/Ln/Ave above.
+  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Blvd|BLVD)\b(\.)?/g,
+    (m, name, suf, dot, off, full) => name + " Boulevard" + ftTrailingDot(dot, full, off, m));
   t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Dr|DR)\b(\.)?/g, (m, name, suf, dot, off, full) => {
     const rest = full.slice(off + m.length);
     if (/^\s*[A-Z]/.test(rest)) return m;
@@ -1730,6 +1739,25 @@ function expandSpokenTerms(text) {
   // digits spaced there.
   t = t.replace(/\bSR\s*-?\s*(\d)/g, "State Route $1");
   t = t.replace(/\bCR\s*-?\s*(\d)/g, "County Road $1");
+  // v3.9.76 (number audit, Issue 2): state routes —
+  // "VA-651" reached expandStates as a bare state
+  // code glued to its number, and the state pass
+  // rewrote it to "Virginia-651", dash intact.
+  // Claimed HERE, before the state pass: a real
+  // state code, a dash, and 1-4 digits become
+  // "<State> Route <digits>". The guards are the
+  // shape itself — the code must be a state, the
+  // digits must be present ("CO-OP" cannot fire),
+  // and the prefixes the route rules already own
+  // (US, SR, CR, FM, RM — SR/CR are taken by the
+  // two rules above, FM/RM by the dash pass) are
+  // excluded by name. A genuine "NE-140" becomes
+  // "Nebraska Route 140", which is what it is.
+  t = t.replace(/\b([A-Z]{2})-(\d{1,4})\b/g, (m, code, num) => {
+    if (code === "US" || code === "SR" || code === "CR" || code === "FM" || code === "RM") return m;
+    const name = STATE_NAMES[code];
+    return name ? name + " Route " + num : m;
+  });
   return t;
 }
 
@@ -1801,6 +1829,40 @@ function normalizeSpokenUnits(text) {
     (m, a, b) => feetOf(a) + " to " + feetWording(feetOf(b)));
   t = t.replace(/(\d+(?:\.\d+)?)\s*(meters?|metres?)\b/gi,
     (m, a) => feetWording(feetOf(a)));
+  // v3.9.76 (number audit, Issue 2): the prime mark
+  // and the small metric units. The double-quote
+  // inch rules below have a single-quote twin that
+  // was never written: "6288'" (an elevation) and
+  // "3.05'" (a river stage) reached the voice with
+  // the unit unspoken — the number read fine and
+  // the word "feet" never arrived. The prime rule
+  // is digit-anchored (a possessive's apostrophe
+  // always follows a letter — "Wendy's" cannot
+  // fire) and fires only at a clause end or before
+  // the elevation/stage vocabulary the attested
+  // shapes carry, so a feet/inches height like
+  // 6'2" (a digit follows the prime) never moves.
+  t = t.replace(/(\d+(?:\.\d+)?)'(?=\s*(?:[.,;:!?\)\]]|$)|\s+(?:elevation|stage|crest|gauge|level|feet|MHHW)\b)/gi,
+    (m, a) => a + " feet");
+  // The small units: "90 m" aired as "ninety em",
+  // "90 min" as a pseudo-word — the numbers were
+  // proper and the units were letters. Digit-
+  // anchored on the left, word boundary on the
+  // right ("90 minutes" and "minimum" cannot
+  // fire; "90 mph" and "90 mb" fail the boundary
+  // on their second letter). These run AFTER the
+  // word-form meters block above on purpose: the
+  // spelled-out word converts to feet there, but
+  // the abbreviation expands to the word itself,
+  // per the audit — "90 m" says "90 meters".
+  t = t.replace(/(\d+(?:\.\d+)?)\s*cm\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " centimeter" : " centimeters"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*mm\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " millimeter" : " millimeters"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*min\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " minute" : " minutes"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*m\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " meter" : " meters"));
   // v3.9.68 (longform audit, workstream B): bare F after a
   // number is a temperature — "HIGH NEAR 85F", "LOWS 60 TO
   // 65 F" — and the engines read the raw letter as a grade
@@ -2031,6 +2093,20 @@ function ttsSpeak(text, score) {
   // boot-timing record (the boot section owns it; guarded so the
   // narration core never depends on it being present).
   try { noteBootSpeech(); } catch (e) {}
+  // v3.9.76 (number audit, Issue 3): the time pass
+  // runs FIRST at this boundary, before everything
+  // else — it used to be called only by the two
+  // announcement builders, so storm reports,
+  // discussions, and every other producer sent
+  // their colon times to the voice raw ("8:00"
+  // aired as "eight zero zero"). At the boundary
+  // every producer is covered at once, the same
+  // way the slash and dash passes were fixed in
+  // v3.9.73/74. The pass is idempotent over its
+  // own outputs, so the builders' own calls (and
+  // repeat-last re-speaks of normalized text) are
+  // unaffected. See fixSpokenTimes for the rules.
+  text = fixSpokenTimes(text);
   // v3.9.48 (audit Part E): marine/pressure units expand FIRST,
   // before the state expander can read an uppercase "NM" as
   // New Mexico; expandStates itself is now guarded inside
@@ -7014,6 +7090,32 @@ function extractStatementSummary(desc) {
    "three hundred". Normalize every spoken time into words a voice says right:
    "300 PM" -> "3 PM", "145 PM" -> "1:45 PM", "1200 PM" -> "noon",
    "3:00 PM" -> "3 PM", bare "3:00" -> "3 o'clock". */
+/* v3.9.76 (number audit, Issue 3): the time pass is
+   promoted to the speak boundary — ttsSpeak runs it
+   FIRST, before expandMarineUnits — because until now
+   only the two announcement builders called it, and
+   every other producer (storm reports, discussions,
+   traffic, check-ins) sent its colon times to the
+   voice raw, where her phonemizer parses ":00" as a
+   plain number: "8:00" aired as "eight zero zero",
+   "1000 PM" as "one thousand PM". The producer-side
+   calls stay; the pass is idempotent over its own
+   outputs ("8 PM", "8 o'clock", "9:45 AM", "noon",
+   "midnight" re-match none of its patterns), so the
+   alert path is unchanged. Two extensions ride
+   along, both from the audit's tables: a 24-hour
+   rule (the avalanche products' "15:00 PST" digit-
+   spelled at the boundary and became "15 o'clock"
+   on the alert path) and leading-zero discipline
+   (the hour is parsed as an integer everywhere, so
+   "07:00" can never air as "zero seven o'clock").
+   What is NOT touched, by the audit's proof: H:MM
+   with minutes 01-59 (bare or with meridiem) reads
+   as a time already, hour-only forms, and the Zulu
+   forms (00Z / 18Z carry no colon). A bare H:00 with
+   no meridiem and no zone becomes "H o'clock" —
+   the hour and nothing invented: no AM or PM is
+   guessed at when the text does not carry one. */
 function fixSpokenTimes(text) {
   if (!text) return text;
   text = text.replace(/\b(\d{3,4})\s*([AP])\.?\s*M\.?\b/gi, (m, digits, ap) => {
@@ -7025,8 +7127,38 @@ function fixSpokenTimes(text) {
     const h12 = ((h24 + 11) % 12) + 1;
     return mm === 0 ? h12 + " " + upper : h12 + ":" + String(mm).padStart(2, "0") + " " + upper;
   });
-  text = text.replace(/\b(\d{1,2}):00\s*([AP])\.?\s*M\.?\b/gi, (m, h, ap) => h + " " + ap.toUpperCase() + "M");
-  text = text.replace(/\b(\d{1,2}):00\b/g, (m, h) => h + " o'clock");
+  // The 24-hour forms with a zone code (the
+  // avalanche shape): the hour converts from its
+  // 24-hour value — information present in the
+  // text, not a guess — and the zone code stays
+  // attached for the terms pass to expand
+  // ("15:00 PST" -> "3 PM PST" -> "3 PM Pacific
+  // Time" through the full chain). The alternation
+  // is case-sensitive on purpose, mirroring the
+  // terms table (lowercase zone-shaped words are
+  // prose, not zones).
+  text = text.replace(/\b(\d{1,2}):00\s+(EST|EDT|CST|CDT|MST|MDT|PST|PDT|AKST|AKDT|HAST|HST|SST|CHST|ChST|AST|ADT|UTC)\b/g, (m, h, tz) => {
+    const h24 = parseInt(h, 10);
+    if (h24 > 23) return m;
+    const mer = h24 === 0 ? "12 AM" : h24 < 12 ? h24 + " AM" : h24 === 12 ? "12 PM" : (h24 - 12) + " PM";
+    return mer + " " + tz;
+  });
+  // The bare 24-hour forms: an hour of 13-23 (or
+  // 00) at :00 can only be a 24-hour clock time.
+  // 00:00 is midnight; 13:00-23:00 convert to PM.
+  // Hours 1-12 fall through to the bare rule below
+  // and become "o'clock" — no meridiem is invented
+  // for them. A meridiem right after the time
+  // keeps this rule out entirely (the meridiem
+  // rule below owns that shape).
+  text = text.replace(/\b(\d{1,2}):00\b(?!\s*[AP]\.?\s*M\.?\b)/g, (m, h) => {
+    const h24 = parseInt(h, 10);
+    if (h24 === 0) return "midnight";
+    if (h24 >= 13 && h24 <= 23) return (h24 - 12) + " PM";
+    return m;
+  });
+  text = text.replace(/\b(\d{1,2}):00\s*([AP])\.?\s*M\.?\b/gi, (m, h, ap) => parseInt(h, 10) + " " + ap.toUpperCase() + "M");
+  text = text.replace(/\b(\d{1,2}):00\b/g, (m, h) => parseInt(h, 10) + " o'clock");
   return text;
 }
 
@@ -11083,6 +11215,52 @@ function lsrGroupKey(p, className) {
   return String(p.county || "") + "|" + String(p.state || "") + "|" + className;
 }
 
+/* v3.9.76 (number audit, Issue 1): the storm-report
+   remark and source cleanups. The audit found the
+   product terminator riding raw into speech: the
+   alert path has stripped && / $$ as product
+   furniture since v3.9.72, but the LSR remark path
+   never got the same treatment, so a remark that
+   was exactly "&&" (45 percent of Public-sourced
+   reports in the audit's census) aired as a slurred
+   "and-and" tail right after the source line. The
+   strip is anchored to the remark's end or the
+   whole remark — a mid-text "&" (an "AT&T" shape)
+   is never touched. */
+function lsrRemarkClean(remark) {
+  const r = String(remark || "").trim();
+  if (r === "&&" || r === "$$") return "";
+  return r.replace(/\s+(?:&&|\$\$)$/, "").trim();
+}
+
+/* The spoken forms of the raw IEM source names the
+   fallback and group sentences speak verbatim
+   (number audit, Issue 1): the feed's own 16-char
+   truncation ("Department of Hig" aired as
+   "Department of Hake"), the names her voice
+   spells or garbles (CoCoRaHS, C-MAN Station), the
+   unexpanded tail ("Obs"), and the clumsy pair
+   (ASOS/AWOS). Keys are the exact feed strings,
+   matched whole-string after a trim — no substring
+   rule, so no other text can be caught, and a
+   near-miss name stays raw. The on-screen
+   "Reported by" text is display, not speech, and
+   keeps the raw string. */
+const LSR_SOURCE_SPOKEN = {
+  "Department of Hig": "the Department of Highways",
+  "CoCoRaHS": "Co Co Rahs",
+  "C-MAN Station": "a coastal marine station",
+  "Official NWS Obs": "an official National Weather Service observation",
+  "OFFICIAL NWS OBS": "an official National Weather Service observation",
+  "ASOS/AWOS": "an automated airport weather station",
+  "NWS Employee": "a National Weather Service employee"
+};
+function lsrSourceSpoken(source) {
+  const raw = String(source || "");
+  const hit = LSR_SOURCE_SPOKEN[raw.trim()];
+  return hit !== undefined ? hit : raw;
+}
+
 /* One member's line inside a combined reading: the type
    and magnitude, the place, the reported-at time, and the
    remark when there is one. */
@@ -11099,7 +11277,7 @@ function lsrGroupMemberLine(f) {
     if (vs) line += ", reported at " + vs;
   }
   line += ".";
-  const remark = String(p.remark || "").trim();
+  const remark = lsrRemarkClean(p.remark);
   if (remark) line += " " + remark + (/[.!?]$/.test(remark) ? "" : ".");
   return line;
 }
@@ -11129,7 +11307,7 @@ function composeLsrGroupText(members) {
     // as-is; the members above carry the reports.
     sourceSentence = classLines[0] + ".";
   } else {
-    const names = [...new Set(sorted.map(f => String((f.properties || {}).source || "a spotter")))];
+    const names = [...new Set(sorted.map(f => lsrSourceSpoken((f.properties || {}).source || "a spotter")))];
     sourceSentence = names.length === 1
       ? "These reports are from " + names[0] + "."
       : "These came in from " + names.slice(0, -1).join(", ") + " and " + names[names.length - 1] + ".";
@@ -11220,7 +11398,8 @@ function onNewStormReport(f) {
   const state = STATE_NAMES[String(p.state || "").toUpperCase()] || (p.state || "");
   const source = p.source || "a spotter";
   const mag = lsrMagText(p, type);
-  const remark = p.remark ? " " + p.remark : "";
+  const remarkClean = lsrRemarkClean(p.remark);
+  const remark = remarkClean ? " " + remarkClean : "";
   let text = "Storm report. " + type + mag +
     (citySpoken ? " over in " + citySpoken : "") +
     (county ? ", " + county + " " + lsrCountyUnit(p.state) : "") +
@@ -11258,7 +11437,7 @@ function onNewStormReport(f) {
       " miles " + compassDir(userLoc.lat, userLoc.lon, plat, plon) + " of you. ";
   }
   const srcLine = reportSourceLine(source);
-  text += srcLine ? srcLine + " this one." : "This one's from " + source + ".";
+  text += srcLine ? srcLine + " this one." : "This one's from " + lsrSourceSpoken(source) + ".";
   if (remark) text += remark;
   const reaction = reportReaction(type, p.magnitude || "");
   if (reaction) text += " " + reaction;
