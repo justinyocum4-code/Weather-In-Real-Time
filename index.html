@@ -960,8 +960,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.71";
-const WRT_VERSION_CODE = 129;
+const WRT_VERSION = "3.9.72";
+const WRT_VERSION_CODE = 130;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -2222,11 +2222,15 @@ const presenter = {
     let item = this.queue.shift();
     // Live edge (v3.9.28): a queued report whose alert has already left
     // the active feed — expired, cancelled, or superseded by an update
-    // issued under a new id — is dropped silently instead of being
-    // narrated stale. Only items carrying an alert id are checked;
+    // issued under a new id — is dropped instead of being
+    // narrated stale (v3.9.72: the skip is recorded in
+    // Reports; the drop itself is unchanged). Only items
+    // carrying an alert id are checked;
     // summaries, recaps and user-tapped reports always play.
     while (item && item.alertId && currentFeatures.length &&
            !currentFeatures.some(f => f.id === item.alertId)) {
+      const bp = item.bannerProps || {};
+      try { addReport("App: a queued report was skipped — the " + (bp.event ? bp.event.toLowerCase() : "weather alert") + (bp.areaDesc ? " for " + bp.areaDesc : "") + " is no longer in effect, so it was not read."); } catch (e) {}
       item = this.queue.shift();
     }
     // v3.9.36: the same live-edge rule for tornado signatures. A
@@ -2248,8 +2252,9 @@ const presenter = {
     // The check runs here, at the front of the queue — the last
     // responsible moment before the speak gate — and doSpeak
     // re-checks it after the gate, so an alert that expires
-    // DURING its flight is caught too. Silent, like every
-    // live-edge drop; the read state is settled through
+    // DURING its flight is caught too. The drop is silent
+    // in the air; since v3.9.72 it is recorded in Reports.
+    // The read state is settled through
     // noteNarrated so the tour never re-offers it. (alertExpired
     // lives with the alert read state, outside the legacy
     // narration extract; those worlds never carry alert ids, and
@@ -2258,6 +2263,8 @@ const presenter = {
            currentFeatures.length) {
       const feat = currentFeatures.find(f => f.id === item.alertId);
       if (!feat || !alertExpired(feat)) break;
+      const ep = feat.properties || {};
+      try { addReport("App: a queued report was skipped — the " + (ep.event ? ep.event.toLowerCase() : "weather alert") + (ep.areaDesc ? " for " + ep.areaDesc : "") + " expired before its turn came, so it was not read."); } catch (e) {}
       try { noteNarrated(feat); } catch (e) {}
       item = this.queue.shift();
     }
@@ -2282,12 +2289,17 @@ const presenter = {
       if (myEpoch !== this.epoch) return; // cleared mid-flight: stay silent
       // v3.9.46 (Fix 8): the true last moment — an alert that
       // expired while this item was gated/flying to it is not
-      // spoken after all. Silent: settle the read state and move
-      // on, exactly like the pump's queue-front check.
+      // spoken after all. Settle the read state, record the
+      // skip in Reports (v3.9.72), and move on, exactly like
+      // the pump's queue-front check.
       if (item.alertId && typeof alertExpired === "function") {
         try {
           const feat = currentFeatures.find(f => f.id === item.alertId);
-          if (feat && alertExpired(feat)) { noteNarrated(feat); this.next(); return; }
+          if (feat && alertExpired(feat)) {
+            const ep = feat.properties || {};
+            try { addReport("App: a queued report was skipped — the " + (ep.event ? ep.event.toLowerCase() : "weather alert") + (ep.areaDesc ? " for " + ep.areaDesc : "") + " expired before its turn came, so it was not read."); } catch (e) {}
+            noteNarrated(feat); this.next(); return;
+          }
         } catch (e) {}
       }
       // v3.9.70: the song bed ducks here, before this item's
@@ -6399,81 +6411,325 @@ function budgetAnnouncement(text, area) {
   return sentenceCut(text, 900, true);
 }
 
-function buildAnnouncement(p, f) {
+/* ============ Full-report composition (v3.9.72) ============
+   Justin's call, on the full-report audit's measurements:
+   automatic narration used to air a composed summary —
+   a median 19% of the alert body, the instruction never —
+   so now the announcement IS the report. Composition:
+   the composed head (opener + event + the full formatArea
+   + the expiry, plus the issuing office), then the FULL
+   cleaned description, then the FULL instruction, then
+   stormDetail and the branch's rotating safety closer as
+   sign-off. The 900-char budgetAnnouncement cap no longer
+   applies to alerts (the function survives below as a
+   utility; nothing routes alert text through it).
+
+   Only three excisions are made from the body, exactly as
+   audited: (1) the lead paragraph that restates the head
+   (the "...The National Weather Service in X has issued a
+   ... Warning for..." paragraph — its one unique fact, the
+   office, is named in the head instead); (2) a WHERE bullet
+   ONLY when it purely repeats the areas the head already
+   named (a river reach or landmark WHERE is content and is
+   kept — doubt means keep); (3) product furniture: the $$
+   and && terminators, LAT...LON and TIME...MOT...LOC lines,
+   bare URLs and pointer stubs. Nothing else is cut,
+   summarized, or reworded; bullet headers drop as labels
+   and their sentences flow as prose, the way the SPC
+   discussions (which always read whole) are cleaned.
+
+   The extractor helpers that fed the old summary
+   (extractTowns / extractImpact / extractHazards /
+   extractRainRate / extractRoadImpacts /
+   extractStatementSummary) retire from this path —
+   everything they pulled is in the prose now. They remain
+   for their other live paths (extractKeyDetail still feeds
+   the short form below). */
+
+/* The alert body, parsed into speakable segments: the lead
+   block(s) before the first bullet (key ""), then one
+   segment per * HEADER... bullet (key = the header label).
+   Furniture lines are cut first; URLs are stripped wherever
+   they appear; hard line breaks are unwrapped. The headers
+   survive as keys so the group diff can compare bullets;
+   the spoken join drops the labels. */
+function alertBodySegments(raw) {
+  let s = String(raw || "").replace(/\r\n?/g, "\n");
+  s = s.replace(/https?:\/\/\S+/gi, " ").replace(/\bwww\.\S+/gi, " ");
+  s = s.split("\n").filter((line) => {
+    const t = line.trim();
+    if (t === "-" || t === "$$" || t === "&&") return false;
+    if (/^LAT\.\.\.LON/i.test(t) || /^TIME\.\.\.MOT\.\.\.LOC/i.test(t)) return false;
+    return true; // blank lines survive: they are the block breaks
+  }).join("\n");
+  const segs = [];
+  for (const block of s.split(/\n\s*\n/)) {
+    let b = block.replace(/\s*\n\s*/g, " ").replace(/\s+/g, " ").trim();
+    if (!b) continue;
+    let key = "";
+    const hm = b.match(/^\*\s*([A-Z][A-Z0-9 /&'()-]{1,44}?)\.\.\.\s*/);
+    if (hm) { key = hm[1].trim().toUpperCase(); b = b.slice(hm[0].length); }
+    else if (b.startsWith("* ")) b = b.slice(2);
+    b = b.replace(/\*/g, "").trim();
+    // The instruction's PRECAUTIONARY/PREPAREDNESS ACTIONS
+    // header is a label, not content — strip it as a prefix,
+    // or key the segment empty when it stands alone.
+    if (/^PRECAUTIONARY\/PREPAREDNESS ACTIONS\.\.\./i.test(b)) {
+      const rest = b.replace(/^PRECAUTIONARY\/PREPAREDNESS ACTIONS\.\.\.\s*/i, "").trim();
+      if (!rest) { segs.push({ key: "PRECAUTIONARY/PREPAREDNESS ACTIONS", text: "" }); continue; }
+      b = rest;
+    }
+    // Dash sub-bullets (the ADDITIONAL DETAILS lists) lose
+    // their markers; their sentences flow as prose.
+    b = b.replace(/^-\s+/, "").replace(/\s+-\s+/g, ". ").replace(/\s+-\s*$/, "").trim();
+    // A pointer stub whose only content was a URL ("Additional
+    // information is available at ...") is furniture.
+    if (/^(additional information is available at|please see|for (more|the latest) information,? (see|visit|go to))\.?$/i.test(b)) continue;
+    segs.push({ key, text: b });
+  }
+  return segs;
+}
+
+/* Join segment texts as spoken prose: every segment ends at
+   a sentence boundary, and the NWS leader ellipses collapse
+   to a comma pause, the parseMdFull discipline the
+   discussions already read with. */
+function spokenSegmentsJoin(texts) {
+  const parts = [];
+  for (const t0 of texts) {
+    let t = String(t0 || "").trim();
+    if (!t) continue;
+    if (!/[.!?…]$/.test(t)) t += ".";
+    parts.push(t);
+  }
+  if (!parts.length) return "";
+  let s = parts.join(" ");
+  s = s.replace(/\.\.\.+/g, ", ");
+  s = s.replace(/\s+([,.;!?])/g, "$1").replace(/,\s*,/g, ", ").replace(/\.\s*\.(?=\s|$)/g, ".");
+  s = s.replace(/^\s*,\s*/, "").replace(/\s+/g, " ").trim();
+  return s;
+}
+
+/* Excision 1's test: is this lead paragraph the issued-by
+   restatement of the head? It must name the National
+   Weather Service AND an issuance verb — an overview
+   paragraph that merely starts the product (the Reno
+   blizzard's atmospheric-rivers lead) is content and is
+   kept. Doubt means keep. */
+function isIssuedByLead(text) {
+  const t = String(text || "").replace(/^\.+\s*/, "");
+  if (!/national weather service/i.test(t)) return false;
+  return /\b(has issued|issued|has extended|extends|has continued|continues|has upgraded|upgraded)\b/i.test(t);
+}
+
+/* Excision 2's test: a WHERE bullet is excised ONLY when
+   every content word in it already appears in the area
+   names the head speaks (or is a filler/direction word).
+   "Greater Lake Tahoe Area" against that same area list is
+   a pure repeat; "Santa Fe River at Three Rivers Estates"
+   against county names is not, and is kept. */
+const WHERE_FILLER = { PORTIONS: 1, PORTION: 1, OF: 1, AND: 1, THE: 1, IN: 1, AT: 1, ON: 1, FOR: 1, TO: 1,
+  INCLUDING: 1, INCLUDES: 1, COUNTY: 1, COUNTIES: 1, PARISH: 1, PARISHES: 1, BOROUGH: 1, BOROUGHS: 1,
+  AREA: 1, AREAS: 1, ZONE: 1, ZONES: 1, CITY: 1, NORTH: 1, SOUTH: 1, EAST: 1, WEST: 1, CENTRAL: 1,
+  NORTHEAST: 1, NORTHWEST: 1, SOUTHEAST: 1, SOUTHWEST: 1, NORTHERN: 1, SOUTHERN: 1, EASTERN: 1,
+  WESTERN: 1, UPPER: 1, LOWER: 1, NEAR: 1, ALONG: 1 };
+function whereIsPureAreaRepeat(whereText, p) {
+  const areaTokens = {};
+  const addTokens = (s) => {
+    String(s || "").toUpperCase().replace(/[^A-Z0-9 ]/g, " ").split(/\s+/).forEach(w => { if (w) areaTokens[w] = 1; });
+  };
+  for (const part of alertAreaParts(p || {})) {
+    addTokens(part.replace(/,.*$/, ""));
+    const st = formatAreaStateCode({ areaDesc: part, headline: (p && p.headline) || "", geocode: p && p.geocode });
+    if (st && STATE_NAMES[st]) addTokens(STATE_NAMES[st]);
+  }
+  const words = String(whereText || "").toUpperCase().replace(/[^A-Z0-9 ]/g, " ").split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  return words.every(w => areaTokens[w] || WHERE_FILLER[w]);
+}
+
+/* The spoken body: the full cleaned description with only
+   the audited excisions. areaP, when given (the group
+   path), is the properties object whose areas the head
+   names — the union — for the WHERE test. */
+function alertBodyText(p, areaP) {
+  const segs = alertBodySegments(p && p.description);
+  const out = [];
+  segs.forEach((seg, i) => {
+    if (!seg.text) return;
+    if (i === 0 && !seg.key && isIssuedByLead(seg.text)) return;
+    if (seg.key === "WHERE" && whereIsPureAreaRepeat(seg.text, areaP || p)) return;
+    out.push(seg.text);
+  });
+  return spokenSegmentsJoin(out);
+}
+
+/* The spoken instruction: the full PRECAUTIONARY text with
+   its label stripped — the safety actions the summary
+   never aired at all. */
+function alertInstructionText(p) {
+  const segs = alertBodySegments(p && p.instruction);
+  return spokenSegmentsJoin(segs.map(s => s.text));
+}
+
+/* The issuing office for the head: senderName minus the
+   "NWS" prefix, minus a trailing state code when the name
+   is a plain city+state pair ("NWS Reno NV" -> "Reno" —
+   the areas name the states). A slashed name (Baltimore
+   MD/Washington DC) is kept whole. */
+function alertOfficePhrase(p) {
+  const sn = String((p && p.senderName) || "").replace(/^NWS\s+/i, "").trim();
+  if (!sn) return "";
+  let office = sn;
+  if (!office.includes("/")) {
+    const m = office.match(/^(.+?)\s+([A-Z]{2})$/);
+    if (m && STATE_NAMES[m[2]]) office = m[1];
+  }
+  return "From the National Weather Service in " + office + ".";
+}
+
+/* The composed head: the standing branch templates, with
+   their body extractors retired (their content is in the
+   prose now), plus the office sentence. */
+function buildAlertHead(p, f) {
   const event = p.event || "Weather alert";
   const ev = event.toLowerCase();
   const area = formatArea(p);
   const exp = expiresSpoken(p);
-  const desc = p.description || "";
-  let text = "";
-
+  let head = "";
   if (/tornado warning/i.test(ev)) {
-    // Location -> threat -> storm detail (position, motion, cities in path) -> towns -> action.
-    text = (area ? area + ": " : "") + "tornado warning" + (exp ? " " + exp + "." : ".");
-    const towns = extractTowns(desc);
-    const threat = tornadoThreat(p);
-    text += " Radar's tracking " + threat + ".";
-    const detail = stormDetail(desc, f);
-    if (detail) text += " " + detail;
-    if (towns) text += " In the path: " + towns + ".";
-    const impact = extractImpact(desc);
-    if (impact) text += " " + impact;
-    text += " " + nextTornadoSafety();
+    // Location -> threat. (Position/motion, towns, impacts:
+    // stormDetail signs off and the body carries the rest.)
+    head = (area ? area + ": " : "") + "tornado warning" + (exp ? " " + exp + "." : ".");
+    head += " Radar's tracking " + tornadoThreat(p) + ".";
+  } else if (/severe thunderstorm warning/i.test(ev)) {
+    head = svrHook(area || "the warned area") + " " +
+      "Severe thunderstorm warning" + (exp ? " runs " + exp : "") +
+      (area ? " for " + area : "") + ".";
+  } else if (/flash flood warning/i.test(ev)) {
+    head = "Flash flooding: a flash flood warning is in effect" +
+      (area ? " for " + area : "") + (exp ? " " + exp : "") + ".";
+  } else if (/tornado watch/i.test(ev)) {
+    head = "Tornado watch" + (area ? " for " + area : "") + (exp ? " " + exp : "") + ".";
+  } else if (/severe thunderstorm watch/i.test(ev)) {
+    head = "Severe thunderstorm watch" + (area ? " for " + area : "") + (exp ? " " + exp : "") + ".";
+  } else if (/special weather statement/i.test(ev)) {
+    head = nextOpener() + " special weather statement" + (area ? ", covering " + area : "") +
+      (exp ? ", " + exp : "") + ".";
+  } else if (/local area emergency|civil emergency|civil danger|law enforcement|evacuation|shelter in place|radiological|nuclear|911 telephone|child abduction/i.test(ev)) {
+    // Non-weather emergencies: the description IS the
+    // message, and it now follows in full.
+    head = nextOpener() + " " + event + (area ? ", covering " + area : "") +
+      (exp ? ", " + exp : "") + ".";
+  } else {
+    head = nextOpener() + " " + ev + (area ? ", covering " + area : "") +
+      (exp ? ", " + exp : "") + ".";
+  }
+  const office = alertOfficePhrase(p);
+  if (office) head += " " + office;
+  return head;
+}
+
+/* The sign-off: stormDetail (position, motion, distance —
+   computed from the body, still the projection layer's own
+   sentence) and the branch's rotating safety closer, in
+   the order the audit set: detail first, closer last. The
+   watch flavor lines move here from the old heads — they
+   were always closers. */
+function buildAlertTail(p, f) {
+  const ev = (p.event || "").toLowerCase();
+  const desc = p.description || "";
+  const parts = [];
+  const detail = stormDetail(desc, f);
+  if (detail) parts.push(detail);
+  if (/tornado warning/i.test(ev)) {
+    parts.push(nextTornadoSafety());
     if (/mobile/i.test(desc) || Math.random() < 0.4) {
-      text += " Mobile homes aren't safe — get to sturdier shelter immediately.";
+      parts.push("Mobile homes aren't safe — get to sturdier shelter immediately.");
     }
   } else if (/severe thunderstorm warning/i.test(ev)) {
-    // Impact hook -> warning + expiration + counties -> storm detail/hazards -> action.
-    text = svrHook(area || "the warned area") + " ";
-    text += "Severe thunderstorm warning" + (exp ? " runs " + exp : "") +
-            (area ? " for " + area : "") + ".";
-    const detail = stormDetail(desc, f);
-    if (detail) text += " " + detail;
-    const haz = extractHazards(desc);
-    if (haz) text += " " + haz;
-    text += " Get inside now.";
+    parts.push("Get inside now.");
   } else if (/flash flood warning/i.test(ev)) {
-    text = "Flash flooding: a flash flood warning is in effect" +
-           (area ? " for " + area : "") + (exp ? " " + exp : "") + ".";
-    const rate = extractRainRate(desc);
-    if (rate) text += " " + rate + ".";
-    if (Math.random() < 0.5) text += " " + nextFloodSafety();
+    if (Math.random() < 0.5) parts.push(nextFloodSafety());
   } else if (/tornado watch/i.test(ev)) {
-    text = "Tornado watch" + (area ? " for " + area : "") + (exp ? " " + exp : "") +
-           ". Conditions are favorable for tornadoes, folks. Keep an eye up and know where you'll shelter.";
+    parts.push("Conditions are favorable for tornadoes, folks. Keep an eye up and know where you'll shelter.");
   } else if (/severe thunderstorm watch/i.test(ev)) {
-    text = "Severe thunderstorm watch" + (area ? " for " + area : "") + (exp ? " " + exp : "") +
-           ". Storms are firing up nearby. Keep an eye up, y'all.";
-  } else if (/special weather statement/i.test(ev)) {
-    // Read what the statement actually says — not just the county and state.
-    text = nextOpener() + " special weather statement" + (area ? ", covering " + area : "") +
-           (exp ? ", " + exp : "") + ".";
-    const summary = extractStatementSummary(desc);
-    if (summary) text += " " + summary;
-  } else if (/local area emergency|civil emergency|civil danger|law enforcement|evacuation|shelter in place|radiological|nuclear|911 telephone|child abduction/i.test(ev)) {
-    // Non-weather emergencies (AMBER alerts, evacuations, civil emergencies):
-    // the description IS the message — read what the emergency actually is,
-    // not just the alert type and county.
-    text = nextOpener() + " " + event + (area ? ", covering " + area : "") +
-           (exp ? ", " + exp : "") + ".";
-    const emSummary = extractStatementSummary(desc);
-    if (emSummary) {
-      text += " " + emSummary;
-    } else {
-      const clean = desc.replace(/\s+/g, " ").replace(/\*\s*/g, "").trim().replace(/[.\s]+$/, "");
-      if (clean) text += " " + sentenceCut(clean, 900);
-    }
-  } else {
-    // Everything else: conversational but structured.
-    text = nextOpener() + " " + event.toLowerCase() + (area ? ", covering " + area : "") +
-           (exp ? ", " + exp : "") + ".";
-    const detail = stormDetail(desc, f);
-    if (detail) text += " " + detail;
-    const impacts = extractRoadImpacts(desc);
-    if (impacts) text += " They're reporting " + impacts;
+    parts.push("Storms are firing up nearby. Keep an eye up, y'all.");
   }
-  if (text.length > 900) text = budgetAnnouncement(text, area);
-  return fixSpokenTimes(text);
+  return parts.join(" ");
+}
+
+/* What one group segment says that the base segment does
+   not: its bullets whose wording differs from the base's
+   bullet of the same header (or that the base lacks), its
+   lead paragraphs that differ by position, and its
+   instruction when that differs too. Shared wording is
+   never re-read; the WHERE bullet obeys the same
+   pure-repeat rule against the segment's OWN areas.
+   Comparison rides alertDescCompatKey, the grouping
+   layer's own normalization. */
+function alertDifferingText(baseP, otherP) {
+  const norm = (t) => alertDescCompatKey(t);
+  const baseSegs = alertBodySegments(baseP && baseP.description);
+  const otherSegs = alertBodySegments(otherP && otherP.description);
+  const baseByKey = {};
+  const baseLeads = [];
+  for (const s of baseSegs) {
+    if (s.key) { if (!(s.key in baseByKey)) baseByKey[s.key] = s.text; }
+    else baseLeads.push(s.text);
+  }
+  const out = [];
+  let leadIdx = 0;
+  for (const s of otherSegs) {
+    if (!s.text) continue;
+    if (!s.key) {
+      const bt = baseLeads[leadIdx++];
+      if (bt !== undefined && norm(bt) === norm(s.text)) continue;
+      if (isIssuedByLead(s.text)) continue;
+      out.push(s.text);
+    } else if (s.key === "WHERE") {
+      if (whereIsPureAreaRepeat(s.text, otherP)) continue;
+      if (baseByKey.WHERE !== undefined && norm(baseByKey.WHERE) === norm(s.text)) continue;
+      out.push(s.text);
+    } else {
+      if (baseByKey[s.key] !== undefined && norm(baseByKey[s.key]) === norm(s.text)) continue;
+      out.push(s.text);
+    }
+  }
+  const body = spokenSegmentsJoin(out);
+  const oi = alertInstructionText(otherP);
+  const bi = alertInstructionText(baseP);
+  const instr = oi && norm(oi) !== norm(bi) ? oi : "";
+  return [body, instr].filter(Boolean).join(" ");
+}
+
+/* The full report. With groupMembers (the grouping layer's
+   form), p/f are the merged union properties/feature and
+   each segment after the first contributes only its
+   differing bullets under a "For <areas>:" leader — one
+   announcement, no unique content dropped, no shared
+   content re-read. */
+function buildAnnouncement(p, f, groupMembers) {
+  const parts = [buildAlertHead(p, f), alertBodyText(p), alertInstructionText(p)];
+  if (Array.isArray(groupMembers) && groupMembers.length > 1) {
+    const bp = (groupMembers[0] && groupMembers[0].properties) || {};
+    for (let i = 1; i < groupMembers.length; i++) {
+      const mp = (groupMembers[i] && groupMembers[i].properties) || {};
+      const diff = alertDifferingText(bp, mp);
+      if (diff) parts.push("For " + formatArea(mp) + ": " + diff);
+    }
+  }
+  parts.push(buildAlertTail(p, f));
+  return fixSpokenTimes(parts.filter(Boolean).join(" "));
+}
+
+/* The Details follow-up text: the same cleaned full body +
+   instruction the announcement path builds — the old raw
+   900-char slice of the unprocessed product is gone. The
+   head is not repeated: the same tap just read the full
+   announcement, head included. */
+function alertDetailsText(p) {
+  return [alertBodyText(p || {}), alertInstructionText(p || {})].filter(Boolean).join(" ");
 }
 
 /* Condensed re-read (v3.9.26): when an alert that was already narrated in
@@ -7876,7 +8132,8 @@ function fingerprintCentroid(f) {
    (spoken via formatArea), expires || ends as the SINGLE
    spoken value (expiresSpoken prefers expires — hashing both
    separately flipped on ends-only moves that change nothing
-   spoken), description (every extractor reads it),
+   spoken), description (read in full since v3.9.72; every
+   extractor read it before that),
    parameters.tornadoDetection[0] (tornadoThreat's spoken
    "confirmed tornado" line — the rest of the parameters object
    is never read by any template), the UGC zone codes (they
@@ -7884,8 +8141,13 @@ function fingerprintCentroid(f) {
    coarsened centroid above. Deliberately EXCLUDED — never
    spoken by any template: the id (it is a record KEY, not
    content), the full headline, severity (ordering and the list
-   dot only), instruction (read only by the user-tapped Details
-   path, never by an announcement), the rest of parameters,
+   dot only), instruction (spoken by the full announcement
+   since v3.9.72 — still EXCLUDED here by the standing rule:
+   the seal and the fingerprints are unchanged this round,
+   so an instruction-only change does not by itself
+   re-trigger a reading; in practice the instruction moves
+   with the description, which IS hashed), the rest of
+   parameters,
    sent, effective, messageType, references, sender, status,
    urgency/certainty. */
 function alertFingerprint(f) {
@@ -8205,7 +8467,13 @@ function alertChangeDiffs(p, snap) {
    REVISIT — "Coming back to the <event> for <area>. <what
    changed>. <the condensed update form, bare>". With no
    previous snapshot (a legacy record) it is exactly the plain
-   update form of v3.9.42–v3.9.49, no diff invented. */
+   update form of v3.9.42–v3.9.49, no diff invented.
+   v3.9.72: when the change moved the BODY (the snapshot's
+   description hash differs), the tail is the FULL new body
+   and instruction instead of the condensed form — the seal
+   bounds the re-read to exactly once per change. Updates
+   that moved only the expiry, the area, or the detection
+   keep the condensed tail, as before. */
 function buildChangedAnnouncement(f, prevSnap) {
   const p = (f && f.properties) || {};
   if (!prevSnap) return buildShortAnnouncement(p);
@@ -8214,7 +8482,16 @@ function buildChangedAnnouncement(f, prevSnap) {
     (area ? " for " + area : "") + ".";
   const diffs = alertChangeDiffs(p, prevSnap);
   text += " " + (diffs.length ? diffs.join(" ") : "It has been updated.");
-  text += " " + buildShortAnnouncement(p, true);
+  if (fnvHash(p.description || "") !== prevSnap.dh) {
+    const body = alertBodyText(p);
+    if (body) text += " " + body;
+    const instr = alertInstructionText(p);
+    if (instr) text += " " + instr;
+    const detail = stormDetail(p.description || "", f);
+    if (detail) text += " " + detail;
+  } else {
+    text += " " + buildShortAnnouncement(p, true);
+  }
   return text;
 }
 
@@ -10210,27 +10487,15 @@ function onNewStormReport(f) {
   // defect through the back door.
   const roadLine = reportRoadLine(type, p.remark || "", citySpoken);
   if (roadLine) text += " " + roadLine;
-  // v3.9.48 (audit B.3/F.5): was a raw slice(0, 450) + "." —
-  // proven to cut MID-WORD ("...power l."). sentenceCut ends
-  // the report at a sentence or clause boundary instead.
-  // v3.9.50 (audit fix 8): minimum-keep floor. sentenceCut's
-  // sentence branch can keep as little as its ~20-char floor
-  // when a long report's first sentence ends early — a ~560-
-  // char report aired at 187, its whole remark discarded. When
-  // the keep is under half the budget, re-cut at the last clause
-  // boundary inside the budget (through the number-completeness
-  // rule), so the report keeps a floor share of itself and
-  // still ends at a boundary.
-  if (text.length > 450) {
-    const fullText = text;
-    text = sentenceCut(text, 450);
-    if (text.length < 225) {
-      const zone = fullText.slice(0, 450);
-      const clause = Math.max(zone.lastIndexOf(", "), zone.lastIndexOf("; "));
-      if (clause > 225) text = numberCompleteCut(zone.slice(0, clause), fullText, false);
-    }
-    if (!/[.!?]$/.test(text)) text += ".";
-  }
+  // v3.9.72: the 450-char cap is GONE — a long remark reads
+  // in full, the same every-word rule the alerts now follow.
+  // (The cap's history: a raw slice(0, 450) through v3.9.47,
+  // a boundary-respecting sentenceCut in v3.9.48, a
+  // minimum-keep floor in v3.9.50 — all in service of a cut
+  // that no longer happens.) Only the cap's terminal-period
+  // guarantee survives, at the cap's old scope: a report
+  // over the old budget still ends at a period.
+  if (text.length > 450 && !/[.!?]$/.test(text)) text += ".";
   // The presenter flies the radar to the report first, then tells the story.
   // v3.9.35: storm reports carry a banner payload too, in the
   // shape formatArea reads (an event name plus a
@@ -10352,9 +10617,14 @@ function processAlerts(features) {
    exactly as if it had been read alone. Segments group by
    (event, office, sent-minute, expires); a group announces
    once over the UNION of its areas, from the first
-   segment's description — and only when the siblings'
-   descriptions agree once the WHERE bullet (the one part
-   that legitimately differs) is set aside. A segment that
+   segment's description. Through v3.9.71 that held only
+   when the siblings' descriptions agreed once the WHERE
+   bullet was set aside; differing siblings read solo.
+   v3.9.72: the group announces once either way — agreeing
+   siblings share the one full body, and each differing
+   sibling adds only its own differing bullets under a
+   "For <areas>:" leader, so nothing unique is dropped
+   and nothing shared is re-read. A segment that
    arrives after its group aired gets only the short "now
    also covers" form, never a second full reading.
    Emergencies and changed alerts never group: they take
@@ -10372,11 +10642,12 @@ function alertAreaParts(p) {
   return String(p.areaDesc || "").split(";").map(x => x.trim()).filter(Boolean);
 }
 
-/* The description with its WHERE bullet removed — the one
-   part that legitimately differs between segments of the
-   same warning. Siblings merge only when what remains is
-   identical: same wording, same hazards, same actions.
-   Anything else is a different message and reads alone. */
+/* The description with its WHERE bullet removed and the
+   text normalized — the grouping layer's comparison form.
+   Through v3.9.71 it gated the merge (siblings announced
+   together only when their keys matched); since v3.9.72
+   the group announces once either way, and this remains
+   the normalization the per-bullet diff compares with. */
 function alertDescCompatKey(desc) {
   let d = String(desc || "");
   const m = d.match(/\*\s*WHERE\.{0,3}\s*/i);
@@ -10400,10 +10671,12 @@ function alertIsEmergency(p) {
 }
 
 /* One announcement for a whole group: every member
-   narrated, the areas unioned, the first segment's
-   description carrying the wording. Mirrors onNewAlert's
-   bookkeeping (narration before the quiet-hours rule) and
-   its framing (whyThisAirs + buildAnnouncement). */
+   narrated, the areas unioned, the first segment's full
+   report carrying the wording, plus each differing
+   segment's own bullets under its area leader (v3.9.72).
+   Mirrors onNewAlert's bookkeeping (narration before the
+   quiet-hours rule) and its framing (whyThisAirs +
+   buildAnnouncement in its group form). */
 function announceAlertGroup(members, key) {
   for (const f of members) { tourSpokenIds.add(f.id); noteNarrated(f); }
   const areas = new Set();
@@ -10422,7 +10695,7 @@ function announceAlertGroup(members, key) {
   const mergedP = Object.assign({}, fp, { areaDesc: [...areas].join("; "), geocode: { UGC: ugc } });
   const mergedF = { id: first.id, properties: mergedP, geometry: first.geometry };
   const why = whyThisAirs(fp);
-  const text = (why ? why + " " : "") + buildAnnouncement(mergedP, mergedF);
+  const text = (why ? why + " " : "") + buildAnnouncement(mergedP, mergedF, members);
   queueSpeech(text, score, alertMove(first, 8), first.id, mergedP);
 }
 
@@ -10489,12 +10762,13 @@ function dispatchNewAlerts(newOnes) {
     if (a.late) { if (announceLateSegments(a.late, a.key, a.aired)) announced++; continue; }
     const members = a.group;
     if (members.length >= 2) {
-      const ck = alertDescCompatKey((members[0].properties || {}).description);
-      if (members.every(f => alertDescCompatKey((f.properties || {}).description) === ck)) {
-        announceAlertGroup(members, a.key);
-        announced++;
-        continue;
-      }
+      // v3.9.72: agreeing or differing, the group announces
+      // ONCE (buildAnnouncement's group form reconciles the
+      // bodies). Through v3.9.71 only agreeing siblings
+      // merged; differing ones fell back to solo reads.
+      announceAlertGroup(members, a.key);
+      announced++;
+      continue;
     }
     for (const f of members) {
       if (announced >= 5) break;
@@ -10595,9 +10869,8 @@ function renderAlertsList() {
       "<small>" + escapeHtml(p.headline || "") + "</small>";
     b.addEventListener("click", () => {
       presenter.urgent(buildAnnouncement(p, f), alertMove(f, 8), f.id, p);
-      const desc = p.description || "";
-      const instr = p.instruction || "";
-      if (desc || instr) queueSpeech("Details. " + (desc + " " + instr).slice(0, 900), 998);
+      const details = alertDetailsText(p);
+      if (details) queueSpeech("Details. " + details, 998);
       document.getElementById("alerts-panel").hidden = true;
     });
     list.appendChild(b);
@@ -10614,9 +10887,8 @@ function escapeHtml(s) {
 function speakAlertItem(f) {
   const p = f.properties || {};
   presenter.urgent(buildAnnouncement(p, f), alertMove(f, 8), f.id, p);
-  const desc = p.description || "";
-  const instr = p.instruction || "";
-  if (desc || instr) queueSpeech("Details. " + (desc + " " + instr).slice(0, 900), 998);
+  const details = alertDetailsText(p);
+  if (details) queueSpeech("Details. " + details, 998);
   showPanel(null);
 }
 function nationalAlertButton(f) {
