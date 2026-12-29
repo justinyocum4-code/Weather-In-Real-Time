@@ -719,6 +719,27 @@ jobs:
                   final String text;
                   final int score;
                   final PackState pack;
+                  // v3.9.77: this piece's own generation
+                  // number, handed out by the class counter
+                  // below when the piece is created. It names
+                  // the piece's audio file in
+                  // packGenerateAndPlay (piece-<pid>-<seq>.pcm):
+                  // the pid separates app restarts, and the seq
+                  // separates every piece from every other —
+                  // successive pieces of one item, an item
+                  // restarted after a wedge (a fresh PackLive,
+                  // so a fresh seq), and a piece abandoned
+                  // mid-generation whose file the voice process
+                  // may still be writing while its successor
+                  // already generates into a file of its own.
+                  // The other names in the same directory
+                  // cannot collide with it: the proof writes
+                  // proof-<pack>.pcm, the look-ahead writes
+                  // prep-<n>.pcm (numbered by packPrepareSeq),
+                  // and VoiceService never names a file at
+                  // all — it writes the path it is handed.
+                  final int seq;
+                  private static final java.util.concurrent.atomic.AtomicInteger NEXT_SEQ = new java.util.concurrent.atomic.AtomicInteger(0);
                   // v3.9.69: the presenter item this piece belongs
                   // to, and whether she had already spoken an
                   // earlier piece of that item when this piece was
@@ -741,6 +762,7 @@ jobs:
                       this.pack = pack;
                       this.itemKey = itemKey;
                       this.committed = committed;
+                      this.seq = NEXT_SEQ.incrementAndGet();
                   }
               }
               /* v3.9.69: one generation attempt's outcome, carried
