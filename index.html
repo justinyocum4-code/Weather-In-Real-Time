@@ -720,12 +720,6 @@ svg.leaflet-image-layer.leaflet-interactive path {
     0%, 100% { transform: scale(1); }
     50% { transform: scale(1.35); }
   }
-  /* Top threat banner — like YallBot's stream title */
-  #threat-banner { position: absolute; top: 58px; left: 12px; right: 12px; z-index: 10;
-    background: linear-gradient(90deg, rgba(120,0,0,.92), rgba(200,20,20,.92), rgba(120,0,0,.92));
-    color: #fff; border-radius: 10px; padding: 10px 14px; font-weight: bold;
-    font-size: 17px; display: none; text-shadow: 0 0 8px rgba(255,255,255,.6);
-    border: 1px solid rgba(255,120,120,.7); }
   /* Top status bar */
   #top-bar { position: absolute; top: 0; left: 0; right: 0; z-index: 10;
     background: rgba(0,0,0,.82); border-bottom: 2px solid var(--gold);
@@ -800,7 +794,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
   body.tv-mode #top-bar h1 { font-size: 30px; }
   /* v3.9.44 (L9): the tv top padding grows to 20px for the overscan
      safe margin and the bottom shrinks to 12px, so the bar stays
-     exactly 92px tall and the banner anchor below (104px) clears it. */
+     exactly 92px tall. (The banner anchor this once cleared is
+     gone with the banner in v3.9.71; the bar itself is unchanged.) */
   body.tv-mode #top-bar { font-size: 22px; padding: 20px 16px 12px; }
   body.tv-mode #btn-settings { font-size: 22px; padding: 14px 22px; min-height: 60px; }
   body.tv-mode #btn-reports-top { font-size: 22px; padding: 14px 22px; min-height: 60px; }
@@ -813,10 +808,9 @@ svg.leaflet-image-layer.leaflet-interactive path {
   body.tv-mode #side-drawer h2 { font-size: 32px; }
   body.tv-mode #side-drawer button.menu-item { font-size: 24px; padding: 22px; min-height: 84px; }
   /* v3.9.44 TV layout pass (audit §6, L1–L11): the elements tv-mode
-     used to forget — the threat banner above all. Every rule here
+     used to forget. Every rule here
      lives under body.tv-mode; the phone layout below the trigger is
      untouched, and #radar-map is deliberately never resized (§7). */
-  body.tv-mode #threat-banner { font-size: 26px; padding: 14px 20px; top: 104px; left: 48px; right: 48px; }
   body.tv-mode #alert-count { font-size: 22px; padding: 6px 16px; }
   body.tv-mode #clock { font-size: 20px; }
   body.tv-mode .report-entry { font-size: 20px; line-height: 1.45; }
@@ -848,7 +842,6 @@ svg.leaflet-image-layer.leaflet-interactive path {
     <span id="alert-count" role="status">Loading…</span>
   </div>
 
-  <div id="threat-banner" role="status" aria-live="polite"></div>
 
   <div id="boot-loading" role="status">Loading the weather…</div>
 
@@ -967,8 +960,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.70";
-const WRT_VERSION_CODE = 128;
+const WRT_VERSION = "3.9.71";
+const WRT_VERSION_CODE = 129;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1980,8 +1973,10 @@ function reportFirstWords(text) {
    map move, an optional banner payload, a score, an optional alert id
    and dedupe key — handed to presenter.add() (via queueSpeech or
    presenter.urgent). NOTHING outside this object speaks through the
-   native voice, moves the map for a report, or touches the LIVE
-   banner: producers only construct items. (The audited exceptions
+   native voice or moves the map for a report: producers only
+   construct items. (The payload's one consumer, the LIVE banner,
+   was removed in v3.9.71; the payload still rides, unrendered.)
+   (The audited exceptions
    are not report paths: the boot home flight rides this object's own
    flight machinery, the idle drift below is presenter-owned and
    gated on the presenter being idle, the My Area button is a user
@@ -2349,43 +2344,13 @@ const presenter = {
         voice.lastSpoken = prevSpokenText;
         voice.lastMove = prevSpokenMove;
       }
-      // The LIVE banner switches NOW — at speech start, never
-      // earlier (v3.9.34, item T1). It used to switch when the item
-      // was QUEUED (scheduleTourNext / onNewAlert), which is a full
-      // gate — or, for a queued breaking alert, a whole report —
-      // before the voice reached it: on Dec 15 at 9:03 PM the banner
-      // already named Kentucky while the map and the voice were
-      // still on the Northeast stop, and the banner is also the
-      // aria-live region, so TalkBack announced Kentucky early too.
-      // v3.9.35 (banner by construction, deep-dive #3): the banner
-      // names the item that is ACTUALLY speaking, and only that
-      // item. A located item's payload switches it — but only when
-      // this item's own speak gate settled on this item's own
-      // target (gateHow, captured in pump). Every other item —
-      // the summary, SPC, traffic, UI confirmations — CLEARS
-      // the banner to its neutral (hidden) state instead of leaving
-      // the previous alert's name up: on Dec 15 at 9:27 PM a
-      // Virginia storm report spoke over a correctly settled
-      // Virginia map while the banner still named Indiana, because
-      // storm reports (and chatter, and the opening warnings) never
-      // owned the banner at all, so nothing ever replaced the last
-      // tour stop's name.
-      if (item.bannerProps) {
-        if (item.move && gateHow && gateHow !== "superseded") {
-          try { setThreatBanner(item.bannerProps); } catch (e) {}
-        } else {
-          // A banner-carrying item reached speech without its own
-          // gate settling on its location. The construction says
-          // this cannot happen (payloads are dropped for move-less
-          // items in add(); gated items speak only from their own
-          // flight's settle) — if it ever does, Reports names it
-          // and the banner stays honest (cleared) instead of lying.
-          try { addReport("App: a report with a banner started before the map settled on its location, so the banner was left blank for it."); } catch (e) {}
-          try { clearThreatBanner(); } catch (e) {}
-        }
-      } else {
-        try { clearThreatBanner(); } catch (e) {}
-      }
+      // v3.9.71: the LIVE banner is gone (Justin’s call — the
+      // map stays in full view, reports included). Nothing is
+      // rendered at speech start any more; the item speaks
+      // exactly as before and its full text lives in Reports.
+      // The bannerProps payload still rides the item (the
+      // producers and presenter.add are unchanged) — it simply
+      // has no display consumer now.
       this.currentPid = pidForPageId(id);
       this.currentSpokeAt = Date.now();
       this.phase = "speaking";
@@ -3354,8 +3319,9 @@ function stopMusic() {
 /* Queue speech. Higher score = sooner. 900+ interrupts what's playing.
    move is optional {lat, lon, zoom} — the radar flies there first.
    bannerProps (optional) is the alert properties object the LIVE
-   banner should name — it is shown when this item actually starts
-   speaking, never when it is queued (v3.9.34, item T1).
+   banner used to name, from the moment the item started speaking
+   (v3.9.34, item T1). The banner is removed (v3.9.71); the
+   payload still rides the item, unrendered.
    dedupeKey (optional, v3.9.36) is passed through to the
    presenter: a second item with the same key as the speaking or a
    queued item is dropped instead of stacking behind itself. */
@@ -4720,8 +4686,8 @@ let currentFlight = null;      // the one unsettled flight, if any (settling cle
    location for seconds while the voice was already describing it —
    Justin's "the map is falling behind" on v3.9.33 (Dec 15, 9:03 PM:
    the Kentucky report's frame showed crisp Northeast geography —
-   that frame was the banner's fault, see setThreatBanner's new
-   call site — but the tile lag is real and was the remaining half
+   that frame was the banner's fault, see the speech-start
+   banner switch — but the tile lag is real and was the remaining half
    of the mismatch). A flight now settles only when the target
    view's tiles have PAINTED: base imagery, roads, place labels and
    the visible (parked) radar frame all report no tiles
@@ -5619,12 +5585,10 @@ function scheduleTourNext() {
     noteNarrated(f);
     const tp = f.properties || {};
     const move = alertMove(f, zoom);
-    // The LIVE banner follows the tour — like YallBot's stream
-    // title — but it switches when this item STARTS SPEAKING
-    // (doSpeak), not here at queue time (v3.9.34, item T1): the
-    // item carries its banner payload along. (The banner is also
-    // an aria-live region, so TalkBack announces it — at queue time
-    // it announced the next stop a full report early.)
+    // The item carries its banner payload along (v3.9.34,
+    // item T1: the LIVE banner switched at speech start, never
+    // at queue time). v3.9.71: the banner is removed — the
+    // payload still rides the item, unrendered.
     presenter.add(intro + (changed ? buildChangedAnnouncement(f, prevSnap) : buildAnnouncement(tp)), move, 60, f.id, tp);
     // v3.9.47 (timing audit S6): the second boot-timing entry —
     // written once, when the first tour stop is queued after the
@@ -5643,32 +5607,6 @@ function scheduleTourNext() {
     // Warm the likely next stop's tiles while this one is read (item 2c).
     const nxtF = feats.find(g => g !== f);
     if (nxtF) { const nc = alertCentroid(nxtF); if (nc) prefetchTilesFor(nc.lat, nc.lon, 7); }
-  } catch (e) {}
-}
-
-/* The banner's neutral state (v3.9.35): hidden and empty —
-   exactly what it shows at boot, before any alert. Location-free
-   reports clear the banner when they start speaking, so it can
-   never keep naming a place the voice has moved on from. */
-function clearThreatBanner() {
-  try {
-    const banner = document.getElementById("threat-banner");
-    if (banner) {
-      banner.textContent = "";
-      banner.style.display = "none";
-    }
-  } catch (e) {}
-}
-
-/* Names the alert currently being reported in the LIVE banner. */
-function setThreatBanner(p) {
-  try {
-    const banner = document.getElementById("threat-banner");
-    if (banner) {
-      const area = formatArea(p);
-      banner.textContent = "🔴 LIVE: " + (p.event || "Weather alert").toUpperCase() + (area ? " — " + area : "");
-      banner.style.display = "block";
-    }
   } catch (e) {}
 }
 
@@ -9205,8 +9143,8 @@ async function pollTraffic() {
    located item at score 60 (tour level: it interleaves with
    the weather, never jumps it; not breaking, and NOT muted by
    quiet hours — the roundup's treatment), with a street-level
-   move built exactly like the breaking path's, a banner naming
-   the road and state, the presenter's dedupe key, and the same
+   move built exactly like the breaking path's, a banner payload
+   naming the road and state, the presenter's dedupe key, and the same
    tile pre-warm. The spoken frame names the STATE (from the
    discovering alert), never "miles from you" — see
    trafficNationText. At most 2 announcements per storm poll:
@@ -9353,7 +9291,8 @@ function trafficNationText(n, stateName, ctxAlert) {
 
 /* The banner label for a nationwide item: category, road, state
    ("Road closure on I-70 in Colorado") — carried as the banner
-   payload's event, the shape setThreatBanner speaks. */
+   payload's event. (v3.9.71: the payload still rides the item;
+   the banner it fed is gone.) */
 function trafficBannerLabel(inc, stateName) {
   const p = (inc && inc.properties) || {};
   const label = TRAFFIC_CATS[p.iconCategory] || "hazard";
@@ -9493,10 +9432,9 @@ async function pollStormTraffic() {
    (Justin, Dec 16: "when doing traffic reports it should zoom in
    on the street or the exact location"; the v3.9.37 roundup was
    location-free and the map stayed on the weather while it spoke).
-   It stays BANNER-free: at speak time it clears the threat banner
-   exactly like the summary readout does (the v3.9.35
-   rule) — a traffic roundup is not a weather threat and must not
-   sit under one's name. */
+   It stays BANNER-free: it carries no banner payload — a
+   traffic roundup is not a weather threat (the v3.9.35 rule;
+   since v3.9.71 the banner itself is gone). */
 /* v3.9.42: no longer a cadence — this constant survives ONLY as
    the just-broke suppression window in trafficRoundupDue (a
    breaking announcement holds surveys off for this long). */
@@ -10214,7 +10152,7 @@ function onNewStormReport(f) {
   const city = p.city || "";
   // v3.9.54 (fix 3): the spoken form of the city, with any
   // distance/direction prefix already in words. The raw
-  // field is still what the banner and the map read.
+  // field is still what the map and the banner payload read.
   const citySpoken = lsrCitySpoken(city);
   const county = p.county || "";
   // v3.9.50 (audit fix 5): the structured state field is read by
@@ -10295,7 +10233,7 @@ function onNewStormReport(f) {
   }
   // The presenter flies the radar to the report first, then tells the story.
   // v3.9.35: storm reports carry a banner payload too, in the
-  // shape setThreatBanner/formatArea read (an event name plus a
+  // shape formatArea reads (an event name plus a
   // "County, ST" area). Until now they carried none, so the
   // banner kept naming whatever alert had spoken before them —
   // the Dec 15, 9:27 PM frame (a Virginia storm report over a
