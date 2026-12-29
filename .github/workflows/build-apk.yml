@@ -70,7 +70,7 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
-      - name: Fetch the voice packs and sherpa-onnx engine (v3.9.68)
+      - name: Fetch the voice packs and sherpa-onnx engine (v3.9.69)
         run: |
           set -euo pipefail
           mkdir -p voice-assets app-libs
@@ -370,6 +370,32 @@ jobs:
               private static final String PACK_TEST_TEXT = "The National Weather Service has issued a severe thunderstorm warning for Johnson County until 8:45 PM.";
               private static final long PACK_INIT_TIMEOUT_MS = 60000L;
               private static final long PACK_TEST_TIMEOUT_MS = 20000L;
+              /* v3.9.69 (mid-report audit): the never-switch numbers.
+                 PACK_MS_PER_CHAR is her pack's measured audio rate
+                 (the longform proof: 4,448 chars made 237.4 s of
+                 audio, ~53 ms per char, rounded up) — it prices the
+                 routing and the deadlines below, never the playback
+                 itself. A piece predicted past PACK_PREMAKE_AUDIO_MS
+                 of audio is pre-made whole before it plays; a
+                 streamed piece plays only behind PACK_HEAD_START_MS
+                 of banked audio (urgent items, score >= 900, skip
+                 the bank and start at the first block). The
+                 pre-start deadline is floored at
+                 PACK_PRESTART_FLOOR_MS and priced at 1.5x the pack's
+                 measured pure ratio over the piece's predicted
+                 audio; a pre-made piece is bounded the same way
+                 with a PACK_PREMAKE_FLOOR_MS floor.
+                 PACK_WEDGE_MS of total callback silence, once
+                 generation has begun producing, is a wedged
+                 engine — the only mid-report failure there is, and
+                 it restarts the item in her voice rather than
+                 switching it. */
+              private static final long PACK_MS_PER_CHAR = 54L;
+              private static final long PACK_PREMAKE_AUDIO_MS = 20000L;
+              private static final long PACK_HEAD_START_MS = 12000L;
+              private static final long PACK_PRESTART_FLOOR_MS = 45000L;
+              private static final long PACK_PREMAKE_FLOOR_MS = 90000L;
+              private static final long PACK_WEDGE_MS = 120000L;
               /* v3.9.65: the pack machinery is per-pack now. A PackState
                  carries one pack's identity — asset paths, model size,
                  persisted-key prefix, its own Piper inference values,
@@ -418,6 +444,12 @@ jobs:
                   // not measured yet) — the no-audio-progress
                   // watchdog in packRunUtterance prices its window
                   // from it.
+                  // v3.9.69: that watchdog is GONE — it priced its
+                  // window from write completions and cut her off
+                  // mid-report (see the mid-report audit). The
+                  // measurement survives as a diagnostic only: the
+                  // fold now runs on callback ARRIVALS, and nothing
+                  // acts on the value.
                   volatile long blockGapMs = 0;
                   PackState(String id, String name, String nameCap, String possessive, String infoLabel, String infoName,
                             String modelAsset, String modelFile, long modelBytes, String keyPrefix, float noiseScale, float noiseScaleW) {
@@ -436,20 +468,84 @@ jobs:
               private final PackState[] packAll = new PackState[] { packLynxos };
               private volatile String lastSpokenEngine = "";
               private volatile PackLive packLive = null;
+              /* v3.9.69 (mid-report audit): the never-switch
+                 commitment record — which presenter item the pack
+                 voice is committed to, whether she has actually
+                 spoken any of it yet, and how long its readings
+                 have spent paused mid-report waiting for speech
+                 (the aggregate the once-per-item pause entry
+                 reports). Noted at every speak (packCommitNoteSpeak),
+                 fed by every finished pack piece
+                 (packCommitNoteSpoke), and settled when the next
+                 item's first speak arrives. */
+              private volatile String packCommitItemKey = null;
+              private volatile PackState packCommitPack = null;
+              private volatile boolean packCommitSpoke = false;
+              private volatile long packCommitStarveMs = 0;
+              // The never-switch GUARD's own memory: every
+              // item key she has spoken any part of, the
+              // last 8, fed by packCommitNoteSpoke. The
+              // single slot above rotates to an urgent
+              // interlude's item when it speaks; the guard
+              // must not — a parked item that resumes later
+              // is still the item she started, and none of
+              // its pieces may ever be handed over. Keys
+              // are unique per presenter item, so a spent
+              // entry can never name a future report.
+              private final java.util.HashSet<String> packSpokeItemKeys = new java.util.HashSet<String>();
+              private final java.util.ArrayDeque<String> packSpokeItemOrder = new java.util.ArrayDeque<String>();
               private static class PackLive {
                   final String pid;
                   final String text;
                   final int score;
                   final PackState pack;
+                  // v3.9.69: the presenter item this piece belongs
+                  // to, and whether she had already spoken an
+                  // earlier piece of that item when this piece was
+                  // handed over (the never-switch commitment — see
+                  // packCommitNoteSpeak). spoke turns true the
+                  // moment this piece's first block is actually
+                  // written to the track: from then on, this piece
+                  // can pause or restart its item, but no failure
+                  // of it can hand anything to the device voice.
+                  final String itemKey;
+                  final boolean committed;
+                  volatile boolean spoke = false;
                   volatile boolean abandoned = false;
                   volatile boolean stopRequested = false;
                   volatile android.media.AudioTrack track = null;
-                  PackLive(String pid, String text, int score, PackState pack) {
+                  PackLive(String pid, String text, int score, PackState pack, String itemKey, boolean committed) {
                       this.pid = pid;
                       this.text = text;
                       this.score = score;
                       this.pack = pack;
+                      this.itemKey = itemKey;
+                      this.committed = committed;
                   }
+              }
+              /* v3.9.69: one generation attempt's outcome, carried
+                 out of packGenerateAndPlay so packRunUtterance can
+                 price it against the item's commitment. DONE /
+                 STOPPED / ABANDONED resolve as they always have;
+                 PRESTART_TIMEOUT, ERROR_PRE and NOSOUND are the
+                 pre-start failures (she has said nothing of the
+                 piece); WEDGE and ERROR_MID are the mid-report
+                 stops (the item restarts in her voice). */
+              private static final int PACK_OUT_DONE = 0;
+              private static final int PACK_OUT_STOPPED = 1;
+              private static final int PACK_OUT_ABANDONED = 2;
+              private static final int PACK_OUT_PRESTART_TIMEOUT = 3;
+              private static final int PACK_OUT_WEDGE = 4;
+              private static final int PACK_OUT_ERROR_PRE = 5;
+              private static final int PACK_OUT_ERROR_MID = 6;
+              private static final int PACK_OUT_NOSOUND = 7;
+              private static class PackAttempt {
+                  int outcome = PACK_OUT_DONE;
+                  long totalSamples = 0;
+                  long starveMs = 0;
+                  long genMs = 0;
+                  long idleMs = 0;
+                  Throwable error = null;
               }
               /* v3.9.68: the v3.9.67 synthesize-ahead bank is GONE —
                  the pack streams each piece as it plays it (see
@@ -620,7 +716,8 @@ jobs:
                      text: a voice that is still warming up is reported
                      honestly by isReady(), and the presenter waits. */
                   webView.addJavascriptInterface(new Object() {
-                      private String speakInternal(String text, int score) {
+                      private String speakInternal(String text, int score) { return speakInternal(text, score, null); }
+                      private String speakInternal(String text, int score, String itemKey) {
                           if (text == null) return null;
                           final String pid = "spk" + (++ttsUtteranceSeq);
                           voicePendingPid = pid;
@@ -636,8 +733,19 @@ jobs:
                           // page has loaded). Until then, and whenever
                           // the chosen pack is latched off, this is
                           // the device path, exactly as before.
+                          // v3.9.69: the item key is noted BEFORE
+                          // routing — the note settles the previous
+                          // item's pause entry and arms this item's
+                          // commitment record, which packAttemptSpeak
+                          // reads to price this piece's failure rules.
+                          // A speak without a key (the pre-v3.9.69
+                          // bridge shapes) is its own item, keyed by
+                          // its presenter id, and can never be
+                          // committed.
+                          String commitKey = itemKey != null && itemKey.length() > 0 ? itemKey : pid;
+                          packCommitNoteSpeak(commitKey);
                           PackState chosenPack = packChosenState();
-                          if (chosenPack != null && chosenPack.active && !chosenPack.sessionOff) packAttemptSpeak(chosenPack, text, score, pid);
+                          if (chosenPack != null && chosenPack.active && !chosenPack.sessionOff) packAttemptSpeak(chosenPack, text, score, pid, commitKey);
                           else voiceAttemptSpeak(text, score, pid, false);
                           return pid;
                       }
@@ -652,6 +760,21 @@ jobs:
                       @JavascriptInterface
                       public String speakWithScore(String text, int score) {
                           return speakInternal(text, score);
+                      }
+                      /* v3.9.69: the item-carrying speak shapes — the
+                         page names the presenter item every piece
+                         belongs to, so the pack layer can hold its
+                         never-switch promise per report, not per
+                         piece (see packCommitNoteSpeak). Distinct
+                         names, not overloads, for the same bridge
+                         reason as speakWithScore. */
+                      @JavascriptInterface
+                      public String speakItem(String text, String itemKey) {
+                          return speakInternal(text, -1, itemKey);
+                      }
+                      @JavascriptInterface
+                      public String speakItemWithScore(String text, int score, String itemKey) {
+                          return speakInternal(text, score, itemKey);
                       }
                       @JavascriptInterface
                       public void stop() {
@@ -1889,6 +2012,8 @@ jobs:
                       state = packLive;
                   }
                   state.stopRequested = true;
+                  packCommitNoteSpokeKey(state);
+                  packCommitForgetStarve(state.itemKey); // v3.9.69: a stopped item did not finish — its pauses are never reported as a finished report's
                   packStopTrack(state);
                   packResolve(state);
                   return true;
@@ -1904,25 +2029,165 @@ jobs:
                   }
                   if (state == null) return false;
                   state.abandoned = true;
+                  packCommitNoteSpokeKey(state);
+                  packCommitForgetStarve(state.itemKey); // v3.9.69: same settle as the stop path — the item was put down, not finished
                   packStopTrack(state);
                   return true;
               }
-              private void packFailToDevice(final PackLive state, final String reason) {
+              /* v3.9.69 (mid-report audit): the commitment record's
+                 three movements. NoteSpeak runs at EVERY speak, pack
+                 or device: a speak under a new item key first
+                 settles the previous item — if she spoke it and its
+                 readings paused mid-report, the one aggregate pause
+                 entry is written now, while the fact is fresh — and
+                 then arms the record for the new item. NoteSpoke
+                 runs as a pack piece finishes: her having spoken,
+                 and the piece's starvation, join the item's record.
+                 ForgetStarve runs when an item is put down (stop /
+                 abandon): its pauses are dropped, because the entry
+                 may only ever describe a report she FINISHED. */
+              private void packCommitNoteSpeak(final String itemKey) {
+                  String line = null;
+                  synchronized (packLock) {
+                      if (packCommitItemKey == null || !packCommitItemKey.equals(itemKey)) {
+                          if (packCommitSpoke && packCommitStarveMs >= 1000 && packCommitPack != null) {
+                              line = "Voice: " + packCommitPack.name + " paused for " + Math.round(packCommitStarveMs / 1000.0) +
+                                  " seconds in the middle of that report while it made the next part of the speech, then finished the report in " + packCommitPack.possessive + " own voice.";
+                          }
+                          packCommitItemKey = itemKey;
+                          packCommitPack = null;
+                          packCommitSpoke = false;
+                          packCommitStarveMs = 0;
+                      }
+                  }
+                  if (line != null) reportProblem(line);
+              }
+              private void packCommitNoteSpoke(final PackLive state, final long starveMs) {
+                  if (state == null || state.itemKey == null) return;
+                  synchronized (packLock) {
+                      packCommitNoteSpokeKey(state);
+                      if (state.itemKey.equals(packCommitItemKey)) {
+                          if (state.spoke) { packCommitSpoke = true; packCommitPack = state.pack; }
+                          if (starveMs > 0) packCommitStarveMs += starveMs;
+                      }
+                  }
+              }
+              private void packCommitForgetStarve(final String itemKey) {
+                  if (itemKey == null) return;
+                  synchronized (packLock) {
+                      if (itemKey.equals(packCommitItemKey)) packCommitStarveMs = 0;
+                  }
+              }
+              /* The guard set's one writer, shared by
+                 NoteSpoke (a piece finished) and the
+                 put-down paths (a piece stopped or
+                 abandoned after she had spoken part of
+                 it): a parked item resumes as a fresh
+                 attempt whose own spoke flag starts false,
+                 so the fact that she already read part of
+                 that item must be on the record before the
+                 resume is priced. */
+              private void packCommitNoteSpokeKey(final PackLive state) {
+                  if (state == null || state.itemKey == null || !state.spoke) return;
+                  synchronized (packLock) {
+                      if (!packSpokeItemKeys.contains(state.itemKey)) {
+                          packSpokeItemKeys.add(state.itemKey);
+                          packSpokeItemOrder.addLast(state.itemKey);
+                          while (packSpokeItemOrder.size() > 8) packSpokeItemKeys.remove(packSpokeItemOrder.pollFirst());
+                      }
+                  }
+              }
+              /* The wedge entry: she stopped mid-report and could
+                 not finish it, and the whole report will be read
+                 again from the start (in her voice — see
+                 packItemRestart). The deciding values ride in the
+                 same entry, so a future stop is diagnosable from
+                 Reports alone: what errored, or how long the
+                 silence had run when the bound fired. */
+              private String packWedgeLine(final PackLive state, final PackAttempt att, final Throwable error) {
+                  String detail;
+                  if (error != null) detail = " The voice pack errored (" + packReason(error) + ").";
+                  else if (att != null && att.idleMs > 0) detail = " No speech arrived for " + Math.round(att.idleMs / 1000.0) + " seconds (piece of " + state.text.length() + " characters).";
+                  else detail = " The piece was " + state.text.length() + " characters.";
+                  return "Voice: " + state.pack.name + " stopped in the middle of that report (\"" + firstWords(state.text) + "\u2026\") and could not finish it. The whole report will be read again from the start." + detail;
+              }
+              /* v3.9.69 (mid-report audit): the wedge/latch restart.
+                 The pack voice cannot finish this item — it wedged
+                 after she had already spoken part of the report, or
+                 died under a committed item. The utterance is
+                 dropped WITHOUT resolving it, and the page is told
+                 to read the whole item again from the start as a
+                 fresh attempt (__onPackItemRestart); the re-read
+                 completes through the ordinary finish path under a
+                 fresh native id, in whichever voice the routing
+                 then chooses — hers, or the device voice only when
+                 the pack has latched off entirely. The entry is the
+                 caller's (the wedge line), or absent when the
+                 latch's own entry already stands (the engine-gone
+                 path passes null). */
+              private void packItemRestart(final PackLive state, final String line) {
                   if (state == null) return;
                   synchronized (packLock) {
                       if (packLive != state) return;
                       packLive = null;
                   }
                   packReleasePendingEngines();
+                  if (line != null && line.length() > 0) reportProblem(line);
+                  jsCall("window.__onPackItemRestart && window.__onPackItemRestart(\"" + state.pid + "\")");
+              }
+              /* v3.9.69: a failure BEFORE she has spoken any of this
+                 piece. On an uncommitted item it is the one legal
+                 handoff (packFailToDevice). On a committed item
+                 there is no handoff at any point: the whole item
+                 restarts (packItemRestart), and if the pack has
+                 latched off by then the restart's own routing reads
+                 the item in the device voice from its first word —
+                 a fresh attempt, never a continuation. */
+              private void packPreStartFail(final PackLive state, final String reason, final String detail) {
+                  if (state != null && state.committed) { packItemRestart(state, packWedgeLine(state, null, null)); return; }
+                  packFailToDevice(state, reason, detail);
+              }
+              /* v3.9.69 (mid-report audit): the PRE-START handoff —
+                 the only path by which the device voice may take a
+                 report the pack was asked to read, and it can only
+                 fire before she has spoken a word of the piece (the
+                 spoke guard below makes that structural, not
+                 conventional: a spoken piece is routed to the
+                 restart instead). The device voice then reads the
+                 WHOLE report from the top under the same presenter
+                 id, exactly as it always has; only the entry's
+                 wording changed, so the log says what actually
+                 happened — she could not START, and the whole
+                 report was read instead — with the deciding values
+                 appended. A null reason writes no entry: the latch
+                 path (packRecordFailure) has already written its
+                 own. */
+              private void packFailToDevice(final PackLive state, final String reason, final String detail) {
+                  if (state == null) return;
+                  if (state.spoke) { packItemRestart(state, packWedgeLine(state, null, null)); return; }
+                  synchronized (packLock) {
+                      if (packLive != state) return;
+                      packLive = null;
+                  }
+                  packReleasePendingEngines();
                   if (reason != null && reason.length() > 0) {
-                      reportProblem("Voice: " + state.pack.name + " could not read that report (\"" + firstWords(state.text) + "\u2026\") \u2014 " + reason + " \u2014 so the device voice read it instead.");
+                      reportProblem("Voice: " + state.pack.name + " could not start that report (\"" + firstWords(state.text) + "\u2026\") \u2014 " + reason + " \u2014 so the device voice read the whole report instead." + (detail == null ? "" : detail));
                   }
                   voiceHandler.post(new Runnable() {
                       @Override public void run() { voiceAttemptSpeak(state.text, state.score, state.pid, false); }
                   });
               }
-              private void packAttemptSpeak(final PackState ps, final String text, final int score, final String pid) {
-                  final PackLive state = new PackLive(pid, text, score, ps);
+              private void packAttemptSpeak(final PackState ps, final String text, final int score, final String pid, final String itemKey) {
+                  // v3.9.69: the item's commitment is read from the
+                  // record speakInternal just noted — true when she
+                  // has already spoken an earlier piece of this same
+                  // report, in which case this piece may pause or
+                  // restart the item but can never hand it off.
+                  boolean committed;
+                  synchronized (packLock) {
+                      committed = itemKey != null && packSpokeItemKeys.contains(itemKey);
+                  }
+                  final PackLive state = new PackLive(pid, text, score, ps, itemKey, committed);
                   PackLive previous;
                   synchronized (packLock) {
                       previous = packLive;
@@ -1938,11 +2203,10 @@ jobs:
                           @Override public void run() { packRunUtterance(state); }
                       });
                   } catch (Exception e) {
-                      packFailToDevice(state, "the voice pack could not start");
+                      packPreStartFail(state, "the voice pack could not start", " The piece was " + text.length() + " characters.");
                   }
               }
               private void packRunUtterance(final PackLive state) {
-                  android.media.AudioTrack track = null;
                   try {
                       if (state.abandoned) return;
                       final com.k2fsa.sherpa.onnx.OfflineTts engine = state.pack.tts;
@@ -1952,156 +2216,335 @@ jobs:
                           // engine means the pack died mid-session.
                           // Record it once, latch the pack off, and let
                           // the device voice read this chunk.
+                          // v3.9.69: if she had already spoken an
+                          // earlier piece of this report, the piece is
+                          // NOT handed over — the whole item restarts
+                          // (packItemRestart), and the latched-off
+                          // routing reads it in the device voice from
+                          // its first word, as a fresh attempt.
                           packRecordFailure(state.pack, "the voice pack stopped running");
-                          packFailToDevice(state, null);
+                          if (state.committed) { packItemRestart(state, null); return; }
+                          packFailToDevice(state, null, null);
                           return;
                       }
                       speakInfo = state.pack.infoName + ": making speech";
-                      // v3.9.68 (longform audit, workstream A): the
-                      // piece STREAMS. The old pipeline synthesized
-                      // the whole chunk in silence before a single
-                      // sample played — the dead air inside long
-                      // reports that v3.9.67's bank could only hide
-                      // at chunk boundaries. The engine has always
-                      // delivered its audio in blocks through this
-                      // callback; now each block is written straight
-                      // into the already-playing track, so playback
-                      // starts with the first block (0.15 s in the
-                      // audit's proof) and generation stays ahead of
-                      // it (the proof's generation never fell behind
-                      // playback, and its slowest block gap was
-                      // 1.39 s). Completion is generation done plus
-                      // the track drained, as before. The adaptive
-                      // total-synthesis deadline is replaced by a
-                      // no-audio-progress watchdog, priced from the
-                      // pack's measured block gap (3x, floored at
-                      // 15 s before the first block and 10 s after,
-                      // capped at 60 s): it fires only when audio
-                      // STOPS arriving, so a slow-but-moving
-                      // synthesis is never cut off, and a stalled one
-                      // hands the whole piece to the device voice.
                       final int rate = engine.sampleRate();
-                      if (rate <= 0) { packFailToDevice(state, "the voice pack produced no sound"); return; }
+                      if (rate <= 0) { packPreStartFail(state, "the voice pack produced no sound", " The piece was " + state.text.length() + " characters."); return; }
+                      speakInfo = state.pack.infoName + ": " + state.text.length() + " chars";
+                      // v3.9.69 (mid-report audit): the routing,
+                      // priced from the piece and the pack's
+                      // measured PURE generation ratio (with the
+                      // callback decoupled from the track, generation
+                      // time is generation time again — see
+                      // packGenerateAndPlay). A piece whose predicted
+                      // audio runs past PACK_PREMAKE_AUDIO_MS is
+                      // PRE-MADE in full before a word of it plays:
+                      // inside it, an underrun is impossible, so a
+                      // long report can neither pause nor be cut.
+                      // Shorter pieces stream behind the head-start
+                      // bank. The pre-start deadline prices how long
+                      // the first speech may legitimately take; the
+                      // pre-make bound does the same for a whole
+                      // pre-made piece.
+                      final long predictedAudioMs = (long) state.text.length() * PACK_MS_PER_CHAR;
+                      final boolean premake = predictedAudioMs > PACK_PREMAKE_AUDIO_MS;
+                      final long headStartMs = state.score >= 900 ? 0L : PACK_HEAD_START_MS;
+                      final double ratio = state.pack.synthRatio > 0 ? state.pack.synthRatio : 1.0;
+                      final long preStartDeadlineMs = Math.max(PACK_PRESTART_FLOOR_MS, (long) (1.5 * ratio * (double) predictedAudioMs));
+                      final long premakeBoundMs = Math.max(PACK_PREMAKE_FLOOR_MS, preStartDeadlineMs);
+                      boolean retried = false;
+                      while (true) {
+                          PackAttempt att = packGenerateAndPlay(state, engine, rate, premake, headStartMs, preStartDeadlineMs, premakeBoundMs);
+                          if (state.abandoned) return;
+                          if (att.outcome == PACK_OUT_STOPPED) { packResolve(state); return; }
+                          if (att.outcome == PACK_OUT_DONE) {
+                              if (att.totalSamples == 0) {
+                                  packPreStartFail(state, "the voice pack produced no sound", " The piece was " + state.text.length() + " characters.");
+                                  return;
+                              }
+                              // The ratio fold, re-priced: att.genMs
+                              // is pure generation time now, so the
+                              // fold finally measures what the audit
+                              // asked for — generation against
+                              // finished audio, nothing else.
+                              try {
+                                  double audioMs = (att.totalSamples * 1000.0) / rate;
+                                  if (audioMs > 0 && att.genMs > 0) {
+                                      double measured = att.genMs / audioMs;
+                                      if (measured < 0.05) measured = 0.05;
+                                      if (measured > 20.0) measured = 20.0;
+                                      double prevRatio = state.pack.synthRatio;
+                                      state.pack.synthRatio = prevRatio > 0 ? (prevRatio * 0.5 + measured * 0.5) : measured;
+                                  }
+                              } catch (Exception ignored) {}
+                              if (!state.pack.firstSynthLogged) {
+                                  state.pack.firstSynthLogged = true;
+                                  double synthSecs = att.genMs / 1000.0;
+                                  double audioSecs = att.totalSamples / (double) rate;
+                                  reportProblem("Voice: " + state.pack.name + " read " + state.pack.possessive + " first report. Making the speech took " + String.format(Locale.US, "%.1f", synthSecs) + " seconds for " + String.format(Locale.US, "%.1f", audioSecs) + " seconds of audio.");
+                              }
+                              packCommitNoteSpoke(state, att.starveMs);
+                              packResolve(state);
+                              return;
+                          }
+                          if (att.outcome == PACK_OUT_WEDGE) { packItemRestart(state, packWedgeLine(state, att, null)); return; }
+                          if (att.outcome == PACK_OUT_ERROR_MID) { packItemRestart(state, packWedgeLine(state, att, att.error)); return; }
+                          // What remains is pre-start: she has said
+                          // nothing of this piece. A committed item
+                          // retries the piece ONCE in her voice (a
+                          // slow start is not a dead engine) before
+                          // the item restart is owed; an uncommitted
+                          // item takes the one legal handoff.
+                          boolean retryable = att.outcome == PACK_OUT_PRESTART_TIMEOUT || att.outcome == PACK_OUT_ERROR_PRE;
+                          if (state.committed && retryable && !retried) { retried = true; continue; }
+                          if (att.outcome == PACK_OUT_PRESTART_TIMEOUT) {
+                              if (state.committed) { packItemRestart(state, packWedgeLine(state, att, null)); return; }
+                              packFailToDevice(state, "making the first part of the speech took too long",
+                                  " The piece was " + state.text.length() + " characters; the start deadline was " + Math.round(preStartDeadlineMs / 1000.0) + " seconds, and no speech arrived in " + Math.round(att.idleMs / 1000.0) + " seconds.");
+                              return;
+                          }
+                          if (att.outcome == PACK_OUT_ERROR_PRE) {
+                              if (state.committed) { packItemRestart(state, packWedgeLine(state, att, att.error)); return; }
+                              packFailToDevice(state, "the voice pack errored (" + packReason(att.error) + ")",
+                                  " The piece was " + state.text.length() + " characters.");
+                              return;
+                          }
+                          // PACK_OUT_NOSOUND — generation finished
+                          // with no audio at all — is a pre-start
+                          // failure by definition.
+                          if (state.committed) { packItemRestart(state, packWedgeLine(state, att, null)); return; }
+                          packFailToDevice(state, "the voice pack produced no sound", " The piece was " + state.text.length() + " characters.");
+                          return;
+                      }
+                  } catch (Throwable th) {
+                      if (state.abandoned) return;
+                      if (state.stopRequested) { packResolve(state); return; }
+                      // A failure in the run's own scaffolding: if
+                      // she had already spoken, it is a mid-report
+                      // stop (the item restarts in her voice); before
+                      // that, a pre-start failure like any other.
+                      if (state.spoke) packItemRestart(state, packWedgeLine(state, null, th));
+                      else packPreStartFail(state, "the voice pack errored (" + packReason(th) + ")", " The piece was " + state.text.length() + " characters.");
+                  }
+              }
+              /* v3.9.69 (mid-report audit): ONE generation attempt
+                 for a pack piece, end to end — generation on the
+                 synth executor, playback here. The callback only
+                 ENQUEUES its blocks (copied — the engine owns the
+                 array it hands over) and stamps their arrival; this
+                 thread owns the track and the clock. That decoupling
+                 is the whole fix in one move: liveness is measured
+                 by callback ARRIVALS, never by write completions,
+                 and playback is fed from the queue at its own pace,
+                 so a slow block costs a pause in her voice, never a
+                 voice switch.
+                 Phase 1 waits until playback may start: a streamed
+                 piece needs its head-start bank (or a finished
+                 generation), a pre-made piece needs the whole
+                 generation. The only failures phase 1 can return
+                 are pre-start ones — the deadline (nothing arrived
+                 in time, or a pre-make ran past its bound), the
+                 wedge (arrivals stopped for PACK_WEDGE_MS), an
+                 engine error, or no sound at all. Phase 2 writes
+                 blocks as they come; when the queue runs dry
+                 mid-generation the track starves — the starvation
+                 is timed into att.starveMs — and playback resumes
+                 when the next block lands. Once generation is done
+                 and the queue is empty, the track drains and the
+                 attempt is DONE. */
+              private PackAttempt packGenerateAndPlay(final PackLive state, final com.k2fsa.sherpa.onnx.OfflineTts engine, final int rate,
+                                                      final boolean premake, final long headStartMs, final long preStartDeadlineMs, final long premakeBoundMs) {
+                  final PackAttempt att = new PackAttempt();
+                  android.media.AudioTrack track = null;
+                  long written = 0;
+                  final java.util.concurrent.LinkedBlockingQueue<float[]> blockQueue = new java.util.concurrent.LinkedBlockingQueue<float[]>();
+                  final java.util.concurrent.atomic.AtomicBoolean abort = new java.util.concurrent.atomic.AtomicBoolean(false);
+                  final java.util.concurrent.atomic.AtomicBoolean genDone = new java.util.concurrent.atomic.AtomicBoolean(false);
+                  final java.util.concurrent.atomic.AtomicLong genDoneAt = new java.util.concurrent.atomic.AtomicLong(0);
+                  final java.util.concurrent.atomic.AtomicLong arrivedSamples = new java.util.concurrent.atomic.AtomicLong(0);
+                  final java.util.concurrent.atomic.AtomicLong lastArriveAt = new java.util.concurrent.atomic.AtomicLong(0);
+                  final java.util.concurrent.atomic.AtomicReference<Throwable> genError = new java.util.concurrent.atomic.AtomicReference<Throwable>(null);
+                  final long startedAt = System.currentTimeMillis();
+                  try {
+                      packSynthExecutor.submit(new Runnable() {
+                          @Override public void run() {
+                              try {
+                                  engine.generateWithCallback(state.text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
+                                      @Override public Integer invoke(float[] samples) {
+                                          if (abort.get() || state.abandoned || state.stopRequested) return Integer.valueOf(0);
+                                          if (samples == null || samples.length == 0) return Integer.valueOf(1);
+                                          long blockAt = System.currentTimeMillis();
+                                          long prevBlockAt = lastArriveAt.getAndSet(blockAt);
+                                          if (prevBlockAt > 0) {
+                                              long gapMs = blockAt - prevBlockAt;
+                                              if (gapMs > 0) {
+                                                  synchronized (state.pack) {
+                                                      long curGap = state.pack.blockGapMs;
+                                                      state.pack.blockGapMs = curGap > 0 ? (curGap + gapMs) / 2 : gapMs;
+                                                  }
+                                              }
+                                          }
+                                          arrivedSamples.addAndGet(samples.length);
+                                          blockQueue.offer(java.util.Arrays.copyOf(samples, samples.length));
+                                          return Integer.valueOf(1);
+                                      }
+                                  });
+                              } catch (Throwable th) {
+                                  genError.compareAndSet(null, th);
+                              } finally {
+                                  genDoneAt.set(System.currentTimeMillis());
+                                  genDone.set(true);
+                              }
+                          }
+                      });
+                  } catch (Exception e) {
+                      att.outcome = PACK_OUT_ERROR_PRE;
+                      att.error = e;
+                      return att;
+                  }
+                  try {
+                      // ---- phase 1: until playback may start ----
+                      while (true) {
+                          if (state.abandoned) { abort.set(true); att.outcome = PACK_OUT_ABANDONED; return att; }
+                          if (state.stopRequested) { abort.set(true); att.outcome = PACK_OUT_STOPPED; return att; }
+                          long arrived = arrivedSamples.get();
+                          Throwable ge = genError.get();
+                          if (ge != null) {
+                              att.error = ge;
+                              att.outcome = arrived > 0 ? PACK_OUT_WEDGE : PACK_OUT_ERROR_PRE;
+                              return att;
+                          }
+                          long bankedMs = (arrived * 1000L) / rate;
+                          boolean mayStart = premake ? genDone.get() : (genDone.get() || bankedMs >= headStartMs);
+                          if (mayStart) break;
+                          long now = System.currentTimeMillis();
+                          long lastAct = lastArriveAt.get();
+                          if (premake && now - startedAt > premakeBoundMs) {
+                              abort.set(true);
+                              att.idleMs = now - startedAt;
+                              att.outcome = PACK_OUT_PRESTART_TIMEOUT;
+                              return att;
+                          }
+                          if (lastAct == 0) {
+                              if (now - startedAt > preStartDeadlineMs) {
+                                  abort.set(true);
+                                  att.idleMs = now - startedAt;
+                                  att.outcome = PACK_OUT_PRESTART_TIMEOUT;
+                                  return att;
+                              }
+                          } else if (now - lastAct > PACK_WEDGE_MS) {
+                              abort.set(true);
+                              att.idleMs = now - lastAct;
+                              att.outcome = PACK_OUT_WEDGE;
+                              return att;
+                          }
+                          Thread.sleep(40);
+                      }
+                      // ---- phase 2: playback from the queue ----
                       int minBuf = android.media.AudioTrack.getMinBufferSize(rate, android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_FLOAT);
                       if (minBuf <= 0) minBuf = 8192;
                       track = new android.media.AudioTrack(android.media.AudioManager.STREAM_MUSIC, rate, android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_FLOAT, Math.max(minBuf, 8192), android.media.AudioTrack.MODE_STREAM);
                       state.track = track;
                       if (track.getState() != android.media.AudioTrack.STATE_INITIALIZED) throw new IllegalStateException("the sound output could not start");
                       track.play();
-                      speakInfo = state.pack.infoName + ": " + state.text.length() + " chars";
-                      final android.media.AudioTrack streamTrack = track;
-                      final java.util.concurrent.atomic.AtomicBoolean abort = new java.util.concurrent.atomic.AtomicBoolean(false);
+                      final android.media.AudioTrack playTrack = track;
                       final java.util.concurrent.atomic.AtomicBoolean markerSet = new java.util.concurrent.atomic.AtomicBoolean(false);
-                      final java.util.concurrent.atomic.AtomicLong writtenSamples = new java.util.concurrent.atomic.AtomicLong(0);
-                      final java.util.concurrent.atomic.AtomicLong lastAudioAt = new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis());
-                      final java.util.concurrent.atomic.AtomicLong lastBlockAt = new java.util.concurrent.atomic.AtomicLong(0);
-                      final java.util.concurrent.atomic.AtomicReference<Throwable> streamError = new java.util.concurrent.atomic.AtomicReference<Throwable>(null);
-                      final long synthStartedAt = System.currentTimeMillis();
-                      java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio> job = new java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio>() {
-                          @Override public com.k2fsa.sherpa.onnx.GeneratedAudio call() {
-                              return engine.generateWithCallback(state.text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
-                                  @Override public Integer invoke(float[] samples) {
-                                      if (abort.get() || state.abandoned || state.stopRequested) return Integer.valueOf(0);
-                                      if (samples == null || samples.length == 0) return Integer.valueOf(1);
-                                      long blockAt = System.currentTimeMillis();
-                                      long prevBlockAt = lastBlockAt.getAndSet(blockAt);
-                                      if (prevBlockAt > 0) {
-                                          long gapMs = blockAt - prevBlockAt;
-                                          if (gapMs > 0) {
-                                              synchronized (state.pack) {
-                                                  long curGap = state.pack.blockGapMs;
-                                                  state.pack.blockGapMs = curGap > 0 ? (curGap + gapMs) / 2 : gapMs;
-                                              }
-                                          }
-                                      }
-                                      int off = 0;
-                                      while (off < samples.length) {
-                                          if (abort.get() || state.abandoned || state.stopRequested) return Integer.valueOf(0);
-                                          int chunk = Math.min(4096, samples.length - off);
-                                          int n;
-                                          try { n = streamTrack.write(samples, off, chunk, android.media.AudioTrack.WRITE_BLOCKING); }
-                                          catch (Throwable th) { streamError.compareAndSet(null, th); return Integer.valueOf(0); }
-                                          if (n < 0) { streamError.compareAndSet(null, new IllegalStateException("the sound output failed")); return Integer.valueOf(0); }
-                                          if (n == 0) {
-                                              try { Thread.sleep(10); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return Integer.valueOf(0); }
-                                          } else off += n;
-                                      }
-                                      writtenSamples.addAndGet(samples.length);
-                                      lastAudioAt.set(System.currentTimeMillis());
-                                      if (markerSet.compareAndSet(false, true)) lastSpokenEngine = state.pack.id;
-                                      return Integer.valueOf(1);
-                                  }
-                              });
-                          }
-                      };
-                      java.util.concurrent.Future<com.k2fsa.sherpa.onnx.GeneratedAudio> future;
-                      try { future = packSynthExecutor.submit(job); }
-                      catch (Exception e) { packFailToDevice(state, "the voice pack could not start"); return; }
-                      com.k2fsa.sherpa.onnx.GeneratedAudio audio = null;
-                      Throwable synthFailure = null;
-                      boolean stalled = false;
+                      long starveStart = -1;
                       while (true) {
-                          try {
-                              audio = future.get(100, java.util.concurrent.TimeUnit.MILLISECONDS);
-                              break;
-                          } catch (java.util.concurrent.TimeoutException te) {
-                              if (state.abandoned) { abort.set(true); future.cancel(false); return; }
-                              if (state.stopRequested) { abort.set(true); future.cancel(false); packResolve(state); return; }
-                              Throwable se = streamError.get();
-                              if (se != null) { synthFailure = se; abort.set(true); future.cancel(false); break; }
-                              long gapMs = state.pack.blockGapMs;
-                              long watchdogMs = gapMs > 0 ? Math.max(10000L, Math.min(60000L, 3L * gapMs)) : 15000L;
-                              if (writtenSamples.get() == 0 && watchdogMs < 15000L) watchdogMs = 15000L;
-                              if (System.currentTimeMillis() - lastAudioAt.get() > watchdogMs) { stalled = true; abort.set(true); future.cancel(false); break; }
-                          } catch (java.util.concurrent.ExecutionException ee) {
-                              synthFailure = ee.getCause();
-                              break;
-                          } catch (InterruptedException ie) {
-                              Thread.currentThread().interrupt();
-                              synthFailure = ie;
-                              break;
+                          if (state.abandoned) { abort.set(true); att.outcome = PACK_OUT_ABANDONED; att.totalSamples = written; return att; }
+                          if (state.stopRequested) { abort.set(true); att.outcome = PACK_OUT_STOPPED; att.totalSamples = written; return att; }
+                          float[] block = blockQueue.poll(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+                          long now = System.currentTimeMillis();
+                          if (block != null) {
+                              if (starveStart >= 0) { att.starveMs += now - starveStart; starveStart = -1; }
+                              int off = 0;
+                              while (off < block.length) {
+                                  if (abort.get() || state.abandoned || state.stopRequested) break;
+                                  int chunk = Math.min(4096, block.length - off);
+                                  int n;
+                                  try { n = playTrack.write(block, off, chunk, android.media.AudioTrack.WRITE_BLOCKING); }
+                                  catch (Throwable th) { att.error = th; att.outcome = state.spoke ? PACK_OUT_ERROR_MID : PACK_OUT_ERROR_PRE; att.totalSamples = written; return att; }
+                                  if (n < 0) { att.error = new IllegalStateException("the sound output failed"); att.outcome = state.spoke ? PACK_OUT_ERROR_MID : PACK_OUT_ERROR_PRE; att.totalSamples = written; return att; }
+                                  if (n == 0) {
+                                      try { Thread.sleep(10); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); att.error = ie; att.outcome = state.spoke ? PACK_OUT_ERROR_MID : PACK_OUT_ERROR_PRE; att.totalSamples = written; return att; }
+                                  } else off += n;
+                              }
+                              if (state.abandoned) { att.outcome = PACK_OUT_ABANDONED; att.totalSamples = written; return att; }
+                              if (state.stopRequested) { att.outcome = PACK_OUT_STOPPED; att.totalSamples = written; return att; }
+                              written += block.length;
+                              if (!state.spoke) {
+                                  state.spoke = true;
+                                  if (markerSet.compareAndSet(false, true)) lastSpokenEngine = state.pack.id;
+                              }
+                              continue;
+                          }
+                          // No block in hand: finished, failed, or
+                          // waiting — priced by what has been heard.
+                          Throwable ge = genError.get();
+                          if (ge != null) {
+                              att.error = ge;
+                              att.outcome = state.spoke ? PACK_OUT_ERROR_MID : (arrivedSamples.get() > 0 ? PACK_OUT_WEDGE : PACK_OUT_ERROR_PRE);
+                              att.totalSamples = written;
+                              return att;
+                          }
+                          if (genDone.get() && blockQueue.isEmpty()) break;
+                          if (written == 0) {
+                              long lastAct = lastArriveAt.get();
+                              if (lastAct == 0) {
+                                  if (now - startedAt > preStartDeadlineMs) {
+                                      abort.set(true);
+                                      att.idleMs = now - startedAt;
+                                      att.outcome = PACK_OUT_PRESTART_TIMEOUT;
+                                      return att;
+                                  }
+                              } else if (now - lastAct > PACK_WEDGE_MS) {
+                                  abort.set(true);
+                                  att.idleMs = now - lastAct;
+                                  att.outcome = PACK_OUT_WEDGE;
+                                  return att;
+                              }
+                          } else {
+                              if (starveStart < 0) starveStart = now;
+                              long lastAct = lastArriveAt.get();
+                              if (lastAct > 0 && now - lastAct > PACK_WEDGE_MS) {
+                                  att.starveMs += now - starveStart;
+                                  abort.set(true);
+                                  att.idleMs = now - lastAct;
+                                  att.outcome = PACK_OUT_WEDGE;
+                                  att.totalSamples = written;
+                                  return att;
+                              }
                           }
                       }
-                      long synthMs = System.currentTimeMillis() - synthStartedAt;
-                      if (state.abandoned) return;
-                      if (state.stopRequested) { packResolve(state); return; }
-                      if (synthFailure == null) synthFailure = streamError.get();
-                      if (stalled) { packFailToDevice(state, "making the speech took too long"); return; }
-                      if (synthFailure != null) { packFailToDevice(state, "the voice pack errored (" + packReason(synthFailure) + ")"); return; }
-                      long totalWritten = writtenSamples.get();
-                      if (totalWritten == 0) { packFailToDevice(state, "the voice pack produced no sound"); return; }
-                      // v3.9.66's ratio bookkeeping, kept: the fold
-                      // now prices the generation time against the
-                      // audio actually streamed.
-                      try {
-                          double audioMs = (totalWritten * 1000.0) / rate;
-                          if (audioMs > 0 && synthMs > 0) {
-                              double measured = synthMs / audioMs;
-                              if (measured < 0.05) measured = 0.05;
-                              if (measured > 20.0) measured = 20.0;
-                              double prevRatio = state.pack.synthRatio;
-                              state.pack.synthRatio = prevRatio > 0 ? (prevRatio * 0.5 + measured * 0.5) : measured;
+                      att.totalSamples = written;
+                      att.genMs = genDoneAt.get() > 0 ? genDoneAt.get() - startedAt : 0;
+                      if (written == 0) { att.outcome = PACK_OUT_NOSOUND; return att; }
+                      // ---- drain: the track plays out what it holds ----
+                      long drainDeadline = System.currentTimeMillis() + ((written * 1000L) / rate) + 10000L;
+                      while (track.getPlaybackHeadPosition() < written) {
+                          if (state.abandoned) { att.outcome = PACK_OUT_ABANDONED; return att; }
+                          if (state.stopRequested) { att.outcome = PACK_OUT_STOPPED; return att; }
+                          if (System.currentTimeMillis() >= drainDeadline) {
+                              att.error = new IllegalStateException("the sound output stalled");
+                              att.outcome = PACK_OUT_ERROR_MID;
+                              return att;
                           }
-                      } catch (Exception ignored) {}
-                      long drainDeadline = System.currentTimeMillis() + ((totalWritten * 1000L) / rate) + 10000L;
-                      while (track.getPlaybackHeadPosition() < totalWritten) {
-                          if (state.abandoned) return;
-                          if (state.stopRequested) { packResolve(state); return; }
-                          if (System.currentTimeMillis() >= drainDeadline) throw new IllegalStateException("the sound output stalled");
                           Thread.sleep(40);
                       }
-                      if (!state.pack.firstSynthLogged) {
-                          state.pack.firstSynthLogged = true;
-                          double synthSecs = synthMs / 1000.0;
-                          double audioSecs = totalWritten / (double) rate;
-                          reportProblem("Voice: " + state.pack.name + " read " + state.pack.possessive + " first report. Making the speech took " + String.format(Locale.US, "%.1f", synthSecs) + " seconds for " + String.format(Locale.US, "%.1f", audioSecs) + " seconds of audio.");
-                      }
-                      packResolve(state);
+                      att.outcome = PACK_OUT_DONE;
+                      return att;
                   } catch (Throwable th) {
-                      if (state.abandoned) return;
-                      if (state.stopRequested) { packResolve(state); return; }
-                      packFailToDevice(state, "the voice pack errored (" + packReason(th) + ")");
+                      // The attempt's own scaffolding failed (the
+                      // track's creation, an interrupt): before she
+                      // has spoken it is a pre-start error, after it
+                      // a mid-report stop — the caller prices it by
+                      // state.spoke through the same outcomes.
+                      att.error = th;
+                      att.outcome = state.spoke ? PACK_OUT_ERROR_MID : PACK_OUT_ERROR_PRE;
+                      att.totalSamples = written;
+                      return att;
                   } finally {
+                      abort.set(true);
                       if (track != null) {
                           try { track.stop(); } catch (Exception ignored) {}
                           try { track.release(); } catch (Exception ignored) {}
