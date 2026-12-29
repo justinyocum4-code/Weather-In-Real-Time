@@ -70,7 +70,7 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
-      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.75)
+      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.76)
         run: |
           set -euo pipefail
           mkdir -p voice-assets app-libs music-assets
