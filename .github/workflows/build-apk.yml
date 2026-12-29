@@ -70,10 +70,10 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
-      - name: Fetch the voice packs and sherpa-onnx engine (v3.9.69)
+      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.70)
         run: |
           set -euo pipefail
-          mkdir -p voice-assets app-libs
+          mkdir -p voice-assets app-libs music-assets
           # v3.9.66: Joe is retired — his model is no longer
           # fetched or bundled (the APK drops by ~63 MB).
           # His sherpa tarball is still downloaded for one
@@ -95,6 +95,15 @@ jobs:
           # matches the proven pack byte for byte.
           curl -fL -o voice-assets/en_US-lynxos-medium.onnx "https://github.com/justinyocum4-code/Weather-In-Real-Time/releases/download/voice-pack-lynxos-v1/en_US-lynxos-medium.onnx"
           echo "09278f366fb0c698f7a3339fab4a8b5e861adbc48cb19ca1b1c1340f13c86055  voice-assets/en_US-lynxos-medium.onnx" | sha256sum -c -
+          # v3.9.70: the background music bed — "Awakening" by
+          # Vince McGill (Pixabay; royalty-free under the
+          # Pixabay Content License), shipped as a release
+          # asset on this repo and bundled beside the page.
+          # The build fails unless the download matches the
+          # proven file byte for byte (sha256 + exact size).
+          curl -fL -o music-assets/awakening.mp3 "https://github.com/justinyocum4-code/Weather-In-Real-Time/releases/download/music-bed-v1/awakening.mp3"
+          echo "2406461a10aec3d72cccba49b5c04871a45ac04b323d83ab8245e48a7423b6b8  music-assets/awakening.mp3" | sha256sum -c -
+          test "$(stat -c%s music-assets/awakening.mp3)" = "5355729"
 
       - name: Set up Java 17
         uses: actions/setup-java@v5
@@ -118,6 +127,8 @@ jobs:
           if ! grep -q 'id="weather-realtime-app"' "$HTML_FILE"; then echo "ERROR: weather-realtime-app marker missing."; exit 1; fi
           mkdir -p app/src/main/java/com/weatherrealtime/app app/src/main/assets/www
           cp "$HTML_FILE" app/src/main/assets/www/index.html
+          cp music-assets/awakening.mp3 app/src/main/assets/www/awakening.mp3
+          test -s app/src/main/assets/www/awakening.mp3
           mkdir -p app/libs
           cp app-libs/sherpa-onnx-1.12.34.aar app/libs/sherpa-onnx-1.12.34.aar
           mkdir -p app/src/main/assets/voice/lynxos
