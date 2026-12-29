@@ -70,7 +70,7 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
-      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.73)
+      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.74)
         run: |
           set -euo pipefail
           mkdir -p voice-assets app-libs music-assets
@@ -401,7 +401,18 @@ jobs:
                  engine — the only mid-report failure there is, and
                  it restarts the item in her voice rather than
                  switching it. */
-              private static final long PACK_MS_PER_CHAR = 54L;
+              /* v3.9.74 (symbol audit, Issue 3): the constant
+                 is repriced 54 -> 57 with her length scale
+                 (1.0 -> 1.05, the speed Justin picked from
+                 the rendered samples): the chars-to-audio
+                 conversion scales by the length factor, and
+                 every consumer (predictedAudioMs, the
+                 routing, the bank, the deadlines) inherits
+                 it. The audio-millisecond targets themselves
+                 (the 20 s threshold, the 12 s floor, the
+                 120 s wedge) are perceptual quantities and
+                 do not move. */
+              private static final long PACK_MS_PER_CHAR = 57L;
               private static final long PACK_PREMAKE_AUDIO_MS = 20000L;
               private static final long PACK_HEAD_START_MS = 12000L;
               private static final long PACK_PRESTART_FLOOR_MS = 45000L;
@@ -2029,9 +2040,16 @@ jobs:
                   // Piper config: noise 0.667 / W 0.8 — the values
                   // her training config carries and her approved
                   // bench clips were made with. Length 1.0.
+                  // v3.9.74 (symbol audit, Issue 3): the length
+                  // scale is 1.05 now — Justin heard her at
+                  // 1.0, 1.05, and 1.10 on the same warning
+                  // sentence and picked 1.05 ("a little
+                  // slower"). The generation speed argument at
+                  // the call sites stays 1.0f: the length
+                  // scale is the knob the samples varied.
                   vits.setNoiseScale(ps.noiseScale);
                   vits.setNoiseScaleW(ps.noiseScaleW);
-                  vits.setLengthScale(1.0f);
+                  vits.setLengthScale(1.05f);
                   com.k2fsa.sherpa.onnx.OfflineTtsModelConfig model = new com.k2fsa.sherpa.onnx.OfflineTtsModelConfig();
                   model.setVits(vits);
                   model.setNumThreads(2);
