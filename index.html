@@ -960,8 +960,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.73";
-const WRT_VERSION_CODE = 131;
+const WRT_VERSION = "3.9.74";
+const WRT_VERSION_CODE = 132;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1254,7 +1254,21 @@ function expandSpokenAcronyms(text) {
     .replace(/\bSWRN\b/g, "southwestern")
     .replace(/\bSRN\b/g, "southern")
     .replace(/\bERN\b/g, "eastern")
-    .replace(/\bWRN\b/g, "western");
+    .replace(/\bWRN\b/g, "western")
+    // v3.9.74 (symbol audit): the discussion tokens the
+    // pack spelled or mangled — SPC came out "SBC",
+    // ASOS/AWOS as pseudo-words, PWAT as "Pwatt", the
+    // CAPE family mangled ("MLKATE"), SRH spelled.
+    // None of these tokens is an English word, so the
+    // pass is safe wherever they stand.
+    .replace(/\bSRH\b/g, "storm relative helicity")
+    .replace(/\bSPC\b/g, "Storm Prediction Center")
+    .replace(/\bASOS\b/g, "automated weather station")
+    .replace(/\bAWOS\b/g, "automated weather station")
+    .replace(/\bPWAT\b/g, "precipitable water")
+    .replace(/\bMLCAPE\b/g, "mixed layer CAPE")
+    .replace(/\bSBCAPE\b/g, "surface based CAPE")
+    .replace(/\bMUCAPE\b/g, "most unstable CAPE");
 }
 
 /* v3.9.50 (audit fix 3): the office-attribution position. In
@@ -1375,6 +1389,24 @@ function expandSpokenTerms(text) {
     if (!saintPosition(full, off)) return m;
     return "Saint " + w;
   });
+  // Fort before a name (v3.9.74, symbol audit): the ft
+  // unit guard (ftIsPlaceName, in expandMarineUnits)
+  // has always refused to read a title-case Ft before
+  // a capitalized word as feet — but it left the bare
+  // token standing, and the pack garbled it ("Ft.
+  // Worth" came out "FD, Wirth"). Ft gets the Fort
+  // treatment in the same position-guard family as
+  // Mount and Saint above. The unit cases never reach
+  // this rule: expandMarineUnits runs first and takes
+  // every number-adjacent ft as feet, and a bare unit
+  // token is not followed by a capitalized name in
+  // these products. There is no comma guard (Ft is
+  // never a state code in a "City, FT" list position)
+  // and no position test beyond the stop list.
+  t = t.replace(/\b(FT|Ft)\.?\s+([A-Z][A-Za-z]*)\b/g, (m, tok, w, off, full) => {
+    if (w.length > 1 && w === w.toUpperCase() && NAME_POSITION_STOP[w]) return m;
+    return "Fort " + w;
+  });
   // Compass points in position. Movement first: after a
   // movement verb, or right before AT + a speed, the point
   // is a heading — never a state.
@@ -1392,6 +1424,36 @@ function expandSpokenTerms(text) {
     LN: "Lane", LANE: "Lane", HWY: "Highway", HIGHWAY: "Highway" };
   t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "\\s+([A-Z][A-Za-z]*)\\s+(STREET|ST|AVENUE|AVE|BOULEVARD|BLVD|ROAD|RD|DRIVE|DR|LANE|LN|HIGHWAY|HWY)\\b", "g"),
     (m, pt, name, suf) => COMPASS_POINT_WORDS[pt] + " " + name + " " + (STREET_SUFFIX_WORDS[suf.toUpperCase()] || suf));
+  // The general street-suffix pass (v3.9.74, symbol
+  // audit): the compass rule above only fires with a
+  // compass prefix, and everywhere else "Smith Rd",
+  // "Johnson Ln", "Elm Ave" reached the voice as
+  // spelled letters ("R.D.", "L.N."). The guard is
+  // the name in front of the suffix — a capitalized
+  // name word must stand before it — and the
+  // abbreviation dot follows the ft discipline
+  // (ftTrailingDot): it goes away when the text runs
+  // on lowercase, and stays when it is the sentence's
+  // own period. Dr becomes Drive only when what
+  // follows is a lowercase word, a comma, or the end
+  // of the text — never before a capitalized name,
+  // where Dr is the person ("Dr. Smith" stays). St
+  // is NOT here: the Saint guard above owns it. Hwy
+  // takes the number lock instead of a name, like
+  // the route rules below.
+  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Rd|RD)(\.)?/g,
+    (m, name, suf, dot, off, full) => name + " Road" + ftTrailingDot(dot, full, off, m));
+  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Ln|LN)(\.)?/g,
+    (m, name, suf, dot, off, full) => name + " Lane" + ftTrailingDot(dot, full, off, m));
+  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Ave|AVE)(\.)?/g,
+    (m, name, suf, dot, off, full) => name + " Avenue" + ftTrailingDot(dot, full, off, m));
+  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Dr|DR)(\.)?/g, (m, name, suf, dot, off, full) => {
+    const rest = full.slice(off + m.length);
+    if (/^\s*[A-Z]/.test(rest)) return m;
+    if (dot && !/^\s*[a-z,]/.test(rest)) return name + " Drive.";
+    return name + " Drive";
+  });
+  t = t.replace(/\b(?:Hwy|HWY)\s*-?\s*(\d)/g, "Highway $1");
   t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "(\\s+(?:LOOP|FWY|FREEWAY)\\s+\\d+)", "gi"),
     (m, pt, rest) => COMPASS_POINT_WORDS[pt.toUpperCase()] + rest);
   // Wind positions: the point beside the word WIND(S), or
@@ -1402,6 +1464,15 @@ function expandSpokenTerms(text) {
     (m, pt, w) => COMPASS_POINT_WORDS[pt] + " " + w);
   t = t.replace(new RegExp("\\b(FROM(?:\\s+THE)?)\\s+" + COMPASS_POINT_REC + "\\b", "g"),
     (m, from, pt) => from + " " + COMPASS_POINT_WORDS[pt]);
+  // v3.9.74 (symbol audit, slash rule 2): the MD
+  // day/hour Zulu form — "28/22-23z" is the day, then
+  // the hour window — runs BEFORE the plain Zulu
+  // rules below, which half-ate it: the hour rule
+  // fired on the tail and left "28/22 to 2300 Zulu"
+  // for the voice to read as "28 slash 22". The
+  // trailing z is the anchor; no date or road form
+  // carries it.
+  t = t.replace(/\b(\d{1,2})\/(\d{2})-(\d{2})[zZ]\b/g, "$1, $2 to $3 hundred Zulu");
   // Zulu shorthand and UTC: "BY 18Z" and "12 UTC" both
   // name a clock time in Zulu. The four-digit forms run
   // first, and a match may not start mid-number.
@@ -1416,8 +1487,16 @@ function expandSpokenTerms(text) {
   const SPOKEN_TIME_ZONES = { EST: "Eastern Time", EDT: "Eastern Time", CST: "Central Time", CDT: "Central Time",
     MST: "Mountain Time", MDT: "Mountain Time", PST: "Pacific Time", PDT: "Pacific Time",
     AKST: "Alaska Time", AKDT: "Alaska Time", HAST: "Hawaii Time", HST: "Hawaii Time",
-    SST: "Samoa Time", CHST: "Chamorro Time" };
-  t = t.replace(/\b(EST|EDT|CST|CDT|MST|MDT|PST|PDT|AKST|AKDT|HAST|HST|SST|CHST)\b/g,
+    SST: "Samoa Time", CHST: "Chamorro Time", ChST: "Chamorro Time",
+    AST: "Atlantic Time", ADT: "Atlantic Time" };
+  // v3.9.74 (symbol audit): AST/ADT join the table —
+  // Puerto Rico products carry "until 6 AM AST" in
+  // body text and the pack spelled it ("ASD"). ChST
+  // joins as the explicit mixed-case form real Guam
+  // headlines use: the alternation stays case-
+  // sensitive on purpose (lowercase "est"/"cst" are
+  // prose words, and the EF-guard lesson applies).
+  t = t.replace(/\b(EST|EDT|CST|CDT|MST|MDT|PST|PDT|AKST|AKDT|HAST|HST|SST|CHST|ChST|AST|ADT)\b/g,
     (m) => SPOKEN_TIME_ZONES[m] || m);
   // The National Weather Service and the model names —
   // article-aware, so "THE NWS" and "THE HRRR MODEL"
@@ -1430,11 +1509,17 @@ function expandSpokenTerms(text) {
   // The discussion tokens.
   t = t.replace(/\bMLLW\b/g, "mean lower low water");
   t = t.replace(/\bQLCS\b/g, "quasi-linear convective system");
+  // v3.9.74 (symbol audit): NP after a park name —
+  // "Yosemite NP" reached the voice as "Yosemite
+  // and P" (the letters spelled). The token is never
+  // an English word, and every corpus instance is a
+  // national park.
+  t = t.replace(/\bNP\b/g, "National Park");
   t = t.replace(/\bTSTMS\b/g, "thunderstorms");
   t = t.replace(/\bTSTM\b/g, "thunderstorm");
   t = t.replace(/\bSFC\b/g, "surface");
   t = t.replace(/\bCDFNT\b/g, "cold front");
-  t = t.replace(/\bVS\.(?=\s+[a-z0-9])/g, "versus");
+  t = t.replace(/\bVS\.(?=\s+[A-Za-z0-9])/g, "versus");
   t = t.replace(/\bVS\b/g, "versus");
   t = t.replace(/\bAPPROX\.(?=\s+[a-z0-9])/g, "approximately");
   t = t.replace(/\bAPPROX\b/g, "approximately");
@@ -1442,11 +1527,42 @@ function expandSpokenTerms(text) {
     (m, a, b) => a + " to " + b + " percent");
   t = t.replace(/(\d+(?:\.\d+)?)\s*PCT\b/g, (m, a) => a + " percent");
   t = t.replace(/\bJ\/KG\b/g, "joules per kilogram");
+  // v3.9.74 (symbol audit, Issue 2): hr/hrs — the
+  // token Justin heard spelled out ("the next 24
+  // H R", "the next six H R S"). Rates first, while
+  // the slash is still in the text; then the digit-
+  // anchored forms with the ft/mile singular-plural
+  // discipline; then the bare tokens ("an hr ago").
+  // The token is never an English word, so word
+  // boundaries are guard enough — \bhr\b cannot fire
+  // inside another word ("shrub" has no boundary
+  // before its h). The inch-mark rates (1"/hr) are
+  // NOT this rule's: the quote blocks the digit
+  // adjacency here, and normalizeSpokenUnits takes
+  // them below.
+  t = t.replace(/(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s*\/\s*hrs?\b/gi, "$1 to $2 per hour");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*\/\s*hrs?\b/gi, "$1 per hour");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*hrs\b/gi, "$1 hours");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*hr\b/gi, (m, a) => a + (parseFloat(a) === 1 ? " hour" : " hours"));
+  t = t.replace(/\bhrs\b/gi, "hours");
+  t = t.replace(/\bhr\b/gi, "hour");
   // A US highway number: "US 27" respelled so the voice
   // says the letters as a name, not the pronoun. Digit-
   // locked — the country word is never followed by a bare
   // route number in these products.
   t = t.replace(/\bUS\s+(?=\d)/g, "U.S. ");
+  // v3.9.74 (symbol audit): SR / CR before a route
+  // number — "SR 531" and "CR 220" were spelled out
+  // letter by letter. Digit-locked like the US rule
+  // above: a bare SR or CR with no number after it
+  // is left untouched. The dash-glued forms ("SR-16")
+  // are taken too — this pass runs before the dash
+  // pass, which used to leave "SR 16" as letters.
+  // Pairs with the slash pass for "CR 9/8", which
+  // becomes "County Road 9/8" here and has its
+  // digits spaced there.
+  t = t.replace(/\bSR\s*-?\s*(\d)/g, "State Route $1");
+  t = t.replace(/\bCR\s*-?\s*(\d)/g, "County Road $1");
   return t;
 }
 
@@ -1535,12 +1651,142 @@ function normalizeSpokenUnits(text) {
   // coastal product reached the engine as a stray quote.
   // A " right after a number (or a number range) is
   // inches; a rate slash after it becomes "per hour".
+  // v3.9.74 (symbol audit): the rate rules are value-
+  // aware now — they hardcoded the plural, so the
+  // attested "1"/hr" aired as "1 inches per hour".
+  // The singular follows the END value, the ft/mile
+  // discipline.
   t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*"\s*\/\s*(hour|hr)\b/gi,
-    (m, a, b) => a + " to " + b + " inches per hour");
-  t = t.replace(/(\d+(?:\.\d+)?)\s*"\s*\/\s*(hour|hr)\b/gi, (m, a) => a + " inches per hour");
+    (m, a, b) => a + " to " + b + (parseFloat(b) === 1 ? " inch per hour" : " inches per hour"));
+  t = t.replace(/(\d+(?:\.\d+)?)\s*"\s*\/\s*(hour|hr)\b/gi,
+    (m, a) => a + (parseFloat(a) === 1 ? " inch per hour" : " inches per hour"));
   t = t.replace(/(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*"/g,
     (m, a, b) => a + " to " + b + " inches");
   t = t.replace(/(\d+(?:\.\d+)?)\s*"/g, (m, a) => a + " inches");
+  return t;
+}
+
+/* v3.9.74 (symbol audit, Issue 1): the slash pass.
+   Her pack VOICES the word "slash" for essentially
+   every slash form (measured on the real pack, two
+   transcription passes): office pairs in the spoken
+   head ("Boston/Norton" — 172 of one evening's
+   1,438 alerts), area pairs and triples, prose word
+   pairs (405 tokens in one evening's bodies), and/or
+   (194 times), guarded fractions, crest-history
+   dates, the dual-timezone wrapper in river
+   statements, highway concurrencies, and County
+   Road number pairs. The pass stands at the one
+   speak boundary, after normalizeSpokenUnits (so
+   the "/hr" rates and J/KG are already gone) and
+   before normalizeDashes (so any road form still
+   standing is slash-free before dash handling).
+   Rules in the audit's order — specific shapes
+   first, the word-pair default late, a catch-all
+   last. The invariant: no "/" character reaches
+   the synthesizer. (The audit's rule 2, the MD
+   day/hour Zulu form, lives in expandSpokenTerms
+   before the Zulu rules, where the audit placed
+   it.)
+     1. The dual-timezone wrapper: the slash
+        between two spoken times, and the wrapper's
+        closing slash after the zone word, become
+        comma pauses ("8:15 PM Eastern Time, 7:15
+        PM Central Time, Monday"). Keyed on the
+        expanded zone words; the raw zone-code
+        shape is kept as a fallback anchor so the
+        rule does not depend on expansion order.
+     3. Crest-history dates (12/28/2023) become
+        full spoken dates. The 4-digit year is the
+        guard — no fraction, road, or ratio form
+        has one — and the month/day ranges are
+        validated before the rewrite.
+     4. Guarded fractions become words ("one
+        quarter", "one eighth", "one half", "three
+        eighths"): the denominator must be 2, 3, 4,
+        8, or 16, the numerator smaller than it,
+        and a unit word (or "of a") must follow.
+        The follow-guard is what keeps dates and
+        road numbers out of this rule.
+     5. County Road number pairs ride spaced
+        ("County Road 9 8"), the way route numbers
+        are read.
+     6. Highway concurrencies join with "and"
+        ("US Highway 58 and 258" — concurrent
+        routes are two routes; "and" is the
+        factually right join).
+     7. and/or becomes "and or" — the standard
+        spoken rendering, which preserves both
+        branches of the meaning (reducing it to
+        "or" alone would misstate criteria that
+        trigger on either or both).
+     8. Compass pairs join with "or" in their
+        spoken words (a backing wind is an
+        alternation, so "or", not "and") — both
+        the raw pair and the half-expanded shape
+        the terms pass leaves when the first point
+        stood in a wind or FROM position.
+     9. Every remaining letters/letters pair
+        joins with "and": office pairs are joint
+        offices, area pairs are joint areas, and
+        the prose pairs in the corpus are
+        overwhelmingly conjunctive (the one
+        alternation-flavored pair, rain/snow,
+        denotes a mix in context). Run to a fixed
+        point so triples fully resolve.
+    10. Catch-all: any slash still standing
+        becomes a comma pause, so the invariant
+        holds on text nobody has seen yet — the
+        same defense in depth the dash pass ends
+        with. */
+function normalizeSlashes(text) {
+  let t = String(text);
+  const ZONE_WORDS = "(?:Eastern|Central|Mountain|Pacific|Alaska|Hawaii|Samoa|Atlantic|Chamorro) Time";
+  t = t.replace(new RegExp("(" + ZONE_WORDS + ")\\s*/\\s*(?=\\d)", "g"), "$1, ");
+  t = t.replace(new RegExp("(" + ZONE_WORDS + ")\\s*/\\s*", "g"), "$1, ");
+  t = t.replace(/([AP]M\s+[A-Z]{3,4})\s*\/\s*(?=\d)/g, "$1, ");
+  t = t.replace(/([AP]M\s+[A-Z]{3,4})\s*\/\s*/g, "$1, ");
+  const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December"];
+  t = t.replace(/(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g, (m, mo, d, y) => {
+    const mn = parseInt(mo, 10), dn = parseInt(d, 10);
+    if (mn < 1 || mn > 12 || dn < 1 || dn > 31) return m;
+    return MONTH_NAMES[mn - 1] + " " + dn + ", " + y;
+  });
+  const NUM_WORDS = { 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven",
+    8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve", 13: "thirteen", 14: "fourteen", 15: "fifteen" };
+  const DEN_WORDS = { 2: ["half", "halves"], 3: ["third", "thirds"], 4: ["quarter", "quarters"],
+    8: ["eighth", "eighths"], 16: ["sixteenth", "sixteenths"] };
+  t = t.replace(/(\d+)\/(\d+)(?=\s+(?:of\s+)?(?:a\s+)?(?:mile|miles|inch|inches|foot|feet)\b|\s+(?:nautical\s+)?miles\b|\s+SM\b|\s+NM\b)/g,
+    (m, a, b) => {
+      const num = parseInt(a, 10), den = parseInt(b, 10);
+      const dw = DEN_WORDS[den];
+      if (!dw || num < 1 || num >= den || !NUM_WORDS[num]) return m;
+      return NUM_WORDS[num] + " " + (num === 1 ? dw[0] : dw[1]);
+    });
+  t = t.replace(/(County Road|CR)\s+(\d+)\/(\d+)/g, "$1 $2 $3");
+  t = t.replace(/(Highway|Route|U\.S\.|US|State Route)\s+(\d+)\/(\d+)/g, "$1 $2 and $3");
+  t = t.replace(/\band\/or\b/gi, "and or");
+  if (typeof COMPASS_POINT_WORDS !== "undefined") {
+    t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "\\/" + COMPASS_POINT_REC + "\\b", "g"),
+      (m, a, b) => COMPASS_POINT_WORDS[a] + " or " + COMPASS_POINT_WORDS[b]);
+    // The terms pass expands the FIRST point of a pair
+    // standing in a wind or FROM position ("winds
+    // SW/WSW" arrives here as "winds southwest/WSW"),
+    // so the half-expanded shape is taken too: a
+    // spoken compass word before the slash, a raw
+    // point after it.
+    const COMPASS_WORD_REC = "(" + Object.values(COMPASS_POINT_WORDS).sort((x, y) => y.length - x.length).join("|") + ")";
+    t = t.replace(new RegExp("\\b" + COMPASS_WORD_REC + "\\/" + COMPASS_POINT_REC + "\\b", "g"),
+      (m, w, b) => w + " or " + COMPASS_POINT_WORDS[b]);
+  }
+  for (let i = 0; i < 4; i++) {
+    const next = t.replace(/([A-Za-z]+(?:-[A-Za-z]+)*)\/([A-Za-z]+(?:-[A-Za-z]+)*)/g, "$1 and $2");
+    if (next === t) break;
+    t = next;
+  }
+  t = t.replace(/\s*\/+\s*/g, ", ");
+  t = t.replace(/,\s*,/g, ",");
   return t;
 }
 
@@ -1638,6 +1884,15 @@ function ttsSpeak(text, score) {
   // before lastSpoken is captured, so a repeat re-speaks this
   // exact normalized string (the normalizer is idempotent).
   text = normalizeSpokenUnits(text);
+  // v3.9.74 (symbol audit, Issue 1): the slash
+  // pass — between the unit conversions and the
+  // dash pass (see normalizeSlashes). The "/hr"
+  // rates and J/KG are already gone by here; what
+  // remains is the pairs, fractions, dates, and
+  // wrappers her voice used to read as the word
+  // "slash". It runs before lastSpoken is
+  // captured, like every pass at this boundary.
+  text = normalizeSlashes(text);
   // v3.9.73 (smoothness audit, Problem 3): the dash
   // pass — the last normalization at the boundary,
   // after every unit range has already become "to"
@@ -2949,7 +3204,7 @@ const presenter = {
     const maxWait = Math.min(600000, Math.max(45000, textLen * 800));
     let floorMs = Math.max(3000, textLen * 80);
     // v3.9.73 (smoothness audit, Problem 1): a pack
-    // item's floor is priced in HER units — 54 ms/char
+    // item's floor is priced in HER units — 57 ms/char
     // (PACK_MS_PER_CHAR), the rate her audio actually
     // runs at. The 80 ms/char floor is the device
     // voice's (its engines can signal early, and the
@@ -2958,7 +3213,11 @@ const presenter = {
     // used. The stamp is doSpeak's (__pvPackSpoken);
     // device-voice items keep the 80 ms/char floor
     // exactly as they are.
-    if (this.currentItem && this.currentItem.__pvPackSpoken) floorMs = Math.max(3000, textLen * 54);
+    // v3.9.74 (symbol audit, Issue 3): the constant
+    // moved 54 -> 57 with her length scale (1.0 ->
+    // 1.05, the speed Justin picked from the
+    // samples); this floor carries the same factor.
+    if (this.currentItem && this.currentItem.__pvPackSpoken) floorMs = Math.max(3000, textLen * 57);
     const spokeAt = this.currentSpokeAt || 0;
     const started = Date.now();
     let quietPolls = 0;
@@ -3385,9 +3644,11 @@ window.__onTtsDone = function (pid) {
     // callback, with none of the device-voice floors
     // below. Those floors (80 ms/char here, 100 ms/char
     // in pvAwaitChunkEnd) exist for engines that signal
-    // early; priced against her 54 ms/char delivery they
+    // early; priced against her 57 ms/char delivery they
     // were pure dead air between pieces — the faster she
-    // generated, the longer the chain waited.
+    // generated, the longer the chain waited. (The rate
+    // was 54 at length scale 1.0; v3.9.74 repriced it
+    // to 57 with the 1.05 scale.)
     if (seg && seg.pack) {
       if (pvAdvanceChunk(id)) return;
       pvForget(id);
