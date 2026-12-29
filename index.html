@@ -960,8 +960,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.74";
-const WRT_VERSION_CODE = 132;
+const WRT_VERSION = "3.9.75";
+const WRT_VERSION_CODE = 133;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1328,6 +1328,42 @@ const COMPASS_POINT_WORDS = { N: "north", S: "south", E: "east", W: "west",
   NNE: "north-northeast", ENE: "east-northeast", ESE: "east-southeast", SSE: "south-southeast",
   SSW: "south-southwest", WSW: "west-southwest", WNW: "west-northwest", NNW: "north-northwest" };
 const COMPASS_POINT_REC = "(NNE|NNW|ENE|ESE|SSE|SSW|WSW|WNW|NE|NW|SE|SW|N|S|E|W)";
+/* v3.9.75 (pause audit, Issue 1): the two- and
+   three-letter points on their own — the widened
+   families below claim these in every position the
+   audit attested, while the single letters (N/S/E/W)
+   are claimed only inside the audit's two guarded
+   shapes at the end of the compass block. */
+const COMPASS_POINT23_REC = "(NNE|NNW|ENE|ESE|SSE|SSW|WSW|WNW|NE|NW|SE|SW)";
+/* The widened families share one discipline: the
+   point token itself stays uppercase-only (a
+   lowercase "sw" or "ne" is never a point in these
+   products), while the CONTEXT words around it match
+   in any case. The widened rules therefore run
+   case-insensitively and ask this guard about the
+   point they caught: only an all-caps point expands;
+   anything else is handed back untouched. */
+function compassPointWord(pt) {
+  if (!pt || pt !== pt.toUpperCase()) return null;
+  return COMPASS_POINT_WORDS[pt] || null;
+}
+/* The geographic family's region names: the state
+   names (both cases — the products write "NE
+   Pacific" and "NE PACIFIC" alike) plus the ocean
+   and Arctic names, longest first so a two-word
+   name wins over its own first word. A closed list,
+   so a capitalized street or person name standing
+   after a point is never claimed as a region. */
+let compassRegionRecCache = null;
+function compassRegionRec() {
+  if (compassRegionRecCache) return compassRegionRecCache;
+  const names = Object.values(STATE_NAMES).concat(["Pacific", "Atlantic", "Arctic"]);
+  const forms = [];
+  for (const n of names) { forms.push(n); forms.push(n.toUpperCase()); }
+  forms.sort((a, b) => b.length - a.length);
+  compassRegionRecCache = "(" + forms.join("|") + ")";
+  return compassRegionRecCache;
+}
 /* All-caps words that can stand after MT/ST without being
    a place name — the Mount/Saint guards step aside. */
 const NAME_POSITION_STOP = { THE: 1, AND: 1, INTO: 1, WITH: 1, FROM: 1, TO: 1, OF: 1, IN: 1, ON: 1, FOR: 1,
@@ -1410,10 +1446,18 @@ function expandSpokenTerms(text) {
   // Compass points in position. Movement first: after a
   // movement verb, or right before AT + a speed, the point
   // is a heading — never a state.
-  t = t.replace(new RegExp("\\b(MOVING|HEADED|HEADING|DRIFTING|TRACKING|MOVEMENT)\\s+" + COMPASS_POINT_REC + "\\b", "g"),
-    (m, verb, pt) => verb + " " + COMPASS_POINT_WORDS[pt]);
-  t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "(\\s+AT\\s+\\d)", "g"),
-    (m, pt, rest) => COMPASS_POINT_WORDS[pt] + rest);
+  // v3.9.75 (pause audit, Issue 1): the movement family
+  // gains TRACK/TRACKS, the bare MOVE/MOVES/MOVED
+  // (one attested corpus case: "moved NW off the
+  // Arctic Coast"), and case-insensitive contexts —
+  // "The storm is moving SW" survived the caps-only
+  // rule untouched and the pack spelled the point.
+  // The point itself still has to be all-caps
+  // (compassPointWord is the guard).
+  t = t.replace(new RegExp("\\b(MOVING|MOVE|MOVES|MOVED|HEADED|HEADING|DRIFTING|TRACKING|TRACKS|TRACK|MOVEMENT)\\s+" + COMPASS_POINT_REC + "\\b", "gi"),
+    (m, verb, pt) => { const w = compassPointWord(pt); return w ? verb + " " + w : m; });
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "(\\s+AT\\s+\\d)", "gi"),
+    (m, pt, rest) => { const w = compassPointWord(pt); return w ? w + rest : m; });
   // Streets: the point before an ordinal street number, a
   // named street, or a loop/freeway number is the street's
   // own prefix ("SW 3rd St", "N Main St", "NE Loop 820").
@@ -1422,8 +1466,13 @@ function expandSpokenTerms(text) {
   const STREET_SUFFIX_WORDS = { ST: "Street", STREET: "Street", AVE: "Avenue", AVENUE: "Avenue",
     BLVD: "Boulevard", BOULEVARD: "Boulevard", RD: "Road", ROAD: "Road", DR: "Drive", DRIVE: "Drive",
     LN: "Lane", LANE: "Lane", HWY: "Highway", HIGHWAY: "Highway" };
-  t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "\\s+([A-Z][A-Za-z]*)\\s+(STREET|ST|AVENUE|AVE|BOULEVARD|BLVD|ROAD|RD|DRIVE|DR|LANE|LN|HIGHWAY|HWY)\\b", "g"),
-    (m, pt, name, suf) => COMPASS_POINT_WORDS[pt] + " " + name + " " + (STREET_SUFFIX_WORDS[suf.toUpperCase()] || suf));
+  // v3.9.75: the suffix alternation is case-insensitive
+  // now — "SW Riverside Avenue" survived the caps-only
+  // list (Avenue is neither AVENUE nor AVE to a
+  // case-sensitive match) and the pack spelled the
+  // point. The name and the point keep their guards.
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "\\s+([A-Za-z][A-Za-z]*)\\s+(STREET|ST|AVENUE|AVE|BOULEVARD|BLVD|ROAD|RD|DRIVE|DR|LANE|LN|HIGHWAY|HWY)\\b", "gi"),
+    (m, pt, name, suf) => { const w = compassPointWord(pt); return w ? w + " " + name + " " + (STREET_SUFFIX_WORDS[suf.toUpperCase()] || suf) : m; });
   // The general street-suffix pass (v3.9.74, symbol
   // audit): the compass rule above only fires with a
   // compass prefix, and everywhere else "Smith Rd",
@@ -1441,13 +1490,22 @@ function expandSpokenTerms(text) {
   // is NOT here: the Saint guard above owns it. Hwy
   // takes the number lock instead of a name, like
   // the route rules below.
-  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Rd|RD)(\.)?/g,
+  // v3.9.75 (pause audit, incidental find): every
+  // suffix below now ends in a word boundary before
+  // the optional dot. Without it the Ave rule fired
+  // on the "Ave" PREFIX of the full word "Avenue"
+  // and produced "Riverside Avenuenue"; the Dr rule
+  // had the same shape against "Drive". A boundary
+  // still holds before a real abbreviation dot
+  // ("Ave." keeps its dot group), before a comma,
+  // and at the end of the text.
+  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Rd|RD)\b(\.)?/g,
     (m, name, suf, dot, off, full) => name + " Road" + ftTrailingDot(dot, full, off, m));
-  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Ln|LN)(\.)?/g,
+  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Ln|LN)\b(\.)?/g,
     (m, name, suf, dot, off, full) => name + " Lane" + ftTrailingDot(dot, full, off, m));
-  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Ave|AVE)(\.)?/g,
+  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Ave|AVE)\b(\.)?/g,
     (m, name, suf, dot, off, full) => name + " Avenue" + ftTrailingDot(dot, full, off, m));
-  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Dr|DR)(\.)?/g, (m, name, suf, dot, off, full) => {
+  t = t.replace(/\b([A-Z][A-Za-z]+)\s+(Dr|DR)\b(\.)?/g, (m, name, suf, dot, off, full) => {
     const rest = full.slice(off + m.length);
     if (/^\s*[A-Z]/.test(rest)) return m;
     if (dot && !/^\s*[a-z,]/.test(rest)) return name + " Drive.";
@@ -1458,12 +1516,121 @@ function expandSpokenTerms(text) {
     (m, pt, rest) => COMPASS_POINT_WORDS[pt.toUpperCase()] + rest);
   // Wind positions: the point beside the word WIND(S), or
   // after FROM (THE), is the direction the wind moves.
-  t = t.replace(new RegExp("\\b(WINDS?)\\s+" + COMPASS_POINT_REC + "\\b", "g"),
-    (m, w, pt) => w + " " + COMPASS_POINT_WORDS[pt]);
-  t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "\\s+(WINDS?)\\b", "g"),
-    (m, pt, w) => COMPASS_POINT_WORDS[pt] + " " + w);
-  t = t.replace(new RegExp("\\b(FROM(?:\\s+THE)?)\\s+" + COMPASS_POINT_REC + "\\b", "g"),
-    (m, from, pt) => from + " " + COMPASS_POINT_WORDS[pt]);
+  // v3.9.75 (pause audit, Issue 1): THE WIDENED FAMILIES.
+  // The audit ran 411 real compass sentences through
+  // this chain and every one came out wrong: the rules
+  // above were caps-only in their contexts, so the
+  // Alaska marine wind lines ("SW winds 10 kt",
+  // "becoming SE 35 kt"), every geographic form ("SW
+  // of Alabaster", "the NE Pacific"), and every
+  // mixed-case twin of a covered shape reached the
+  // voice bare — and NE in those positions fell to
+  // expandStates and aired as "Nebraska" ("NE wind"
+  // became "Nebraska wind"). The families below widen
+  // the contexts to any case while the point itself
+  // stays all-caps (compassPointWord), so NE is
+  // claimed HERE, in direction positions, before
+  // expandStates can take it — the exact mirror of
+  // the movement guard. What no family claims
+  // (attribution "by NWS Omaha/Valley NE", "City, NE"
+  // lists) still reaches the state pass, which reads
+  // those as Nebraska, correctly.
+  // The FROM...TO pair first, whole: the FROM rule
+  // alone would take the first point and strand the
+  // second ("from SSW to NNE").
+  t = t.replace(new RegExp("\\b(from)\\s+" + COMPASS_POINT23_REC + "\\s+(to)\\s+" + COMPASS_POINT23_REC + "\\b", "gi"),
+    (m, from, p1, to, p2) => { const w1 = compassPointWord(p1), w2 = compassPointWord(p2); return (w1 && w2) ? from + " " + w1 + " " + to + " " + w2 : m; });
+  t = t.replace(new RegExp("\\b(FROM(?:\\s+THE)?)\\s+" + COMPASS_POINT_REC + "\\b", "gi"),
+    (m, from, pt) => { const w = compassPointWord(pt); return w ? from + " " + w : m; });
+  t = t.replace(new RegExp("\\b(WINDS?)\\s+" + COMPASS_POINT_REC + "\\b", "gi"),
+    (m, w, pt) => { const cw = compassPointWord(pt); return cw ? w + " " + cw : m; });
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT_REC + "\\s+(WINDS?)\\b", "gi"),
+    (m, pt, w) => { const cw = compassPointWord(pt); return cw ? cw + " " + w : m; });
+  // The point before GALE or STORM (the marine
+  // products' other wind shapes: "SE gale to 40 kt").
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT23_REC + "\\s+(gale|storm)\\b", "gi"),
+    (m, pt, w) => { const cw = compassPointWord(pt); return cw ? cw + " " + w : m; });
+  // After the turning verbs — BECOMING was never in
+  // the movement list, and it is the Alaska lines'
+  // commonest shape ("becoming SE 35 kt").
+  t = t.replace(new RegExp("\\b(BECOMING|SHIFTING|VEERING|BACKING)\\s+" + COMPASS_POINT23_REC + "\\b", "gi"),
+    (m, verb, pt) => { const cw = compassPointWord(pt); return cw ? verb + " " + cw : m; });
+  // The point before a bare speed (the WIND bullet
+  // form, "SW 15 to 25 mph") — claimed only when a
+  // wind word stands in the same clause (the text
+  // since the last sentence break or line start), so
+  // a bare point-and-number anywhere else is never
+  // guessed at.
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT23_REC + "\\s+(\\d+(?:\\s*(?:to|-)\\s*\\d+)?\\s*(?:miles per hour|mph|knots?|kt)\\b)", "gi"),
+    (m, pt, spd, off, full) => {
+      const cw = compassPointWord(pt); if (!cw) return m;
+      const back = full.slice(Math.max(0, off - 160), off);
+      const cut = Math.max(back.lastIndexOf("\n"), back.lastIndexOf(". "));
+      const clause = cut >= 0 ? back.slice(cut + 1) : back;
+      return /\bwinds?\b/i.test(clause) ? cw + " " + spd : m;
+    });
+  // Geographic: the point before OF + a capitalized
+  // place ("SW of Alabaster" — tonight's Detroit
+  // areaDesc, the spoken head itself). The capital
+  // is the guard: "SW of 20 kt" style unit strings
+  // have no capital to claim.
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT23_REC + "\\s+(of|OF)\\s+([A-Z][A-Za-z]+)", "g"),
+    (m, pt, ofw, place) => { const cw = compassPointWord(pt); return cw ? cw + " " + ofw + " " + place : m; });
+  // Geographic: the point before a landform noun
+  // ("the SW side of town", "the NE flank").
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT23_REC + "\\s+(portion|part|flank|side|half|section|end|flow|swell)\\b", "gi"),
+    (m, pt, noun) => { const cw = compassPointWord(pt); return cw ? cw + " " + noun : m; });
+  // Geographic: the point directly before a region
+  // name from the closed list ("NE Pacific", "SW
+  // Alaska") — never a street or a person, because
+  // the list is closed.
+  t = t.replace(new RegExp("\\b" + COMPASS_POINT23_REC + "\\s+" + compassRegionRec() + "\\b", "g"),
+    (m, pt, name) => { const cw = compassPointWord(pt); return cw ? cw + " " + name : m; });
+  // Geographic: TO THE / OUT OF THE + the point
+  // ("moves off to the NW away from our coast",
+  // "out of the NW at east coast sites"). The lead
+  // phrase itself is the guard: a bare point after
+  // "to the" is a direction in these products,
+  // never a state (the audit's two attested cases
+  // both stand mid-clause, so no clause-end
+  // condition is imposed — it would fix neither).
+  t = t.replace(new RegExp("\\b(to the|out of the)\\s+" + COMPASS_POINT23_REC + "\\b", "gi"),
+    (m, lead, pt) => { const cw = compassPointWord(pt); return cw ? lead + " " + cw : m; });
+  // Streets without a suffix: the point before two
+  // capitalized name words at a clause position
+  // after a preposition ("on SW Santa Fe") — the
+  // suffix rule above takes every suffixed form
+  // first, and the region rule takes the state
+  // names, so what is left here is a street's name.
+  t = t.replace(new RegExp("\\b(on|along|near|at|off)\\s+" + COMPASS_POINT23_REC + "\\s+([A-Za-z]+)\\s+([A-Za-z]+)", "gi"),
+    (m, lead, pt, w1, w2) => {
+      const cw = compassPointWord(pt);
+      if (!cw || !/^[A-Z]/.test(w1) || !/^[A-Z]/.test(w2)) return m;
+      return lead + " " + cw + " " + w1 + " " + w2;
+    });
+  // Single letters (N/S/E/W), claimed ONLY in the
+  // audit's attested shapes — beside the wind word,
+  // after a turning verb, and before OF + a
+  // capitalized place ("E wind 15 kt", "becoming N
+  // 30 kt", "N of Dangerous Cape": 793 contexts, no
+  // counterexamples) — and never when the letter
+  // touches a digit or a dot: coordinates like
+  // "39.85N" and the dotted "U.S." must not move.
+  // (A digit on the letter's left already fails the
+  // word boundary; the dot is the explicit guard.)
+  const singleLetterClear = (full, off) => !(off > 0 && /[\d.]/.test(full.charAt(off - 1)));
+  t = t.replace(/\b(N|S|E|W)\s+(winds?)\b/gi, (m, pt, w, off, full) => {
+    if (pt !== pt.toUpperCase() || !singleLetterClear(full, off)) return m;
+    return COMPASS_POINT_WORDS[pt] + " " + w;
+  });
+  t = t.replace(/\b(N|S|E|W)\s+(of|OF)\s+([A-Z][A-Za-z]+)/g, (m, pt, ofw, place, off, full) => {
+    if (!singleLetterClear(full, off)) return m;
+    return COMPASS_POINT_WORDS[pt] + " " + ofw + " " + place;
+  });
+  t = t.replace(/\b(BECOMING|SHIFTING|VEERING|BACKING)\s+(N|S|E|W)\b/gi, (m, verb, pt) => {
+    if (pt !== pt.toUpperCase()) return m;
+    return verb + " " + COMPASS_POINT_WORDS[pt];
+  });
   // v3.9.74 (symbol audit, slash rule 2): the MD
   // day/hour Zulu form — "28/22-23z" is the day, then
   // the hour window — runs BEFORE the plain Zulu
@@ -3217,7 +3384,10 @@ const presenter = {
     // moved 54 -> 57 with her length scale (1.0 ->
     // 1.05, the speed Justin picked from the
     // samples); this floor carries the same factor.
-    if (this.currentItem && this.currentItem.__pvPackSpoken) floorMs = Math.max(3000, textLen * 57);
+    // v3.9.75 (pause audit, Issue 3): 57 -> 62 with
+    // the 1.15 length scale of sample C, the same
+    // factor as the native PACK_MS_PER_CHAR.
+    if (this.currentItem && this.currentItem.__pvPackSpoken) floorMs = Math.max(3000, textLen * 62);
     const spokeAt = this.currentSpokeAt || 0;
     const started = Date.now();
     let quietPolls = 0;
@@ -10870,9 +11040,17 @@ function lsrCountyUnit(stateCode) {
    ("Byron", "The Forks") do not match the shape and pass
    through untouched. */
 const LSR_DIR_WORDS = { N: "north", NE: "northeast", E: "east", SE: "southeast",
-  S: "south", SW: "southwest", W: "west", NW: "northwest" };
+  S: "south", SW: "southwest", W: "west", NW: "northwest",
+  NNE: "north-northeast", ENE: "east-northeast", ESE: "east-southeast", SSE: "south-southeast",
+  SSW: "south-southwest", WSW: "west-southwest", WNW: "west-northwest", NNW: "north-northwest" };
 function lsrCitySpoken(city) {
-  const m = String(city || "").match(/^(\d+(?:\.\d+)?)\s+(N|NE|E|SE|S|SW|W|NW)\s+(.+)$/);
+  // v3.9.75 (pause audit, Issue 1): the city field's
+  // direction set is the full 16 points now — the
+  // 8-point regex passed "3 NNE Franklin" through
+  // raw, and the pack spelled the point. The
+  // alternation lists the three-letter points first
+  // so a long point wins over its own prefix.
+  const m = String(city || "").match(/^(\d+(?:\.\d+)?)\s+(NNE|NNW|ENE|ESE|SSE|SSW|WSW|WNW|NE|NW|SE|SW|N|E|S|W)\s+(.+)$/);
   if (!m) return city;
   const dist = parseFloat(m[1]) === 1 ? "1 mile" : m[1] + " miles";
   return dist + " " + LSR_DIR_WORDS[m[2]] + " of " + m[3];
