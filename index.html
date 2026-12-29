@@ -967,8 +967,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.68";
-const WRT_VERSION_CODE = 126;
+const WRT_VERSION = "3.9.69";
+const WRT_VERSION_CODE = 127;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1616,7 +1616,18 @@ function ttsSpeak(text, score) {
 
 /* The device voice itself, under a page speaker id issued
    by ttsSpeak. Returns the id when the native side accepted
-   the utterance, null when the voice isn't ready yet. */
+   the utterance, null when the voice isn't ready yet.
+   v3.9.69 (mid-report audit): every speak now carries the
+   PRESENTER ITEM's stable key to the native side (see
+   pvPendingItemKey, set by doSpeak just before it calls
+   ttsSpeak). The key is what lets the native pack layer
+   hold its promise per REPORT rather than per piece: once
+   her voice has spoken any piece of an item, no later
+   piece of that same item can ever fall to the device
+   voice — it can only pause, retry, or restart the item
+   in her voice. A parked item keeps its key across the
+   urgent-preemption resume, because the key lives on the
+   item object itself. */
 function ttsSpeakNative(text, score, id) {
   // v3.9.58 (item B): a long text is spoken as a chain of
   // sentence-boundary chunks under this one page id (see
@@ -1635,32 +1646,27 @@ function ttsSpeakNative(text, score, id) {
   // decision mirrors the native routing exactly (the
   // chosen pack proven and active), so a piece is handed
   // whole precisely when the pack will stream it; if the
-  // pack dies between the check and the speak, the native
-  // side falls the WHOLE piece back to the device voice,
-  // as the audit's design specifies. The device voice
-  // keeps the 300-char chain, exactly as it always has.
+  // pack cannot even START the piece, the native side
+  // hands the whole piece to the device voice before she
+  // has said a word of it — and if she has already spoken
+  // an earlier piece of this item, it does not hand off
+  // at all (v3.9.69). The device voice keeps the 300-char
+  // chain, exactly as it always has.
+  const pvItemKey = pvPendingItemKey;
+  pvPendingItemKey = null;
   const pvChunksForText = packStreamingNow() ? pvStreamChunks(text) : pvSplitChunks(text);
   if (pvChunksForText.length > 1) {
-    pvChunks[id] = { chunks: pvChunksForText, idx: 0, score: score };
+    pvChunks[id] = { chunks: pvChunksForText, idx: 0, score: score, itemKey: pvItemKey, wedgeRestarts: 0 };
     if (pvSpeakChunk(id)) return id;
     pvForget(id);
     return null;
   }
-  try {
-    if (typeof LynxosTts !== "undefined" && LynxosTts.speak) {
-      let pid = null;
-      // v3.9.26: narration items carry their score natively so emergencies
-      // get the firmer delivery. A distinct method name, not an overload —
-      // the WebView JS bridge resolves overloads unreliably on some TVs.
-      // Callers without a score keep the plain speak() at standard delivery.
-      if (typeof score === "number" && LynxosTts.speakWithScore) {
-        pid = LynxosTts.speakWithScore(text, score);
-      } else {
-        pid = LynxosTts.speak(text);
-      }
-      if (pid) { pvIdMap[pid] = id; return id; }
-    }
-  } catch (e) {}
+  const pid = pvBridgeSpeak(text, score, pvItemKey);
+  if (pid) {
+    pvIdMap[pid] = id;
+    pvItemText[id] = { text: text, score: score, itemKey: pvItemKey, wedgeRestarts: 0 };
+    return id;
+  }
   return null;
 }
 
@@ -1700,8 +1706,48 @@ function ttsSpeakNative(text, score, id) {
    has far less to cover; the device voice takes the same
    chunks, exactly as it always has — the chain is shared. */
 const PV_CHUNK_MAX = 300;
-const pvChunks = {};  // page speaker id -> { chunks, idx, score }
-const pvLiveSeg = {}; // page speaker id -> { len, at, idx, count }
+const pvChunks = {};  // page speaker id -> { chunks, idx, score, itemKey, wedgeRestarts }
+const pvLiveSeg = {}; // page speaker id -> { len, at, idx, count, pack }
+
+/* v3.9.69 (mid-report audit): the presenter item's stable
+   key. doSpeak stamps it onto the item object the first
+   time the item speaks and parks it in pvPendingItemKey
+   for the ttsSpeak call it is about to make; ttsSpeakNative
+   consumes it and every piece of the item carries it to
+   the native side from then on. Because the key lives on
+   the item, an urgent preemption that parks the item and
+   resumes it later keeps the SAME key — the native pack
+   layer's never-switch commitment therefore covers the
+   whole report, however it was interrupted by the app's
+   own rules. pvItemText remembers a single-speak item's
+   text so the wedge restart below can re-speak it whole. */
+let pvItemKeySeq = 0;
+let pvPendingItemKey = null;
+const pvItemText = {}; // page speaker id -> { text, score, itemKey, wedgeRestarts }
+
+/* The one bridge hand for report speech: with the item
+   key when the native side offers the item-carrying
+   methods (v3.9.69), in the pre-v3.9.69 shapes otherwise —
+   the two ship in one build, so the fallback exists only
+   so a mixed page/native pair can never lose speech. */
+function pvBridgeSpeak(text, score, itemKey) {
+  try {
+    if (typeof LynxosTts === "undefined" || !LynxosTts.speak) return null;
+    if (itemKey && typeof LynxosTts.speakItemWithScore === "function" && typeof score === "number") {
+      return LynxosTts.speakItemWithScore(text, score, itemKey);
+    }
+    if (itemKey && typeof LynxosTts.speakItem === "function") {
+      return LynxosTts.speakItem(text, itemKey);
+    }
+    if (typeof score === "number" && LynxosTts.speakWithScore) {
+      // v3.9.26: narration items carry their score natively so emergencies
+      // get the firmer delivery. A distinct method name, not an overload —
+      // the WebView JS bridge resolves overloads unreliably on some TVs.
+      return LynxosTts.speakWithScore(text, score);
+    }
+    return LynxosTts.speak(text);
+  } catch (e) { return null; }
+}
 
 function pvSplitChunks(text, maxOverride) {
   const max = maxOverride || PV_CHUNK_MAX;
@@ -1770,19 +1816,13 @@ function pvSpeakChunk(id) {
   const sess = pvChunks[id];
   if (!sess) return null;
   const chunk = sess.chunks[sess.idx];
-  let pid = null;
-  try {
-    if (typeof LynxosTts !== "undefined" && LynxosTts.speak) {
-      if (typeof sess.score === "number" && LynxosTts.speakWithScore) {
-        pid = LynxosTts.speakWithScore(chunk, sess.score);
-      } else {
-        pid = LynxosTts.speak(chunk);
-      }
-    }
-  } catch (e) { pid = null; }
+  // v3.9.69: the chunk rides the shared bridge hand, with
+  // the item's key — every piece of the item names the
+  // same report to the native side.
+  const pid = pvBridgeSpeak(chunk, sess.score, sess.itemKey);
   if (pid) {
     pvIdMap[pid] = id;
-    pvLiveSeg[id] = { len: chunk.length, at: Date.now(), idx: sess.idx, count: sess.chunks.length };
+    pvLiveSeg[id] = { len: chunk.length, at: Date.now(), idx: sess.idx, count: sess.chunks.length, pack: packStreamingNow() };
     // v3.9.68: the v3.9.67 synthesize-ahead prepare is
     // GONE — the pack streams each piece as it plays it,
     // so there is no next-chunk synthesis left to bank.
@@ -1851,7 +1891,60 @@ function pvSegmentFor(id) { return pvLiveSeg[id] || null; }
 function pvForget(id) {
   try { delete pvChunks[id]; } catch (e) {}
   try { delete pvLiveSeg[id]; } catch (e) {}
+  try { delete pvItemText[id]; } catch (e) {}
 }
+
+/* v3.9.69 (mid-report audit): the native pack layer's
+   restart signal. Her voice stopped mid-item — the engine
+   wedged after she had already spoken part of the report,
+   or died under a committed item — and the WHOLE item is
+   to be read again from the start as a fresh attempt, in
+   whichever voice the native routing now chooses: hers,
+   when she can speak again; the device voice only when
+   the pack has latched off entirely, and then the whole
+   report from its first word, never a continuation in a
+   second voice. The native side has already written the
+   Reports entry and dropped the dead utterance WITHOUT
+   resolving it, so the restart speaks piece one under a
+   fresh native id and the item completes through the
+   ordinary finish path. One restart per item: a second
+   signal resolves the item with what was spoken rather
+   than looping on a dead engine (its entry is written). */
+window.__onPackItemRestart = function (pid) {
+  try {
+    const id = pvIdMap[pid] || pid;
+    const sess = pvChunks[id];
+    if (sess) {
+      if ((sess.wedgeRestarts || 0) >= 1) {
+        pvForget(id);
+        try { presenter.onUtteranceDone(id); } catch (e) {}
+        return;
+      }
+      sess.wedgeRestarts = (sess.wedgeRestarts || 0) + 1;
+      sess.idx = 0;
+      if (pvSpeakChunk(id)) {
+        try { presenter.noteSpeechSegment(id); } catch (e) {}
+        return;
+      }
+      pvForget(id);
+      try { presenter.onUtteranceDone(id); } catch (e) {}
+      return;
+    }
+    const single = pvItemText[id];
+    if (single) {
+      if ((single.wedgeRestarts || 0) >= 1) {
+        try { delete pvItemText[id]; } catch (e) {}
+        try { presenter.onUtteranceDone(id); } catch (e) {}
+        return;
+      }
+      single.wedgeRestarts = (single.wedgeRestarts || 0) + 1;
+      const npid = pvBridgeSpeak(single.text, single.score, single.itemKey);
+      if (npid) { pvIdMap[npid] = id; return; }
+      try { delete pvItemText[id]; } catch (e) {}
+      try { presenter.onUtteranceDone(id); } catch (e) {}
+    }
+  } catch (e) {}
+};
 
 function ttsStop() {
   // v3.9.58 (item B): a stop cancels any chunk chain too — a
@@ -1859,6 +1952,7 @@ function ttsStop() {
   // resume a report the app has already put down.
   for (const k in pvChunks) { try { delete pvChunks[k]; } catch (e) {} }
   for (const k in pvLiveSeg) { try { delete pvLiveSeg[k]; } catch (e) {} }
+  for (const k in pvItemText) { try { delete pvItemText[k]; } catch (e) {} }
   try { if (typeof LynxosTts !== "undefined" && LynxosTts.stop) LynxosTts.stop(); } catch (e) {}
 }
 
@@ -2203,6 +2297,15 @@ const presenter = {
       // v3.9.50: the Repeat slot before this item claims it (the
       // idle notice's claim is undone below, beside lastMove).
       const prevSpokenText = voice.lastSpoken, prevSpokenMove = voice.lastMove;
+      // v3.9.69 (mid-report audit): the item's stable key
+      // is stamped on the item itself and parked for the
+      // ttsSpeak below, so every piece of this report —
+      // including a resumption after an urgent park, which
+      // re-enters here with the same item object — carries
+      // the same identity to the native side (see
+      // pvPendingItemKey beside the chunk machinery).
+      if (!item.__pvItemKey) item.__pvItemKey = "item" + (++pvItemKeySeq);
+      pvPendingItemKey = item.__pvItemKey;
       const id = ttsSpeak(item.text, item.score);
       if (!id) {
         // Device voice still warming up: put the item back and wait — never skip.
@@ -2317,7 +2420,7 @@ const presenter = {
       // (The soft "still waiting" entry below keeps the
       // whole-report bound: it speaks about the report.)
       const seg0 = (typeof pvSegmentFor === "function") ? pvSegmentFor(id) : null;
-      const firstBound = seg0 ? Math.min(300000, Math.max(30000, seg0.len * 100 + 15000)) : bound;
+      const firstBound = seg0 ? Math.min(300000, Math.max(30000, seg0.len * 100 + 15000 + (seg0.pack ? 135000 : 0))) : bound;
       if (this.fallbackTimer) clearTimeout(this.fallbackTimer);
       this.fallbackTimer = setTimeout(() => this.reconcileUtterance(item, id), firstBound);
       // v3.9.35: a freeze gets named WHILE it is happening. If the
@@ -2563,7 +2666,7 @@ const presenter = {
     this.reconcileSilence = null;
     if (this.fallbackTimer) clearTimeout(this.fallbackTimer);
     const item = this.currentItem;
-    const bound = Math.min(300000, Math.max(30000, seg.len * 100 + 15000));
+    const bound = Math.min(300000, Math.max(30000, seg.len * 100 + 15000 + (seg.pack ? 135000 : 0)));
     this.fallbackTimer = setTimeout(() => this.reconcileUtterance(item, id), bound);
   },
 
@@ -2699,7 +2802,14 @@ const presenter = {
     const seg = (typeof pvSegmentFor === "function") ? pvSegmentFor(id) : null;
     const segLen = seg ? seg.len : item.text.length;
     const segAt = seg ? seg.at : (this.currentSpokeAt || Date.now());
-    const segBoundMs = Math.min(300000, Math.max(30000, segLen * 100 + 15000));
+    // v3.9.69: a pack segment's bounds carry a 135 s
+    // allowance over the classic ones, so they sit outside
+    // every native bound (the 45 s pre-start deadline, the
+    // 90 s pre-make bound, the 120 s wedge bound): the
+    // native side's own priced bounds always act first,
+    // and this safeguard stays the backstop for a native
+    // layer too wedged to fire its own timers.
+    const segBoundMs = Math.min(300000, Math.max(30000, segLen * 100 + 15000 + (seg && seg.pack ? 135000 : 0)));
     const segElapsed = Date.now() - segAt;
     if (segElapsed + 250 < segBoundMs) {
       // The timer that brought us here was armed against an
@@ -2718,7 +2828,7 @@ const presenter = {
       speaking = (typeof LynxosTts !== "undefined" && LynxosTts.isSpeaking) ?
         !!LynxosTts.isSpeaking() : false;
     } catch (e) { speaking = false; }
-    const hardCapMs = Math.min(600000, Math.max(45000, segLen * 800));
+    const hardCapMs = Math.min(600000, Math.max(45000, segLen * 800)) + (seg && seg.pack ? 135000 : 0);
     const elapsed = Date.now() - (this.currentSpokeAt || Date.now());
     if (speaking) {
       // A live reading clears any silence evidence: the rule
@@ -3037,6 +3147,10 @@ window.__onTtsDone = function (pid) {
   } else if (sess) {
     pvForget(id);
   }
+  // v3.9.69: a finished single-speak item leaves its
+  // restart record behind too (pvForget already did this
+  // for the chunked path above).
+  try { delete pvItemText[id]; } catch (e) {}
   presenter.onUtteranceDone(id);
 };
 
