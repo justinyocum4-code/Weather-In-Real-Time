@@ -70,7 +70,7 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
-      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.76)
+      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.77)
         run: |
           set -euo pipefail
           mkdir -p voice-assets app-libs music-assets
@@ -253,6 +253,10 @@ jobs:
                           android:name="android.support.FILE_PROVIDER_PATHS"
                           android:resource="@xml/file_paths" />
                   </provider>
+                  <service
+                      android:name="com.weatherrealtime.app.VoiceService"
+                      android:process=":voice"
+                      android:exported="false"/>
               </application>
           </manifest>
           EOF
@@ -367,20 +371,69 @@ jobs:
               private final java.util.Map<String, String> utteranceAliases = new java.util.HashMap<String, String>();
               /* v3.9.62: an optional in-app Piper voice pack (Joe
                  first; the Lynxos voice since v3.9.65, and hers
-                 alone since v3.9.66 retired him). The engine
-                 is held directly by MainActivity and used on worker threads;
-                 there is deliberately no bound speech service. The v3.9.3 to
-                 v3.9.17 KittenTTS service died at construction/bind and was
-                 deleted in v3.9.18, so this design removes that failure mode:
-                 construction, synthesis, and AudioTrack playback all happen
-                 in this process, and every failure falls back to the device
-                 voice path below. */
+                 alone since v3.9.66 retired him).
+                 v3.9.77 (TV audit, fix (b)5): the engine no longer
+                 lives in this process. The v3.9.62 design removed
+                 the bound service because the v3.9.3 to v3.9.17
+                 KittenTTS service died at construction/bind; the
+                 TV audit priced the other side of that trade: an
+                 in-process native death (the 32-bit sherpa stack
+                 on Justin's TV, Dec 29) takes the whole app with
+                 it, silently, and no Java catch can stop it. So
+                 construction, the proof synthesis, and every
+                 runtime synthesis now run in VoiceService, a
+                 bound service in its own :voice process, and
+                 this process keeps everything else: the state
+                 machine, the commitment bookkeeping, and the
+                 AudioTrack playback. Synthesized audio crosses
+                 between the processes as FILES under the app's
+                 files dir (voice-audio/), never as Binder
+                 payloads. If the :voice process dies or wedges,
+                 this process sees a disconnect or a timeout,
+                 writes it to Reports, restarts the process, and
+                 carries on with the device voice — a pack
+                 failure can no longer close the app. Extraction
+                 stays here: it is pure I/O, no native code. */
               private final Object packLock = new Object();
               private final java.util.concurrent.ExecutorService packExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
               private volatile java.util.concurrent.ExecutorService packSynthExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
               private static final String PACK_TEST_TEXT = "The National Weather Service has issued a severe thunderstorm warning for Johnson County until 8:45 PM.";
+              /* v3.9.77 (TV audit, fix (a)3): the proof budgets
+                 are split, and priced per ABI. Extraction has
+                 its OWN budget now — it used to share the one
+                 60 s init budget with construction. Extraction
+                 is pure I/O (63.5 MB plus a 355-file tree
+                 copied to flash) and gets a generous bound of
+                 its own, so slow TV flash cannot eat the
+                 construction budget. Construction and the test
+                 synthesis keep the phone-proven 60 s / 20 s on
+                 64-bit and scale up on 32-bit (180 s / 60 s):
+                 the same work on the TV's 32-bit build runs at
+                 a pace this project has never measured
+                 (audit §2). */
+              private static final long PACK_EXTRACT_TIMEOUT_MS = 120000L;
+              private static final long PACK_EXTRACT_TIMEOUT_MS_32 = 240000L;
               private static final long PACK_INIT_TIMEOUT_MS = 60000L;
+              private static final long PACK_INIT_TIMEOUT_MS_32 = 180000L;
               private static final long PACK_TEST_TIMEOUT_MS = 20000L;
+              private static final long PACK_TEST_TIMEOUT_MS_32 = 60000L;
+              /* v3.9.77 (TV audit, fix (c)7): the bounded
+                 auto-retry that replaces the permanent
+                 per-version failed latch. A failed pack earns
+                 at most PACK_MAX_AUTO_ATTEMPTS automatic
+                 proofs per version, and becomes due again only
+                 when its last failure is at least
+                 PACK_RETRY_STALE_MS old or after
+                 PACK_RETRY_CLEAN_BOOTS clean boots on the
+                 device voice (counted at most once per
+                 PACK_CLEAN_BOOT_SPACING_MS, so a renderer
+                 recreate inside one session cannot farm the
+                 gate). A deliberate Settings pick (rail C) is
+                 never gated by any of this. */
+              private static final int PACK_MAX_AUTO_ATTEMPTS = 3;
+              private static final long PACK_RETRY_STALE_MS = 3600000L;
+              private static final int PACK_RETRY_CLEAN_BOOTS = 2;
+              private static final long PACK_CLEAN_BOOT_SPACING_MS = 600000L;
               /* v3.9.69 (mid-report audit): the never-switch numbers.
                  PACK_MS_PER_CHAR is her pack's measured audio rate
                  (the longform proof: 4,448 chars made 237.4 s of
@@ -492,7 +545,13 @@ jobs:
                   final String keyPrefix;
                   final float noiseScale;
                   final float noiseScaleW;
-                  volatile com.k2fsa.sherpa.onnx.OfflineTts tts = null;
+                  // v3.9.77: the engine itself lives in the
+                  // :voice process now (see VoiceService); what
+                  // this process holds is the handle state — a
+                  // constructed engine is up over there, and the
+                  // sample rate it reported at construction.
+                  volatile boolean engineUp = false;
+                  volatile int engineRate = 0;
                   volatile boolean active = false;
                   volatile boolean sessionOff = false;
                   volatile boolean proveRunning = false;
@@ -595,6 +654,66 @@ jobs:
               // entry is written on a CHANGE of route, not
               // per report.
               private volatile String packLastRoute = "";
+              /* v3.9.77: the :voice process client. voiceSvc is
+                 the Messenger for VoiceService once bound.
+                 Requests are correlated by an int id and
+                 answered on a dedicated reply thread, so no
+                 bridge or UI thread ever waits on the voice
+                 process; every wait a caller makes carries the
+                 budget its call site already prices. A request
+                 that outlives its budget is aborted, and a
+                 process that dies completes every pending
+                 request with the death — no caller can hang on
+                 a dead binding. The only payloads on the wire
+                 are small Bundles (ids, paths, counts); the
+                 audio itself always travels as a file. */
+              private static final int VOICE_MSG_RESULT = 100;
+              private static final int VOICE_MSG_CONSTRUCT = 1;
+              private static final int VOICE_MSG_GENERATE_SEGMENT = 2;
+              private static final int VOICE_MSG_GENERATE_WHOLE = 3;
+              private static final int VOICE_MSG_RELEASE = 4;
+              private static final int VOICE_MSG_ABORT = 5;
+              private static final int VOICE_MSG_DIE = 6;
+              private static class VoicePending {
+                  final int reqId;
+                  final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+                  volatile android.os.Bundle result = null;
+                  volatile boolean died = false;
+                  VoicePending(int reqId) { this.reqId = reqId; }
+              }
+              /* The pump's reader state for one generation: the
+                 open file and how many of its samples have
+                 already been offered to the block queue. */
+              private static class VoicePump {
+                  java.io.RandomAccessFile raf = null;
+                  long delivered = 0;
+              }
+              private final Object voiceLock = new Object();
+              private final java.util.Map<Integer, VoicePending> voicePending = new java.util.concurrent.ConcurrentHashMap<Integer, VoicePending>();
+              private final java.util.concurrent.atomic.AtomicInteger voiceReqSeq = new java.util.concurrent.atomic.AtomicInteger(0);
+              private volatile android.os.Messenger voiceSvc = null;
+              private volatile android.os.Messenger voiceReplyMessenger = null;
+              private volatile android.os.HandlerThread voiceReplyThread = null;
+              private volatile boolean voiceBindWanted = false;
+              private volatile boolean voiceDied = false;
+              // The pack whose engine the death took, and the
+              // pack whose restoration is in flight — a live
+              // piece waits on the second while the first is
+              // what the rebind will rebuild.
+              private volatile String voiceRestorePackId = null;
+              private volatile String voiceRestoringPackId = null;
+              private volatile int voiceRebindStep = 0;
+              private final Runnable voiceRebindRunnable = new Runnable() {
+                  @Override public void run() { voiceBind(); }
+              };
+              private final android.content.ServiceConnection voiceConn = new android.content.ServiceConnection() {
+                  @Override public void onServiceConnected(android.content.ComponentName name, android.os.IBinder binder) {
+                      voiceOnConnected(binder);
+                  }
+                  @Override public void onServiceDisconnected(android.content.ComponentName name) {
+                      voiceOnProcessDied();
+                  }
+              };
               private static class PackLive {
                   final String pid;
                   final String text;
@@ -732,17 +851,38 @@ jobs:
                          whose renderer is gone may not be reused. A
                          second death inside two minutes does NOT
                          recreate again: returning false there lets the
-                         system end the process instead of looping. */
+                         system end the process instead of looping.
+                         v3.9.77 (TV audit, fix (b)6): the entry is
+                         split by what actually happened. didCrash()
+                         separates a renderer crash from the system
+                         killing the renderer, and the ending case —
+                         the second death, where this callback
+                         returns false and the system ends the whole
+                         process — gets its own sentence, written
+                         BEFORE the return, into the same durable
+                         store (it commits synchronously, so the
+                         record survives the death it describes).
+                         Until now both deaths shared the reload
+                         sentence, and a screenshot could not tell
+                         "the app reloaded" from "the app was ended". */
                       @Override
                       public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
-                          reportProblem("App: the screen reloaded and the tour restarted.");
+                          boolean crashed = false;
+                          try { crashed = detail != null && detail.didCrash(); } catch (Exception ignored) {}
+                          boolean ending = false;
                           try {
                               android.content.SharedPreferences p = getSharedPreferences("weather_realtime", MODE_PRIVATE);
                               long lastRestart = p.getLong("renderer_restart_at", 0);
                               long nowMs = System.currentTimeMillis();
-                              if (nowMs - lastRestart < 120000) return false;
-                              p.edit().putLong("renderer_restart_at", nowMs).commit();
+                              if (nowMs - lastRestart < 120000) ending = true;
+                              else p.edit().putLong("renderer_restart_at", nowMs).commit();
                           } catch (Exception ignored) {}
+                          if (ending) {
+                              reportProblem("App: the screen " + (crashed ? "crashed" : "was stopped by the system") + " twice in two minutes, so the system is ending the app. Reopen it and it will pick up where it left off.");
+                              return false;
+                          }
+                          reportProblem("App: the screen reloaded and the tour restarted.");
+                          if (crashed) reportProblem("App: the screen process crashed, so the screen reloaded.");
                           try { recreate(); } catch (Exception ignored) {}
                           return true;
                       }
@@ -1005,12 +1145,34 @@ jobs:
                       /* The line names who is speaking: the chosen pack
                          when it is live, else the device voice and its
                          engine (Google, Samsung, or the system default),
-                         so Settings says plainly who is talking. */
+                         so Settings says plainly who is talking.
+                         v3.9.77 (TV audit, fix (c)8): when the stored
+                         choice is a pack that is NOT live, the line
+                         now says so in words, with the reason — until
+                         now it silently read "Device voice" beside a
+                         toggle that named the pack, and the reason
+                         lived only in Reports. The stored choice
+                         itself is never rewritten by any of this. */
                       @JavascriptInterface
                       public String getVoiceInfo() {
                           try {
                               PackState chosenPack = packChosenState();
-                              if (chosenPack != null && chosenPack.active && !chosenPack.sessionOff) return chosenPack.infoLabel;
+                              if (chosenPack != null && chosenPack.active && !chosenPack.sessionOff && chosenPack.engineUp) return chosenPack.infoLabel;
+                              if (chosenPack != null) {
+                                  if ("failed".equals(packHealth(chosenPack))) {
+                                      String reason = "";
+                                      try { reason = packPrefs().getString(chosenPack.keyPrefix + "pack_state_reason", ""); } catch (Exception ignored) {}
+                                      String line = chosenPack.infoName + " is selected, but it is off after a failed start \u2014 the device voice is reading.";
+                                      if (reason != null && reason.length() > 0) line += " Reason: " + reason + ".";
+                                      line += packAttempts(chosenPack) < PACK_MAX_AUTO_ATTEMPTS
+                                          ? " It will be tried again on a later start."
+                                          : " It will not be tried again on its own for this version; you can try it again from the voice setting above.";
+                                      return line;
+                                  }
+                                  if (chosenPack.active && !chosenPack.sessionOff) return chosenPack.infoName + " is selected and is restarting \u2014 the device voice is reading until it is back.";
+                                  if (chosenPack.sessionOff) return chosenPack.infoName + " is selected, but it is off for now \u2014 the device voice is reading.";
+                                  return chosenPack.infoName + " is selected and starts after its opening test \u2014 the device voice is reading until then.";
+                              }
                               String eng = engineLabel(ttsEnginePkg);
                               if (eng != null && eng.length() > 0) return "Device voice (" + eng + ")";
                               return "Device voice";
@@ -1748,6 +1910,37 @@ jobs:
                       return pi.versionCode;
                   } catch (Exception e) { return -1; }
               }
+              /* v3.9.77 (TV audit, fix (a)2/(a)3): the ABI
+                 answers the proof prices itself from. A 32-bit
+                 process — the Onn TV's Android runs armeabi-v7a
+                 only — constructs the engine with ONE thread
+                 (the 32-bit threading/atomics surface is the
+                 most suspect class in the audit, and the TV can
+                 afford the synthesis-speed cost: the ratio
+                 machinery adapts deadlines to the measured
+                 pace) and takes the scaled-up budgets; a 64-bit
+                 process keeps the phone-proven 2 threads and
+                 the original budgets. The primary ABI is also
+                 stamped into the proof record, so a death
+                 mid-proof is reported with the build it died
+                 on. */
+              private static boolean packIs32Bit() {
+                  try {
+                      String[] abis = android.os.Build.SUPPORTED_64_BIT_ABIS;
+                      return abis == null || abis.length == 0;
+                  } catch (Exception e) { return false; }
+              }
+              private static String packPrimaryAbi() {
+                  try {
+                      String[] abis = android.os.Build.SUPPORTED_ABIS;
+                      if (abis != null && abis.length > 0 && abis[0] != null) return abis[0];
+                  } catch (Exception ignored) {}
+                  return "unknown";
+              }
+              private static int packNumThreads() { return packIs32Bit() ? 1 : 2; }
+              private static long packExtractBudgetMs() { return packIs32Bit() ? PACK_EXTRACT_TIMEOUT_MS_32 : PACK_EXTRACT_TIMEOUT_MS; }
+              private static long packInitBudgetMs() { return packIs32Bit() ? PACK_INIT_TIMEOUT_MS_32 : PACK_INIT_TIMEOUT_MS; }
+              private static long packTestBudgetMs() { return packIs32Bit() ? PACK_TEST_TIMEOUT_MS_32 : PACK_TEST_TIMEOUT_MS; }
               private String packHealth(PackState ps) {
                   try {
                       android.content.SharedPreferences p = packPrefs();
@@ -1771,16 +1964,133 @@ jobs:
               private void packBootMarkerClear(PackState ps) {
                   try { packPrefs().edit().remove(ps.keyPrefix + "pack_boot_attempt").commit(); } catch (Exception ignored) {}
               }
+              /* v3.9.77 (TV audit, fix (b)6): the proof's stage
+                 record. Written as the proof advances —
+                 extract, then construct, then generate — with
+                 the process's primary ABI and whether the
+                 proof was a deliberate Settings test, and
+                 cleared whenever the proof ends in this
+                 process. If the process dies mid-proof, the
+                 marker heal below reads the stage back and
+                 names it: the record is the only witness a
+                 native death leaves. */
+              private void packProofStageSet(PackState ps, String stage, boolean toggle) {
+                  try {
+                      packPrefs().edit()
+                          .putString(ps.keyPrefix + "proof_stage", stage)
+                          .putString(ps.keyPrefix + "proof_abi", packPrimaryAbi())
+                          .putBoolean(ps.keyPrefix + "proof_toggle", toggle)
+                          .commit();
+                  } catch (Exception ignored) {}
+              }
+              private void packProofStageClear(PackState ps) {
+                  try {
+                      packPrefs().edit()
+                          .remove(ps.keyPrefix + "proof_stage")
+                          .remove(ps.keyPrefix + "proof_abi")
+                          .remove(ps.keyPrefix + "proof_toggle")
+                          .commit();
+                  } catch (Exception ignored) {}
+              }
+              /* v3.9.77 (TV audit, fix (c)7): the bounded
+                 auto-retry's bookkeeping — the attempt count
+                 (earned under a versionCode, like the health),
+                 the last-failure stamp, and the clean-boot
+                 count. Attempts are counted at a proof's
+                 START (a death mid-proof never reaches its
+                 finish, and the heal must find the attempt
+                 already counted); a deliberate Settings test
+                 is the user's own knock and is never counted.
+                 Every failure landing — a graceful proof
+                 failure, an engine that stopped mid-session,
+                 a death the heal found — restarts both retry
+                 clocks through packFailureStamp. A passed
+                 proof resets the slate (packRetryReset). */
+              private int packAttempts(PackState ps) {
+                  try {
+                      android.content.SharedPreferences p = packPrefs();
+                      if (p.getInt(ps.keyPrefix + "pack_attempts_version", -1) != packAppVersionCode()) return 0;
+                      return p.getInt(ps.keyPrefix + "pack_attempts", 0);
+                  } catch (Exception e) { return 0; }
+              }
+              private void packAttemptCountBump(PackState ps) {
+                  try {
+                      packPrefs().edit()
+                          .putInt(ps.keyPrefix + "pack_attempts", packAttempts(ps) + 1)
+                          .putInt(ps.keyPrefix + "pack_attempts_version", packAppVersionCode())
+                          .commit();
+                  } catch (Exception ignored) {}
+              }
+              private void packFailureStamp(PackState ps) {
+                  try {
+                      packPrefs().edit()
+                          .putLong(ps.keyPrefix + "pack_last_fail_ms", System.currentTimeMillis())
+                          .putInt(ps.keyPrefix + "pack_clean_boots", 0)
+                          .commit();
+                  } catch (Exception ignored) {}
+              }
+              private void packRetryReset(PackState ps) {
+                  try {
+                      packPrefs().edit()
+                          .putInt(ps.keyPrefix + "pack_attempts", 0)
+                          .putInt(ps.keyPrefix + "pack_attempts_version", packAppVersionCode())
+                          .putInt(ps.keyPrefix + "pack_clean_boots", 0)
+                          .commit();
+                  } catch (Exception ignored) {}
+              }
+              private boolean packRetryDue(PackState ps) {
+                  if (packAttempts(ps) >= PACK_MAX_AUTO_ATTEMPTS) return false;
+                  try {
+                      android.content.SharedPreferences p = packPrefs();
+                      long lastFail = p.getLong(ps.keyPrefix + "pack_last_fail_ms", 0);
+                      if (lastFail > 0 && System.currentTimeMillis() - lastFail >= PACK_RETRY_STALE_MS) return true;
+                      return p.getInt(ps.keyPrefix + "pack_clean_boots", 0) >= PACK_RETRY_CLEAN_BOOTS;
+                  } catch (Exception e) { return false; }
+              }
+              private void packNoteCleanBoot(PackState ps) {
+                  // One count per boot at most, and counted
+                  // boots are spaced by PACK_CLEAN_BOOT_SPACING_MS
+                  // of wall clock, so a renderer recreate inside
+                  // one session (a new activity, the same
+                  // process) cannot farm the two-clean-boots
+                  // gate in minutes.
+                  try {
+                      android.content.SharedPreferences p = packPrefs();
+                      long now = System.currentTimeMillis();
+                      if (now - p.getLong(ps.keyPrefix + "pack_clean_boot_at", 0) < PACK_CLEAN_BOOT_SPACING_MS) return;
+                      p.edit()
+                          .putInt(ps.keyPrefix + "pack_clean_boots", p.getInt(ps.keyPrefix + "pack_clean_boots", 0) + 1)
+                          .putLong(ps.keyPrefix + "pack_clean_boot_at", now)
+                          .commit();
+                  } catch (Exception ignored) {}
+              }
               private void packBootMarkerCheck() {
                   // v3.9.65: every pack's marker is healed here, each
                   // under its own keys and in its own words.
+                  // v3.9.77: the heal names the stage and the ABI
+                  // the dead proof recorded (fix (b)6), and
+                  // stamps the failure for the bounded retry
+                  // (fix (c)7) — the attempt was counted at its
+                  // start, so all the heal adds is the failure
+                  // time and a clean-boot count of zero.
                   for (PackState ps : packAll) {
                       try {
                           android.content.SharedPreferences p = packPrefs();
                           if (!p.contains(ps.keyPrefix + "pack_boot_attempt")) continue;
+                          String stage = p.getString(ps.keyPrefix + "proof_stage", "");
+                          String abi = p.getString(ps.keyPrefix + "proof_abi", "");
                           p.edit().remove(ps.keyPrefix + "pack_boot_attempt").commit();
                           packHealthSet(ps, "failed", "the app stopped while " + ps.name + " was starting");
-                          nativeAddReport("Voice: " + ps.nameCap + " caused trouble last time the app started, so the device voice is on. You can try " + ps.name + " again in Settings.");
+                          packFailureStamp(ps);
+                          packProofStageClear(ps);
+                          String stageWords = "generate".equals(stage) ? "the test speech"
+                              : "construct".equals(stage) ? "building the voice engine"
+                              : "extract".equals(stage) ? "copying the voice files"
+                              : "its start test";
+                          String line = "Voice: " + ps.nameCap + " caused trouble last time the app started \u2014 it stopped while " + stageWords + " was running";
+                          if (abi != null && abi.length() > 0) line += " (device build: " + abi + ")";
+                          line += ", so the device voice is on. It will be tried again on a later start, and you can try " + ps.name + " again in Settings.";
+                          nativeAddReport(line);
                       } catch (Exception ignored) {}
                   }
               }
@@ -1788,6 +2098,7 @@ jobs:
                   ps.active = false;
                   ps.sessionOff = true;
                   packHealthSet(ps, "failed", reason);
+                  packFailureStamp(ps);
                   reportProblem("Voice: " + ps.name + " could not start (" + reason + "), so the device voice is reading instead. You can try " + ps.name + " again in Settings.");
               }
               private void packTestResult(PackState ps, final boolean ok, final String reason) {
@@ -1795,20 +2106,33 @@ jobs:
               }
               private void packOnPageReady() {
                   // The page has loaded and the weather with it.
-                  // A failed pack is left alone until a deliberate
-                  // pick in Settings (rail C); a proven or untested
-                  // one earns the proof run below. v3.9.65: this wakes
-                  // the CHOSEN pack only — the other pack stays asleep
-                  // until it is picked in Settings.
+                  // A proven or untested pack earns the proof run
+                  // below. v3.9.65: this wakes the CHOSEN pack only
+                  // — the other pack stays asleep until it is
+                  // picked in Settings.
                   // v3.9.66: a (re)loaded page re-asks for the chosen
                   // pack only — any other pack's engine still resident
                   // from before the reload is shed here, so a session
                   // never carries two engines across a page reload.
+                  // v3.9.77 (TV audit, fix (c)7): a FAILED pack is no
+                  // longer left alone for the whole version — that
+                  // permanent latch is what stranded the TV on the
+                  // device voice. It earns a bounded automatic
+                  // retry instead: the proof runs when the pack is
+                  // due (attempts left under the cap, and the last
+                  // failure stale — an hour old, or two clean
+                  // boots since). A boot that finds the pack
+                  // failed and not yet due counts itself as a
+                  // clean boot toward the gate and leaves the pack
+                  // alone. A deliberate Settings pick (rail C)
+                  // still re-proves on the spot, ungated.
                   packReleaseNonChosenEngines();
                   PackState ps = packChosenState();
                   if (ps == null) return;
                   if (ps.active || ps.sessionOff) return;
-                  if ("failed".equals(packHealth(ps))) return;
+                  if ("failed".equals(packHealth(ps))) {
+                      if (!packRetryDue(ps)) { packNoteCleanBoot(ps); return; }
+                  }
                   packProveAsync(ps, false);
               }
               /* ============ v3.9.66: single-engine residency ============
@@ -1835,11 +2159,15 @@ jobs:
                   PackLive live;
                   synchronized (packLock) { live = packLive; }
                   if (live != null && live.pack == ps) { ps.releasePending = true; return; }
-                  com.k2fsa.sherpa.onnx.OfflineTts eng;
-                  synchronized (packLock) { eng = ps.tts; ps.tts = null; }
+                  // v3.9.77: the release crosses to the :voice
+                  // process, which owns the engine; this side
+                  // just drops the handle. A release is still
+                  // not a failure: no health write, no latch.
+                  boolean wasUp;
+                  synchronized (packLock) { wasUp = ps.engineUp; ps.engineUp = false; ps.engineRate = 0; }
                   ps.active = false;
                   ps.releasePending = false;
-                  if (eng != null) { try { eng.release(); } catch (Exception ignored) {} }
+                  if (wasUp) voiceSendRelease(ps);
               }
               private void packReleaseNonChosenEngines() {
                   PackState chosen = packChosenState();
@@ -1876,7 +2204,7 @@ jobs:
                   } else if (ps.sessionOff) {
                       return;
                   }
-                  if (ps.active && ps.tts != null) {
+                  if (ps.active && ps.engineUp) {
                       // Already proven and live this session: a
                       // re-pick succeeds on the spot.
                       if (forToggle) packTestResult(ps, true, "");
@@ -1892,7 +2220,7 @@ jobs:
                   }
                   try {
                       packExecutor.execute(new Runnable() {
-                          @Override public void run() { packProveRun(ps); }
+                          @Override public void run() { packProveRun(ps, forToggle); }
                       });
                   } catch (Exception e) {
                       packProveFinish(ps, false, "the voice pack could not start");
@@ -1908,6 +2236,11 @@ jobs:
                   if (ok) {
                       ps.active = true;
                       packHealthSet(ps, "ok", "");
+                      // v3.9.77: a proven pack starts its retry
+                      // slate fresh — the attempt count prices
+                      // CONSECUTIVE failures, not a version's
+                      // whole history.
+                      packRetryReset(ps);
                   } else {
                       packRecordFailure(ps, reason);
                       // v3.9.66: a failed proof leaves no engine
@@ -1919,96 +2252,119 @@ jobs:
                   }
                   if (notifyToggle) packTestResult(ps, ok, ok ? "" : reason);
               }
-              private void packProveRun(final PackState ps) {
+              private void packProveRun(final PackState ps, final boolean forToggle) {
                   // Runs on packExecutor (orchestration only). The
                   // marker goes down BEFORE any native work and is
                   // cleared when the proof ends, however it ends.
+                  // v3.9.77: the proof is instrumented and staged
+                  // (TV audit, fix (b)6). A Reports entry lands
+                  // BEFORE the proof starts; the stage record
+                  // moves extract -> construct -> generate as the
+                  // proof advances, with the ABI stamped beside
+                  // it, so a process that dies mid-proof leaves a
+                  // witness the next boot's heal can read aloud.
+                  // The attempt is counted here, at its start —
+                  // unless this is a deliberate Settings test
+                  // (forToggle), which is the user's own knock
+                  // and never spends the bounded retry's budget.
+                  // The stages run under SEPARATE budgets now
+                  // (fix (a)3): extraction under its own, then
+                  // construction over the binding, then the test
+                  // synthesis, each priced for this process's
+                  // ABI. A stage that outlives its budget in the
+                  // :voice process is a wedge, and the recovery
+                  // is to restart that process
+                  // (voiceRestartProcess) — never to abandon a
+                  // thread inside this one.
+                  reportProblem("Voice: " + ps.nameCap + " is starting its first test \u2014 the device voice keeps reading while it runs.");
                   packBootMarkerWrite(ps);
+                  packProofStageSet(ps, "extract", forToggle);
+                  if (!forToggle) packAttemptCountBump(ps);
                   String failReason = null;
-                  com.k2fsa.sherpa.onnx.OfflineTts engine = ps.tts;
-                  if (engine == null) {
-                      // Extraction + construction run on a
-                      // throwaway thread (audit B4): if the native
-                      // layer ever hangs there, that thread is
-                      // abandoned — never the speech path, never
-                      // this orchestrator.
-                      java.util.concurrent.ExecutorService initExec = java.util.concurrent.Executors.newSingleThreadExecutor();
-                      java.util.concurrent.Future<com.k2fsa.sherpa.onnx.OfflineTts> fut = null;
+                  if (!ps.engineUp) {
+                      // Extraction runs on a throwaway thread
+                      // (audit B4): if the copy ever hangs, that
+                      // thread is abandoned — never the speech
+                      // path, never this orchestrator. (The copy
+                      // itself is plain I/O and idempotent; a
+                      // late-finishing extraction leaves a valid
+                      // directory the next proof's fast path can
+                      // use, and packExtractIfNeeded's own checks
+                      // keep a truncated file from ever reaching
+                      // an engine.)
+                      java.io.File dir = null;
+                      java.util.concurrent.ExecutorService extractExec = java.util.concurrent.Executors.newSingleThreadExecutor();
+                      java.util.concurrent.Future<java.io.File> fut = null;
                       try {
-                          fut = initExec.submit(new java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.OfflineTts>() {
-                              @Override public com.k2fsa.sherpa.onnx.OfflineTts call() throws Exception {
-                                  java.io.File dir = packExtractIfNeeded(ps);
-                                  return packConstruct(ps, dir);
+                          fut = extractExec.submit(new java.util.concurrent.Callable<java.io.File>() {
+                              @Override public java.io.File call() throws Exception {
+                                  return packExtractIfNeeded(ps);
                               }
                           });
                       } catch (Exception e) { failReason = "the voice pack could not start"; }
                       if (fut != null) {
                           try {
-                              engine = fut.get(PACK_INIT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+                              dir = fut.get(packExtractBudgetMs(), java.util.concurrent.TimeUnit.MILLISECONDS);
                           } catch (java.util.concurrent.TimeoutException te) {
-                              failReason = "starting " + ps.name + " took too long";
-                              // If the abandoned construction ever
-                              // lands, release it — it is never
-                              // installed from the late path.
-                              final java.util.concurrent.Future<com.k2fsa.sherpa.onnx.OfflineTts> abandoned = fut;
-                              try {
-                                  new Thread(new Runnable() {
-                                      @Override public void run() {
-                                          try { com.k2fsa.sherpa.onnx.OfflineTts late = abandoned.get(); if (late != null) late.release(); } catch (Exception ignored) {}
-                                      }
-                                  }).start();
-                              } catch (Exception ignored) {}
+                              failReason = "copying the voice pack files took too long";
                           } catch (java.util.concurrent.ExecutionException ee) {
-                              failReason = "the voice pack could not be loaded (" + packReason(ee.getCause()) + ")";
+                              failReason = "the voice pack files could not be copied (" + packReason(ee.getCause()) + ")";
                           } catch (InterruptedException ie) {
                               Thread.currentThread().interrupt();
                               failReason = "the voice pack could not start";
                           }
                       }
-                      try { initExec.shutdownNow(); } catch (Exception ignored) {}
-                      if (engine != null && failReason == null) {
-                          synchronized (packLock) {
-                              if (ps.tts == null) ps.tts = engine;
-                              else if (ps.tts != engine) { try { engine.release(); } catch (Exception ignored) {} engine = ps.tts; }
+                      try { extractExec.shutdownNow(); } catch (Exception ignored) {}
+                      if (failReason == null) {
+                          if (dir == null) {
+                              failReason = "the voice pack could not be loaded";
+                          } else {
+                              // Construction: over the binding, in
+                              // the :voice process, under the
+                              // construction budget for this ABI.
+                              packProofStageSet(ps, "construct", forToggle);
+                              android.os.Bundle res = voiceConstruct(ps, dir);
+                              if (res.getBoolean("ok", false) && res.getInt("rate", 0) > 0) {
+                                  ps.engineRate = res.getInt("rate", 0);
+                                  ps.engineUp = true;
+                              } else if (res.getBoolean("timeout", false)) {
+                                  failReason = "starting " + ps.name + " took too long";
+                                  voiceRestartProcess();
+                              } else if (res.getBoolean("died", false)) {
+                                  failReason = "the voice pack could not be loaded (the voice process stopped)";
+                              } else {
+                                  failReason = "the voice pack could not be loaded (" + res.getString("error", "unknown error") + ")";
+                              }
                           }
                       }
                   }
-                  if (failReason == null && engine == null) failReason = "the voice pack could not be loaded";
+                  if (failReason == null && !ps.engineUp) failReason = "the voice pack could not be loaded";
                   if (failReason == null) {
                       // The proof itself: one representative line,
-                      // synthesized silently and bounded. A pack is
-                      // not proven by constructing — only by
-                      // speaking.
-                      final com.k2fsa.sherpa.onnx.OfflineTts eng = engine;
-                      java.util.concurrent.Future<com.k2fsa.sherpa.onnx.GeneratedAudio> tf = null;
-                      try {
-                          tf = packSynthExecutor.submit(new java.util.concurrent.Callable<com.k2fsa.sherpa.onnx.GeneratedAudio>() {
-                              @Override public com.k2fsa.sherpa.onnx.GeneratedAudio call() {
-                                  return eng.generate(PACK_TEST_TEXT, 0, 1.0f);
-                              }
-                          });
-                      } catch (Exception e) { failReason = "the voice pack could not start"; }
-                      if (tf != null) {
-                          try {
-                              com.k2fsa.sherpa.onnx.GeneratedAudio a = tf.get(PACK_TEST_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
-                              if (a == null || a.getSamples() == null || a.getSamples().length == 0) failReason = "the voice pack produced no sound";
-                          } catch (java.util.concurrent.TimeoutException te) {
-                              failReason = "making the test speech took too long";
-                              // The synth thread may be stuck inside
-                              // the native layer: abandon the whole
-                              // executor so no later synthesis ever
-                              // queues behind it.
-                              try { packSynthExecutor.shutdownNow(); } catch (Exception ignored) {}
-                              packSynthExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
-                          } catch (java.util.concurrent.ExecutionException ee) {
-                              failReason = "the voice pack errored (" + packReason(ee.getCause()) + ")";
-                          } catch (InterruptedException ie) {
-                              Thread.currentThread().interrupt();
-                              failReason = "the voice pack could not start";
-                          }
+                      // synthesized silently by the voice process
+                      // into a file, and bounded by the test
+                      // budget. A pack is not proven by
+                      // constructing — only by speaking.
+                      packProofStageSet(ps, "generate", forToggle);
+                      android.os.Bundle data = new android.os.Bundle();
+                      data.putString("packId", ps.id);
+                      data.putString("text", PACK_TEST_TEXT);
+                      data.putString("path", voiceAudioPath("proof-" + ps.id + ".pcm"));
+                      android.os.Bundle res = voiceRequestSync(VOICE_MSG_GENERATE_WHOLE, data, packTestBudgetMs());
+                      if (res.getBoolean("ok", false)) {
+                          if (res.getLong("samples", 0) <= 0) failReason = "the voice pack produced no sound";
+                      } else if (res.getBoolean("timeout", false)) {
+                          failReason = "making the test speech took too long";
+                          voiceRestartProcess();
+                      } else if (res.getBoolean("died", false)) {
+                          failReason = "the voice pack errored (the voice process stopped)";
+                      } else {
+                          failReason = "the voice pack errored (" + res.getString("error", "unknown error") + ")";
                       }
+                      voiceDeleteAudio("proof-" + ps.id + ".pcm");
                   }
                   packBootMarkerClear(ps);
+                  packProofStageClear(ps);
                   packProveFinish(ps, failReason == null, failReason == null ? "" : failReason);
               }
               private java.io.File packDir(PackState ps) {
@@ -2070,50 +2426,17 @@ jobs:
                   try { okOut.write(("model " + modelBytes + "\n").getBytes("UTF-8")); } finally { okOut.close(); }
                   return dir;
               }
-              private com.k2fsa.sherpa.onnx.OfflineTts packConstruct(PackState ps, java.io.File dir) {
-                  // Real filesystem paths and NO AssetManager —
-                  // sherpa-onnx's own Android pattern for a voice
-                  // with an espeak data dir (audit Q1-1a).
-                  com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig vits = new com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig();
-                  vits.setModel(new java.io.File(dir, ps.modelFile).getAbsolutePath());
-                  vits.setTokens(new java.io.File(dir, "tokens.txt").getAbsolutePath());
-                  vits.setDataDir(new java.io.File(dir, "espeak-ng-data").getAbsolutePath());
-                  // The pack's own Piper inference values, from her
-                  // Piper config: noise 0.667 / W 0.8 — the values
-                  // her training config carries and her approved
-                  // bench clips were made with. Length 1.0.
-                  // v3.9.74 (symbol audit, Issue 3): the length
-                  // scale is 1.05 now — Justin heard her at
-                  // 1.0, 1.05, and 1.10 on the same warning
-                  // sentence and picked 1.05 ("a little
-                  // slower"). The generation speed argument at
-                  // the call sites stays 1.0f: the length
-                  // scale is the knob the samples varied.
-                  // v3.9.75 (pause audit, Issue 3): 1.15 now —
-                  // sample C of the pace samples, the slowest
-                  // of the three, with the inserted pauses of
-                  // the v3.9.75 pack segmentation riding in
-                  // the same samples he approved.
-                  vits.setNoiseScale(ps.noiseScale);
-                  vits.setNoiseScaleW(ps.noiseScaleW);
-                  vits.setLengthScale(1.15f);
-                  com.k2fsa.sherpa.onnx.OfflineTtsModelConfig model = new com.k2fsa.sherpa.onnx.OfflineTtsModelConfig();
-                  model.setVits(vits);
-                  model.setNumThreads(2);
-                  model.setProvider("cpu");
-                  com.k2fsa.sherpa.onnx.OfflineTtsConfig config = new com.k2fsa.sherpa.onnx.OfflineTtsConfig();
-                  config.setModel(model);
-                  // v3.9.64 (change 2): halve the engine's
-                  // sentence-boundary silence — long announcements
-                  // and mesoscale discussions paused between
-                  // sentences at the default scale. v3.9.65: the
-                  // Lynxos pack takes the same scale. The device
-                  // voice path has no such setting and is untouched.
-                  config.setSilenceScale(0.5f);
-                  com.k2fsa.sherpa.onnx.OfflineTts created = new com.k2fsa.sherpa.onnx.OfflineTts(null, config);
-                  if (created.sampleRate() <= 0) throw new IllegalStateException("the voice pack reported no sample rate");
-                  return created;
-              }
+              /* v3.9.77: packConstruct is GONE from this process.
+                 The engine construction it performed — real
+                 filesystem paths, no AssetManager, the pack's
+                 own Piper values, the approved 1.15 length
+                 scale, the 0.5 silence scale — now happens in
+                 VoiceService.doConstruct, in the :voice
+                 process, from the parameters voiceConstruct
+                 sends (the pack's noise scales and this
+                 process's thread price for its ABI). Nothing
+                 about the configuration changed; only the
+                 process it runs in did. */
               private static String packReason(Throwable th) {
                   try {
                       String msg = th == null ? null : th.getMessage();
@@ -2122,6 +2445,374 @@ jobs:
                       if (msg.length() > 120) msg = msg.substring(0, 120);
                       return msg;
                   } catch (Exception ignored) { return "unknown error"; }
+              }
+              /* ============ v3.9.77: the :voice process client ============
+                 The main process's half of the process split.
+                 Binding is lazy (the first proof or restore asks
+                 for it) and self-healing: a death — seen through
+                 the binder death recipient or the disconnect
+                 callback — clears every engine handle, completes
+                 every pending request with the death, writes its
+                 Reports entry when a proven pack was live, and
+                 schedules a rebind on a bounded backoff; the
+                 rebind rebuilds the dead pack's engine
+                 (voiceRestoreEngine). A native call that
+                 outlives its hard budget is priced as a wedge:
+                 voiceRestartProcess asks the :voice process to
+                 die and lets the same death machinery bring up
+                 a clean one. No method here ever runs on the
+                 bridge or UI thread with a wait attached:
+                 callers are the pack executor and the
+                 generation drivers, and every wait carries its
+                 call site's own budget. */
+              private void voiceEnsureReplyMessenger() {
+                  if (voiceReplyMessenger != null) return;
+                  synchronized (voiceLock) {
+                      if (voiceReplyMessenger != null) return;
+                      voiceReplyThread = new android.os.HandlerThread("wrt-voice-reply");
+                      voiceReplyThread.start();
+                      android.os.Handler h = new android.os.Handler(voiceReplyThread.getLooper()) {
+                          @Override public void handleMessage(android.os.Message msg) {
+                              if (msg.what != VOICE_MSG_RESULT) return;
+                              android.os.Bundle data = msg.getData();
+                              int reqId = data != null ? data.getInt("reqId", -1) : -1;
+                              VoicePending pend = voicePending.remove(Integer.valueOf(reqId));
+                              if (pend != null) { pend.result = data; pend.latch.countDown(); }
+                          }
+                      };
+                      voiceReplyMessenger = new android.os.Messenger(h);
+                  }
+              }
+              private void voiceBind() {
+                  synchronized (voiceLock) {
+                      if (voiceSvc != null) return;
+                      voiceBindWanted = true;
+                  }
+                  voiceEnsureReplyMessenger();
+                  try {
+                      bindService(new android.content.Intent(this, VoiceService.class), voiceConn, android.content.Context.BIND_AUTO_CREATE);
+                  } catch (Exception ignored) {}
+              }
+              private void voiceOnConnected(android.os.IBinder binder) {
+                  try {
+                      binder.linkToDeath(new android.os.IBinder.DeathRecipient() {
+                          @Override public void binderDied() { voiceOnProcessDied(); }
+                      }, 0);
+                  } catch (Exception ignored) {}
+                  String restoreId = null;
+                  synchronized (voiceLock) {
+                      voiceSvc = new android.os.Messenger(binder);
+                      voiceDied = false;
+                      voiceRebindStep = 0;
+                      restoreId = voiceRestorePackId;
+                      voiceRestorePackId = null;
+                  }
+                  try { voiceHandler.removeCallbacks(voiceRebindRunnable); } catch (Exception ignored) {}
+                  // Leftover audio files belong to generations
+                  // that died with the old process (or an older
+                  // session): the voice-audio dir is transient
+                  // by design, and a fresh binding starts it
+                  // empty. (A restore's own generations have not
+                  // begun yet — the restore is kicked below.)
+                  voiceSweepAudioDir();
+                  if (restoreId != null) {
+                      final PackState ps = packById(restoreId);
+                      if (ps != null && ps.active && !ps.sessionOff && !ps.proveRunning) {
+                          voiceRestoringPackId = ps.id;
+                          try {
+                              packExecutor.execute(new Runnable() {
+                                  @Override public void run() { voiceRestoreEngine(ps); }
+                              });
+                          } catch (Exception e) { voiceRestoringPackId = null; }
+                      }
+                  }
+              }
+              private void voiceScheduleRebind() {
+                  final long[] steps = new long[] { 1000L, 3000L, 7000L, 15000L, 30000L };
+                  long delay;
+                  synchronized (voiceLock) {
+                      delay = steps[Math.min(voiceRebindStep, steps.length - 1)];
+                      voiceRebindStep++;
+                  }
+                  try {
+                      voiceHandler.removeCallbacks(voiceRebindRunnable);
+                      voiceHandler.postDelayed(voiceRebindRunnable, delay);
+                  } catch (Exception ignored) {}
+              }
+              private void voiceOnProcessDied() {
+                  PackState restorePack = null;
+                  boolean wasLive = false;
+                  synchronized (voiceLock) {
+                      if (voiceSvc == null && voiceDied) return; // the duplicate notice (death recipient + disconnect)
+                      voiceSvc = null;
+                      voiceDied = true;
+                  }
+                  for (PackState ps : packAll) {
+                      boolean hadEngine = ps.engineUp;
+                      ps.engineUp = false;
+                      ps.engineRate = 0;
+                      if (hadEngine && ps.active) {
+                          wasLive = true;
+                          if (restorePack == null || ps == packChosenState()) restorePack = ps;
+                      }
+                  }
+                  PackLive live;
+                  synchronized (packLock) { live = packLive; }
+                  if (live != null && live.pack != null && live.pack.active && restorePack == null) restorePack = live.pack;
+                  // Every waiter wakes with the death: a proof
+                  // fails in words, a generation prices it
+                  // through the standing outcomes, a prepare
+                  // drops its piece. Nobody hangs.
+                  for (VoicePending pend : voicePending.values()) {
+                      pend.died = true;
+                      pend.latch.countDown();
+                  }
+                  voicePending.clear();
+                  boolean restoreWanted = restorePack != null;
+                  if (restoreWanted) {
+                      synchronized (voiceLock) { voiceRestorePackId = restorePack.id; }
+                  }
+                  if (wasLive && restorePack != null) {
+                      reportProblem("Voice: the separate voice process stopped, so the device voice is reading for now. The app itself is fine; " + restorePack.name + " is being restarted and will take over again when it is ready.");
+                  }
+                  if (restoreWanted) voiceScheduleRebind();
+              }
+              private void voiceRestartProcess() {
+                  // A native call outlived its hard budget: the
+                  // :voice process may be wedged inside the
+                  // engine, where no interrupt can reach it. The
+                  // process is expendable by design — ask it to
+                  // die (its handler thread is not the wedged
+                  // thread, so the ask lands), unbind, and let
+                  // the death machinery and the rebind backoff
+                  // bring up a clean one.
+                  try {
+                      android.os.Messenger svc = voiceSvc;
+                      if (svc != null) svc.send(android.os.Message.obtain(null, VOICE_MSG_DIE));
+                  } catch (Exception ignored) {}
+                  try { unbindService(voiceConn); } catch (Exception ignored) {}
+                  voiceOnProcessDied();
+              }
+              private VoicePending voiceRequestAsync(int what, android.os.Bundle data) {
+                  android.os.Messenger svc = voiceSvc;
+                  if (svc == null) {
+                      voiceBind();
+                      return null;
+                  }
+                  voiceEnsureReplyMessenger();
+                  int reqId = voiceReqSeq.incrementAndGet();
+                  data.putInt("reqId", reqId);
+                  VoicePending pend = new VoicePending(reqId);
+                  voicePending.put(Integer.valueOf(reqId), pend);
+                  try {
+                      android.os.Message msg = android.os.Message.obtain(null, what);
+                      msg.setData(data);
+                      msg.replyTo = voiceReplyMessenger;
+                      svc.send(msg);
+                  } catch (Exception e) {
+                      voicePending.remove(Integer.valueOf(reqId));
+                      return null;
+                  }
+                  return pend;
+              }
+              /* The synchronous form, for the proof's staged
+                 waits: the answer bundle, or a synthesized
+                 failure naming what actually happened (no
+                 connection, a timeout, the process's death).
+                 On a timeout the request is aborted so the
+                 service stops spending work on it. */
+              private android.os.Bundle voiceRequestSync(int what, android.os.Bundle data, long timeoutMs) {
+                  VoicePending pend = voiceRequestAsync(what, data);
+                  android.os.Bundle out = new android.os.Bundle();
+                  if (pend == null) {
+                      out.putBoolean("ok", false);
+                      out.putString("error", "the voice service is not connected");
+                      return out;
+                  }
+                  boolean answered = false;
+                  try { answered = pend.latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS); }
+                  catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                  voicePending.remove(Integer.valueOf(pend.reqId));
+                  if (!answered) {
+                      voiceAbort(pend.reqId);
+                      out.putBoolean("ok", false);
+                      out.putBoolean("timeout", true);
+                      out.putString("error", "timeout");
+                      return out;
+                  }
+                  if (pend.died || pend.result == null) {
+                      out.putBoolean("ok", false);
+                      out.putBoolean("died", true);
+                      out.putString("error", "the voice process stopped");
+                      return out;
+                  }
+                  return pend.result;
+              }
+              private void voiceAbort(int reqId) {
+                  try {
+                      android.os.Messenger svc = voiceSvc;
+                      if (svc == null) return;
+                      android.os.Bundle data = new android.os.Bundle();
+                      data.putInt("reqId", reqId);
+                      android.os.Message msg = android.os.Message.obtain(null, VOICE_MSG_ABORT);
+                      msg.setData(data);
+                      svc.send(msg);
+                  } catch (Exception ignored) {}
+              }
+              private void voiceSendRelease(PackState ps) {
+                  try {
+                      android.os.Messenger svc = voiceSvc;
+                      if (svc == null) return;
+                      android.os.Bundle data = new android.os.Bundle();
+                      data.putString("packId", ps.id);
+                      android.os.Message msg = android.os.Message.obtain(null, VOICE_MSG_RELEASE);
+                      msg.setData(data);
+                      svc.send(msg);
+                  } catch (Exception ignored) {}
+              }
+              private android.os.Bundle voiceConstruct(PackState ps, java.io.File dir) {
+                  android.os.Bundle data = new android.os.Bundle();
+                  data.putString("packId", ps.id);
+                  data.putString("dir", dir.getAbsolutePath());
+                  data.putString("modelFile", ps.modelFile);
+                  data.putFloat("noise", ps.noiseScale);
+                  data.putFloat("noiseW", ps.noiseScaleW);
+                  data.putInt("threads", packNumThreads());
+                  return voiceRequestSync(VOICE_MSG_CONSTRUCT, data, packInitBudgetMs());
+              }
+              /* The restore: the :voice process died under a
+                 PROVEN pack and a clean one has bound. The pack
+                 does not re-prove — it was proven, and its
+                 health stands — it re-constructs: extraction
+                 (the cached fast path) under the extract
+                 budget, construction over the binding under
+                 the init budget. Success makes the pack live
+                 again and says so; failure is a real pack
+                 failure and latches by the standing rules. */
+              private void voiceRestoreEngine(final PackState ps) {
+                  try {
+                      if (!ps.active || ps.sessionOff || ps.proveRunning) return;
+                      java.io.File dir = null;
+                      java.util.concurrent.ExecutorService extractExec = java.util.concurrent.Executors.newSingleThreadExecutor();
+                      java.util.concurrent.Future<java.io.File> fut = null;
+                      try {
+                          fut = extractExec.submit(new java.util.concurrent.Callable<java.io.File>() {
+                              @Override public java.io.File call() throws Exception { return packExtractIfNeeded(ps); }
+                          });
+                      } catch (Exception ignored) {}
+                      if (fut != null) {
+                          try { dir = fut.get(packExtractBudgetMs(), java.util.concurrent.TimeUnit.MILLISECONDS); }
+                          catch (Exception ignored) {}
+                      }
+                      try { extractExec.shutdownNow(); } catch (Exception ignored) {}
+                      android.os.Bundle res = dir != null ? voiceConstruct(ps, dir) : null;
+                      if (res != null && res.getBoolean("ok", false) && res.getInt("rate", 0) > 0
+                              && ps.active && !ps.sessionOff) {
+                          ps.engineRate = res.getInt("rate", 0);
+                          ps.engineUp = true;
+                          reportProblem("Voice: " + ps.name + " is back \u2014 the separate voice process restarted, and " + ps.name + " is reading again.");
+                          return;
+                      }
+                      if (ps.active && !ps.sessionOff) packRecordFailure(ps, "the voice pack stopped and could not be restarted");
+                  } catch (Exception e) {
+                      try { if (ps.active && !ps.sessionOff) packRecordFailure(ps, "the voice pack stopped and could not be restarted"); } catch (Exception ignored) {}
+                  } finally {
+                      if (ps.id.equals(voiceRestoringPackId)) voiceRestoringPackId = null;
+                  }
+              }
+              private boolean voiceRestorePendingFor(PackState ps) {
+                  if (ps == null) return false;
+                  return ps.id.equals(voiceRestoringPackId) || ps.id.equals(voiceRestorePackId);
+              }
+              /* A live piece's bounded wait for its pack's
+                 engine to come back (the restore above). The
+                 piece's own state ends the wait early — a stop
+                 or an abandon must not be held here. */
+              private void packWaitEngineRestore(final PackLive state) {
+                  long deadline = System.currentTimeMillis() + 90000L;
+                  while (!state.pack.engineUp && !state.abandoned && !state.stopRequested
+                          && System.currentTimeMillis() < deadline) {
+                      try { Thread.sleep(200); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return; }
+                  }
+              }
+              private java.io.File voiceAudioFile(String name) {
+                  java.io.File dir = new java.io.File(getFilesDir(), "voice-audio");
+                  try { if (!dir.isDirectory()) dir.mkdirs(); } catch (Exception ignored) {}
+                  return new java.io.File(dir, name);
+              }
+              private String voiceAudioPath(String name) { return voiceAudioFile(name).getAbsolutePath(); }
+              private void voiceDeleteFile(java.io.File f) {
+                  try { if (f != null) f.delete(); } catch (Exception ignored) {}
+              }
+              private void voiceDeleteAudio(String name) { voiceDeleteFile(voiceAudioFile(name)); }
+              private void voiceSweepAudioDir() {
+                  try {
+                      java.io.File dir = new java.io.File(getFilesDir(), "voice-audio");
+                      java.io.File[] kids = dir.listFiles();
+                      if (kids != null) for (java.io.File k : kids) voiceDeleteFile(k);
+                  } catch (Exception ignored) {}
+              }
+              /* Read count float32 little-endian samples of a
+                 voice-audio file starting at fromSamples — the
+                 look-ahead's way of collecting a finished
+                 segment's audio out of the file it was made
+                 into. */
+              private float[] voiceReadAudioRange(java.io.File file, long fromSamples, long count) throws Exception {
+                  java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "r");
+                  try {
+                      byte[] raw = new byte[(int) (count * 4L)];
+                      raf.seek(fromSamples * 4L);
+                      raf.readFully(raw);
+                      float[] out = new float[(int) count];
+                      java.nio.ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(out);
+                      return out;
+                  } finally {
+                      try { raf.close(); } catch (Exception ignored) {}
+                  }
+              }
+              /* The generation pump: read every complete sample
+                 the voice process has flushed into the file
+                 since the last pump, and offer it to the block
+                 queue in callback-sized blocks, stamping each
+                 block's arrival and folding the arrival gap
+                 exactly as the in-process callback did — the
+                 phases in packGenerateAndPlay price liveness
+                 off these stamps, and they cannot tell the
+                 difference. Returns through the pump's own
+                 delivered count. */
+              private void voicePumpAudio(final VoicePump pump, final java.io.File file,
+                                          final java.util.concurrent.LinkedBlockingQueue<float[]> queue,
+                                          final java.util.concurrent.atomic.AtomicLong lastArriveAt,
+                                          final java.util.concurrent.atomic.AtomicLong arrivedSamples,
+                                          final PackState pack) throws Exception {
+                  if (pump.raf == null) {
+                      if (!file.isFile()) return;
+                      pump.raf = new java.io.RandomAccessFile(file, "r");
+                  }
+                  long availBytes = pump.raf.length() - pump.delivered * 4L;
+                  while (availBytes >= 4) {
+                      int want = (int) Math.min(16384L, availBytes / 4L);
+                      byte[] raw = new byte[want * 4];
+                      pump.raf.seek(pump.delivered * 4L);
+                      pump.raf.readFully(raw);
+                      float[] block = new float[want];
+                      java.nio.ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(block);
+                      long blockAt = System.currentTimeMillis();
+                      long prevBlockAt = lastArriveAt.getAndSet(blockAt);
+                      if (prevBlockAt > 0) {
+                          long gapMs = blockAt - prevBlockAt;
+                          if (gapMs > 0) {
+                              synchronized (pack) {
+                                  long curGap = pack.blockGapMs;
+                                  pack.blockGapMs = curGap > 0 ? (curGap + gapMs) / 2 : gapMs;
+                              }
+                          }
+                      }
+                      arrivedSamples.addAndGet(block.length);
+                      queue.offer(block);
+                      pump.delivered += want;
+                      availBytes = pump.raf.length() - pump.delivered * 4L;
+                  }
               }
               private void packStopTrack(PackLive state) {
                   if (state == null) return;
@@ -2445,8 +3136,14 @@ jobs:
                   if (text == null || text.length() == 0 || itemKey == null || itemKey.length() == 0) return;
                   final PackState ps = packChosenState();
                   if (ps == null || !ps.active || ps.sessionOff) return;
-                  final com.k2fsa.sherpa.onnx.OfflineTts engine = ps.tts;
-                  if (engine == null) return;
+                  // v3.9.77: the engine is the :voice process's
+                  // now; the handle state is what this side
+                  // checks, and the rate it reported at
+                  // construction prices the silence and the
+                  // ratio fold below.
+                  if (!ps.engineUp) return;
+                  final int rate = ps.engineRate;
+                  if (rate <= 0) return;
                   final String wantKey = itemKey + "\n" + text;
                   final int mySeq;
                   synchronized (packLock) {
@@ -2469,25 +3166,59 @@ jobs:
                                   // between them — a cache hit
                                   // plays the pauses exactly as a
                                   // live generation does.
+                                  // v3.9.77: each segment is made by
+                                  // the :voice process into this
+                                  // prepare's file, and collected
+                                  // from the file when its reply
+                                  // lands. The seq yield works as
+                                  // it did: the wait polls the seq,
+                                  // and a superseded prepare aborts
+                                  // its in-flight segment and drops
+                                  // the whole piece. A segment that
+                                  // outlives the wedge bound is a
+                                  // wedged voice process — the
+                                  // prepare drops, and the live
+                                  // path's own pricing will price
+                                  // the engine's state when it is
+                                  // asked to speak.
                                   final java.util.ArrayList<PackSeg> segs = packSegmentPiece(text);
+                                  final java.io.File prepFile = voiceAudioFile("prep-" + mySeq + ".pcm");
+                                  long fileSamples = 0;
                                   for (int si = 0; si < segs.size(); si++) {
                                       if (packPrepareSeq != mySeq) break;
                                       final PackSeg seg = segs.get(si);
-                                      engine.generateWithCallback(seg.text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
-                                          @Override public Integer invoke(float[] samples) {
-                                              if (packPrepareSeq != mySeq) return Integer.valueOf(0);
-                                              if (samples == null || samples.length == 0) return Integer.valueOf(1);
-                                              blocks.add(java.util.Arrays.copyOf(samples, samples.length));
-                                              total.addAndGet(samples.length);
-                                              return Integer.valueOf(1);
-                                          }
-                                      });
+                                      android.os.Bundle data = new android.os.Bundle();
+                                      data.putString("packId", ps.id);
+                                      data.putString("text", seg.text);
+                                      data.putString("path", prepFile.getAbsolutePath());
+                                      data.putBoolean("append", si > 0);
+                                      VoicePending pend = voiceRequestAsync(VOICE_MSG_GENERATE_SEGMENT, data);
+                                      if (pend == null) throw new IllegalStateException("the voice service is not connected");
+                                      boolean answered = false;
+                                      long segWaitStart = System.currentTimeMillis();
+                                      while (!(answered = pend.latch.await(50, java.util.concurrent.TimeUnit.MILLISECONDS))) {
+                                          if (packPrepareSeq != mySeq) { voiceAbort(pend.reqId); break; }
+                                          if (System.currentTimeMillis() - segWaitStart > PACK_WEDGE_MS) { voiceAbort(pend.reqId); throw new IllegalStateException("the voice pack stopped answering"); }
+                                      }
+                                      if (packPrepareSeq != mySeq) break;
+                                      android.os.Bundle res = pend.result;
+                                      if (pend.died || res == null || !res.getBoolean("ok", false)) {
+                                          throw new IllegalStateException(pend.died ? "the voice process stopped" : "the voice pack errored");
+                                      }
+                                      long segSamples = res.getLong("samples", 0);
+                                      if (segSamples > 0) {
+                                          float[] segAudio = voiceReadAudioRange(prepFile, fileSamples, segSamples);
+                                          blocks.add(segAudio);
+                                          total.addAndGet(segAudio.length);
+                                          fileSamples += segSamples;
+                                      }
                                       if (packPrepareSeq != mySeq) break;
                                       if (seg.gapAfterMs > 0L) {
-                                          int nSil = (int) ((engine.sampleRate() * seg.gapAfterMs) / 1000L);
+                                          int nSil = (int) ((rate * seg.gapAfterMs) / 1000L);
                                           if (nSil > 0) { blocks.add(new float[nSil]); total.addAndGet(nSil); }
                                       }
                                   }
+                                  voiceDeleteFile(prepFile);
                               } catch (Throwable th) {
                                   synchronized (packLock) { if (wantKey.equals(packPrepareWanted)) packPrepareWanted = null; }
                                   return;
@@ -2501,7 +3232,7 @@ jobs:
                               for (float[] b : blocks) { System.arraycopy(b, 0, all, off, b.length); off += b.length; }
                               try {
                                   long genMs = System.currentTimeMillis() - startedAt;
-                                  double audioMs = (total.get() * 1000.0) / engine.sampleRate();
+                                  double audioMs = (total.get() * 1000.0) / rate;
                                   if (audioMs > 0 && genMs > 0) {
                                       double measured = genMs / audioMs;
                                       if (measured < 0.05) measured = 0.05;
@@ -2552,26 +3283,45 @@ jobs:
               private void packRunUtterance(final PackLive state) {
                   try {
                       if (state.abandoned) return;
-                      final com.k2fsa.sherpa.onnx.OfflineTts engine = state.pack.tts;
-                      if (engine == null) {
+                      if (!state.pack.engineUp) {
                           // v3.9.63: an utterance is routed here
                           // only after a passed proof, so a missing
                           // engine means the pack died mid-session.
-                          // Record it once, latch the pack off, and let
-                          // the device voice read this chunk.
                           // v3.9.69: if she had already spoken an
                           // earlier piece of this report, the piece is
                           // NOT handed over — the whole item restarts
                           // (packItemRestart), and the latched-off
                           // routing reads it in the device voice from
                           // its first word, as a fresh attempt.
-                          packRecordFailure(state.pack, "the voice pack stopped running");
-                          if (state.committed) { packItemRestart(state, null); return; }
-                          packFailToDevice(state, null, null);
-                          return;
+                          // v3.9.77: the engine lives in the :voice
+                          // process now, and a missing engine usually
+                          // means that process died and is being
+                          // restarted — a slow start, not a dead
+                          // pack. When a restore is in flight this
+                          // piece WAITS for it (bounded, and never
+                          // past a stop or an abandon): the pack
+                          // coming back mid-item is exactly the
+                          // v3.9.69 wedge shape, priced in her voice.
+                          // When no restore is in flight, or the
+                          // restore itself failed and latched the
+                          // pack, the standing rules below price it
+                          // exactly as they always have.
+                          if (voiceRestorePendingFor(state.pack)) {
+                              packWaitEngineRestore(state);
+                              if (state.abandoned) return;
+                              if (state.stopRequested) { packResolve(state); return; }
+                          }
+                          if (!state.pack.engineUp) {
+                              if (!voiceRestorePendingFor(state.pack) && !state.pack.sessionOff) {
+                                  packRecordFailure(state.pack, "the voice pack stopped running");
+                              }
+                              if (state.committed) { packItemRestart(state, null); return; }
+                              packFailToDevice(state, null, null);
+                              return;
+                          }
                       }
                       speakInfo = state.pack.infoName + ": making speech";
-                      final int rate = engine.sampleRate();
+                      final int rate = state.pack.engineRate;
                       if (rate <= 0) { packPreStartFail(state, "the voice pack produced no sound", " The piece was " + state.text.length() + " characters."); return; }
                       speakInfo = state.pack.infoName + ": " + state.text.length() + " chars";
                       // v3.9.69 (mid-report audit): the routing,
@@ -2636,7 +3386,7 @@ jobs:
                       }
                       boolean retried = false;
                       while (true) {
-                          PackAttempt att = packGenerateAndPlay(state, engine, rate, premake, headStartMs, preStartDeadlineMs, premakeBoundMs);
+                          PackAttempt att = packGenerateAndPlay(state, rate, premake, headStartMs, preStartDeadlineMs, premakeBoundMs);
                           if (state.abandoned) return;
                           if (att.outcome == PACK_OUT_STOPPED) { packResolve(state); return; }
                           if (att.outcome == PACK_OUT_DONE) {
@@ -2734,7 +3484,7 @@ jobs:
                  when the next block lands. Once generation is done
                  and the queue is empty, the track drains and the
                  attempt is DONE. */
-              private PackAttempt packGenerateAndPlay(final PackLive state, final com.k2fsa.sherpa.onnx.OfflineTts engine, final int rate,
+              private PackAttempt packGenerateAndPlay(final PackLive state, final int rate,
                                                       final boolean premake, final long headStartMs, final long preStartDeadlineMs, final long premakeBoundMs) {
                   final PackAttempt att = new PackAttempt();
                   android.media.AudioTrack track = null;
@@ -2791,6 +3541,30 @@ jobs:
                       synchronized (packLock) { packPrepareSeq++; }
                       packSynthExecutor.submit(new Runnable() {
                           @Override public void run() {
+                              // v3.9.77: the :voice process generates
+                              // the piece, segment by segment, into
+                              // this piece's audio file; this driver
+                              // pumps the file as it grows and offers
+                              // its blocks to the same queue the
+                              // in-process callback filled. The
+                              // phases below see the piece exactly
+                              // as they always have — arrivals,
+                              // sample counts, the generation-done
+                              // clock, and the silence between
+                              // segments all land where they landed
+                              // before. The pump runs while a
+                              // segment is still being made, so the
+                              // no-progress clocks price liveness
+                              // off real arrivals, and a voice
+                              // process that dies mid-segment
+                              // surfaces as that segment reply's
+                              // death, priced through genError into
+                              // the standing outcomes (commitment,
+                              // wedge, restart).
+                              final String pieceName = "piece-" + android.os.Process.myPid() + "-" + state.seq + ".pcm";
+                              final java.io.File pieceFile = voiceAudioFile(pieceName);
+                              voiceDeleteFile(pieceFile);
+                              final VoicePump pump = new VoicePump();
                               try {
                                   // v3.9.75 (pause audit, Issue 2):
                                   // generation runs segment by
@@ -2803,34 +3577,31 @@ jobs:
                                   // so the bank, the wedge clock,
                                   // and the drain all see ONE
                                   // continuous item in her voice,
-                                  // pauses included. The callback
-                                  // itself is unchanged: it only
-                                  // enqueues and stamps arrivals.
+                                  // pauses included.
                                   final java.util.ArrayList<PackSeg> segs = packSegmentPiece(state.text);
                                   for (int si = 0; si < segs.size(); si++) {
                                       if (abort.get() || state.abandoned || state.stopRequested) break;
                                       final PackSeg seg = segs.get(si);
-                                      engine.generateWithCallback(seg.text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
-                                          @Override public Integer invoke(float[] samples) {
-                                              if (abort.get() || state.abandoned || state.stopRequested) return Integer.valueOf(0);
-                                              if (samples == null || samples.length == 0) return Integer.valueOf(1);
-                                              long blockAt = System.currentTimeMillis();
-                                              long prevBlockAt = lastArriveAt.getAndSet(blockAt);
-                                              if (prevBlockAt > 0) {
-                                                  long gapMs = blockAt - prevBlockAt;
-                                                  if (gapMs > 0) {
-                                                      synchronized (state.pack) {
-                                                          long curGap = state.pack.blockGapMs;
-                                                          state.pack.blockGapMs = curGap > 0 ? (curGap + gapMs) / 2 : gapMs;
-                                                      }
-                                                  }
-                                              }
-                                              arrivedSamples.addAndGet(samples.length);
-                                              blockQueue.offer(java.util.Arrays.copyOf(samples, samples.length));
-                                              return Integer.valueOf(1);
-                                          }
-                                      });
-                                      if (abort.get() || state.abandoned || state.stopRequested) break;
+                                      android.os.Bundle data = new android.os.Bundle();
+                                      data.putString("packId", state.pack.id);
+                                      data.putString("text", seg.text);
+                                      data.putString("path", pieceFile.getAbsolutePath());
+                                      data.putBoolean("append", si > 0);
+                                      VoicePending pend = voiceRequestAsync(VOICE_MSG_GENERATE_SEGMENT, data);
+                                      if (pend == null) { genError.compareAndSet(null, new IllegalStateException("the voice process stopped")); break; }
+                                      boolean segAborted = false;
+                                      while (pend.latch.getCount() > 0) {
+                                          voicePumpAudio(pump, pieceFile, blockQueue, lastArriveAt, arrivedSamples, state.pack);
+                                          if (abort.get() || state.abandoned || state.stopRequested) { voiceAbort(pend.reqId); segAborted = true; break; }
+                                          try { pend.latch.await(50, java.util.concurrent.TimeUnit.MILLISECONDS); }
+                                          catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                                      }
+                                      voicePumpAudio(pump, pieceFile, blockQueue, lastArriveAt, arrivedSamples, state.pack);
+                                      if (segAborted || abort.get() || state.abandoned || state.stopRequested) break;
+                                      if (pend.died || pend.result == null || !pend.result.getBoolean("ok", false)) {
+                                          genError.compareAndSet(null, new IllegalStateException(pend.died ? "the voice process stopped" : "the voice pack errored"));
+                                          break;
+                                      }
                                       if (seg.gapAfterMs > 0L) {
                                           int nSil = (int) ((rate * seg.gapAfterMs) / 1000L);
                                           if (nSil > 0) {
@@ -2843,6 +3614,8 @@ jobs:
                               } catch (Throwable th) {
                                   genError.compareAndSet(null, th);
                               } finally {
+                                  try { if (pump.raf != null) pump.raf.close(); } catch (Exception ignored) {}
+                                  voiceDeleteFile(pieceFile);
                                   genDoneAt.set(System.currentTimeMillis());
                                   genDone.set(true);
                               }
@@ -3073,12 +3846,20 @@ jobs:
                   }
                   try { packExecutor.shutdownNow(); } catch (Exception ignored) {}
                   try { packSynthExecutor.shutdownNow(); } catch (Exception ignored) {}
+                  // v3.9.77: the engines live in the :voice
+                  // process — release them over the binding,
+                  // then unbind and stop the reply thread. The
+                  // service releases its own engines when its
+                  // process is torn down.
                   for (PackState ps : packAll) {
-                      if (ps.tts != null) {
-                          try { ps.tts.release(); } catch (Exception ignored) {}
-                          ps.tts = null;
+                      if (ps.engineUp) {
+                          ps.engineUp = false;
+                          ps.engineRate = 0;
+                          voiceSendRelease(ps);
                       }
                   }
+                  try { unbindService(voiceConn); } catch (Exception ignored) {}
+                  try { if (voiceReplyThread != null) voiceReplyThread.quitSafely(); } catch (Exception ignored) {}
                   if (voiceStartRetry != null) {
                       try { voiceHandler.removeCallbacks(voiceStartRetry); } catch (Exception ignored) {}
                       voiceStartRetry = null;
@@ -3179,6 +3960,357 @@ jobs:
               }
           }
           EOF
+          cat > app/src/main/java/com/weatherrealtime/app/VoiceService.java <<'EOF'
+          package com.weatherrealtime.app;
+
+          import android.app.Service;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.Message;
+          import android.os.Messenger;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.atomic.AtomicBoolean;
+
+          /* Weather In Real Time v3.9.77: the voice process.
+             This service runs in its own process (":voice",
+             declared in the manifest) and owns EVERY sherpa
+             engine the app uses. The main process talks to it
+             through Messengers: requests carry a pack id, a
+             text, and a file path — never audio — and
+             synthesis writes float32 little-endian PCM into
+             that file, which the main process reads back from
+             the app's shared files dir and plays exactly as
+             it always has. No Binder transaction carries raw
+             PCM.
+             Why the split exists (the Dec 29 TV audit): on
+             the 32-bit TV the pack's startup proof closed
+             the whole app — a native fault or a low-memory
+             kill inside engine construction or synthesis
+             took the UI and the renderer down with it, and
+             the boot-marker heal could not even say which
+             stage died. In this process the same fault kills
+             only the voice: the main process sees the binder
+             die, keeps the app and the device voice alive,
+             and rebinds and rebuilds the engine on a bounded
+             backoff. The page, the bridge surface, and the
+             commitment rules never learn the difference.
+             The service is generic over packs: an engine is
+             keyed by the pack id the main process sends, and
+             the construction parameters (model file, noise
+             scales, thread count) arrive with the request —
+             whichever pack the user has chosen is the pack
+             this process hosts. */
+          public class VoiceService extends Service {
+
+              /* The wire protocol — these values MUST match
+                 MainActivity's VOICE_MSG_* constants exactly
+                 (the static suite checks both sides). */
+              static final int VOICE_MSG_RESULT = 100;
+              static final int VOICE_MSG_CONSTRUCT = 1;
+              static final int VOICE_MSG_GENERATE_SEGMENT = 2;
+              static final int VOICE_MSG_GENERATE_WHOLE = 3;
+              static final int VOICE_MSG_RELEASE = 4;
+              static final int VOICE_MSG_ABORT = 5;
+              static final int VOICE_MSG_DIE = 6;
+
+              /* One pack's engine and the lock its generations
+                 serialize on — the mirror of the single
+                 synthesis executor the main process used to
+                 run: one engine never generates two things at
+                 once. Construction does NOT take the lock (a
+                 wedged construction must not block an abort or
+                 a release), generation does. */
+              private static class EngineHolder {
+                  com.k2fsa.sherpa.onnx.OfflineTts engine;
+                  int rate;
+                  final Object genLock = new Object();
+              }
+
+              private final ConcurrentHashMap<String, EngineHolder> engines = new ConcurrentHashMap<String, EngineHolder>();
+              private final ConcurrentHashMap<Integer, AtomicBoolean> aborts = new ConcurrentHashMap<Integer, AtomicBoolean>();
+              private final ExecutorService work = Executors.newCachedThreadPool();
+              private Messenger messenger;
+
+              private class IncomingHandler extends Handler {
+                  IncomingHandler(Looper looper) { super(looper); }
+                  @Override public void handleMessage(final Message msg) {
+                      final Bundle data = msg.getData();
+                      final Messenger replyTo = msg.replyTo;
+                      switch (msg.what) {
+                          case VOICE_MSG_DIE:
+                              /* The main process priced a native
+                                 call as wedged and asked this
+                                 process to die so a clean one can
+                                 be bound. The delay lets the ask
+                                 itself finish; the death recipient
+                                 on the other side does the rest. */
+                              new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                                  @Override public void run() {
+                                      android.os.Process.killProcess(android.os.Process.myPid());
+                                  }
+                              }, 100L);
+                              return;
+                          case VOICE_MSG_ABORT:
+                              if (data != null) {
+                                  AtomicBoolean flag = aborts.get(Integer.valueOf(data.getInt("reqId", -1)));
+                                  if (flag != null) flag.set(true);
+                              }
+                              return;
+                          case VOICE_MSG_RELEASE:
+                              if (data != null) {
+                                  final String packId = data.getString("packId", "");
+                                  try {
+                                      work.execute(new Runnable() {
+                                          @Override public void run() { doRelease(packId); }
+                                      });
+                                  } catch (Exception ignored) {}
+                              }
+                              return;
+                          case VOICE_MSG_CONSTRUCT:
+                          case VOICE_MSG_GENERATE_SEGMENT:
+                          case VOICE_MSG_GENERATE_WHOLE:
+                              if (data == null || replyTo == null) return;
+                              final int what = msg.what;
+                              try {
+                                  work.execute(new Runnable() {
+                                      @Override public void run() {
+                                          Bundle out;
+                                          if (what == VOICE_MSG_CONSTRUCT) out = doConstruct(data);
+                                          else out = doGenerate(data, what == VOICE_MSG_GENERATE_SEGMENT);
+                                          reply(replyTo, out);
+                                      }
+                                  });
+                              } catch (Exception e) {
+                                  Bundle out = new Bundle();
+                                  out.putInt("reqId", data.getInt("reqId", -1));
+                                  out.putBoolean("ok", false);
+                                  out.putString("error", reasonOf(e));
+                                  reply(replyTo, out);
+                              }
+                              return;
+                          default:
+                              super.handleMessage(msg);
+                      }
+                  }
+              }
+
+              @Override public void onCreate() {
+                  super.onCreate();
+                  messenger = new Messenger(new IncomingHandler(Looper.getMainLooper()));
+              }
+
+              @Override public IBinder onBind(Intent intent) {
+                  return messenger.getBinder();
+              }
+
+              @Override public void onDestroy() {
+                  for (EngineHolder holder : engines.values()) {
+                      synchronized (holder.genLock) {
+                          if (holder.engine != null) {
+                              try { holder.engine.release(); } catch (Exception ignored) {}
+                              holder.engine = null;
+                          }
+                      }
+                  }
+                  engines.clear();
+                  try { work.shutdownNow(); } catch (Exception ignored) {}
+                  super.onDestroy();
+              }
+
+              private void reply(Messenger replyTo, Bundle out) {
+                  try {
+                      Message msg = Message.obtain(null, VOICE_MSG_RESULT);
+                      msg.setData(out);
+                      replyTo.send(msg);
+                  } catch (Exception ignored) {}
+              }
+
+              /* Failure words in the pack code's own discipline:
+                 a message when there is one, else the class
+                 name, flattened and capped — the main process
+                 puts these straight into its Reports entries
+                 and failure reasons. */
+              private static String reasonOf(Throwable th) {
+                  try {
+                      String msg = th == null ? null : th.getMessage();
+                      if (msg == null || msg.trim().length() == 0) msg = th == null ? "unknown error" : th.getClass().getSimpleName();
+                      msg = msg.replace('\n', ' ').replace('\r', ' ');
+                      if (msg.length() > 120) msg = msg.substring(0, 120);
+                      return msg;
+                  } catch (Exception ignored) { return "unknown error"; }
+              }
+
+              private EngineHolder holderFor(String packId) {
+                  EngineHolder holder = engines.get(packId);
+                  if (holder == null) {
+                      EngineHolder fresh = new EngineHolder();
+                      EngineHolder raced = engines.putIfAbsent(packId, fresh);
+                      holder = raced != null ? raced : fresh;
+                  }
+                  return holder;
+              }
+
+              /* Engine construction — the configuration the
+                 main process's packConstruct used to build,
+                 moved across the process line unchanged: real
+                 filesystem paths and NO AssetManager (sherpa's
+                 own pattern for a voice with an espeak data
+                 dir), the pack's own Piper noise values from
+                 the request, the approved 1.15 length scale,
+                 the 0.5 sentence-silence scale, the cpu
+                 provider, and the thread count the main
+                 process priced for its ABI (1 on 32-bit, 2 on
+                 64-bit). A pack is not proven by constructing:
+                 the proof's generate stage is what speaks. */
+              private Bundle doConstruct(Bundle data) {
+                  Bundle out = new Bundle();
+                  out.putInt("reqId", data.getInt("reqId", -1));
+                  String packId = data.getString("packId", "");
+                  try {
+                      File dir = new File(data.getString("dir", ""));
+                      com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig vits = new com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig();
+                      vits.setModel(new File(dir, data.getString("modelFile", "")).getAbsolutePath());
+                      vits.setTokens(new File(dir, "tokens.txt").getAbsolutePath());
+                      vits.setDataDir(new File(dir, "espeak-ng-data").getAbsolutePath());
+                      vits.setNoiseScale(data.getFloat("noise", 0.667f));
+                      vits.setNoiseScaleW(data.getFloat("noiseW", 0.8f));
+                      vits.setLengthScale(1.15f);
+                      com.k2fsa.sherpa.onnx.OfflineTtsModelConfig model = new com.k2fsa.sherpa.onnx.OfflineTtsModelConfig();
+                      model.setVits(vits);
+                      model.setNumThreads(data.getInt("threads", 2));
+                      model.setProvider("cpu");
+                      com.k2fsa.sherpa.onnx.OfflineTtsConfig config = new com.k2fsa.sherpa.onnx.OfflineTtsConfig();
+                      config.setModel(model);
+                      config.setSilenceScale(0.5f);
+                      com.k2fsa.sherpa.onnx.OfflineTts created = new com.k2fsa.sherpa.onnx.OfflineTts(null, config);
+                      if (created.sampleRate() <= 0) throw new IllegalStateException("the voice pack reported no sample rate");
+                      EngineHolder holder = holderFor(packId);
+                      com.k2fsa.sherpa.onnx.OfflineTts old;
+                      synchronized (holder.genLock) {
+                          old = holder.engine;
+                          holder.engine = created;
+                          holder.rate = created.sampleRate();
+                      }
+                      if (old != null && old != created) { try { old.release(); } catch (Exception ignored) {} }
+                      out.putBoolean("ok", true);
+                      out.putInt("rate", holder.rate);
+                  } catch (Throwable th) {
+                      out.putBoolean("ok", false);
+                      out.putString("error", reasonOf(th));
+                  }
+                  return out;
+              }
+
+              /* Synthesis. SEGMENT streams into the file block
+                 by block as the engine's callback delivers —
+                 flushed after every block, because the main
+                 process pumps the file WHILE the segment is
+                 still being made and its no-progress clocks
+                 price liveness off what it can read. WHOLE
+                 (the proof's test line) writes the finished
+                 audio in one go. Either way the reply carries
+                 only the sample count: the audio itself never
+                 crosses the binder. The abort flag for the
+                 request is checked in the callback — returning
+                 0 stops the engine — exactly as the main
+                 process's callback checked its piece state. */
+              private Bundle doGenerate(Bundle data, boolean segment) {
+                  Bundle out = new Bundle();
+                  final int reqId = data.getInt("reqId", -1);
+                  out.putInt("reqId", reqId);
+                  String packId = data.getString("packId", "");
+                  final AtomicBoolean abortFlag = new AtomicBoolean(false);
+                  aborts.put(Integer.valueOf(reqId), abortFlag);
+                  try {
+                      EngineHolder holder = engines.get(packId);
+                      if (holder == null || holder.engine == null) {
+                          out.putBoolean("ok", false);
+                          out.putString("error", "the voice pack is not loaded");
+                          return out;
+                      }
+                      final File file = new File(data.getString("path", ""));
+                      final boolean append = data.getBoolean("append", false);
+                      final long[] written = new long[] { 0L };
+                      final Throwable[] genTh = new Throwable[] { null };
+                      synchronized (holder.genLock) {
+                          if (segment) {
+                              final FileOutputStream fos = new FileOutputStream(file, append);
+                              try {
+                                  holder.engine.generateWithCallback(data.getString("text", ""), 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
+                                      @Override public Integer invoke(float[] samples) {
+                                          if (abortFlag.get()) return Integer.valueOf(0);
+                                          if (samples == null || samples.length == 0) return Integer.valueOf(1);
+                                          try {
+                                              writeFloats(fos, samples);
+                                              fos.flush();
+                                              written[0] += samples.length;
+                                          } catch (Exception e) {
+                                              genTh[0] = e;
+                                              return Integer.valueOf(0);
+                                          }
+                                          return Integer.valueOf(1);
+                                      }
+                                  });
+                              } finally {
+                                  try { fos.close(); } catch (Exception ignored) {}
+                              }
+                              if (genTh[0] != null) throw genTh[0];
+                          } else {
+                              com.k2fsa.sherpa.onnx.GeneratedAudio audio = holder.engine.generate(data.getString("text", ""), 0, 1.0f);
+                              float[] samples = audio == null ? null : audio.getSamples();
+                              if (samples != null && samples.length > 0) {
+                                  FileOutputStream fos = new FileOutputStream(file, false);
+                                  try {
+                                      writeFloats(fos, samples);
+                                      fos.flush();
+                                      written[0] = samples.length;
+                                  } finally {
+                                      try { fos.close(); } catch (Exception ignored) {}
+                                  }
+                              }
+                          }
+                      }
+                      out.putBoolean("ok", true);
+                      out.putLong("samples", written[0]);
+                      out.putInt("rate", holder.rate);
+                  } catch (Throwable th) {
+                      out.putBoolean("ok", false);
+                      out.putString("error", reasonOf(th));
+                  } finally {
+                      aborts.remove(Integer.valueOf(reqId));
+                  }
+                  return out;
+              }
+
+              private void doRelease(String packId) {
+                  EngineHolder holder = engines.remove(packId);
+                  if (holder == null) return;
+                  synchronized (holder.genLock) {
+                      if (holder.engine != null) {
+                          try { holder.engine.release(); } catch (Exception ignored) {}
+                          holder.engine = null;
+                      }
+                  }
+              }
+
+              private static void writeFloats(FileOutputStream fos, float[] samples) throws Exception {
+                  ByteBuffer buf = ByteBuffer.allocate(samples.length * 4).order(ByteOrder.LITTLE_ENDIAN);
+                  buf.asFloatBuffer().put(samples);
+                  fos.write(buf.array());
+              }
+          }
+          EOF
+
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
