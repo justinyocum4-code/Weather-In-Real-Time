@@ -70,7 +70,7 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
-      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.74)
+      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.75)
         run: |
           set -euo pipefail
           mkdir -p voice-assets app-libs music-assets
@@ -412,7 +412,35 @@ jobs:
                  (the 20 s threshold, the 12 s floor, the
                  120 s wedge) are perceptual quantities and
                  do not move. */
-              private static final long PACK_MS_PER_CHAR = 57L;
+              /* v3.9.75 (pause audit, Issues 2+3): the constant
+                 is repriced 57 -> 62 with the 1.15 length
+                 scale (57 x 1.15 / 1.05, rounded) — sample C,
+                 the slowest of the pace samples Justin heard
+                 and picked. Predicted audio additionally adds
+                 the inserted pauses (packPredictedAudioMs):
+                 the gaps are per-boundary, not per-char, so
+                 they ride on top of this constant, and the
+                 char rate itself is unchanged by them. */
+              private static final long PACK_MS_PER_CHAR = 62L;
+              /* v3.9.75 (pause audit, Issue 2): the inserted
+                 pauses. Her pack gives every punctuation
+                 mark the same ~60 ms of quiet and no engine
+                 setting moves it (silenceScale measured
+                 inert: 0.5 / 0.75 / 1.0 byte-identical), so
+                 the pauses are built into the audio here:
+                 generation is segmented per sentence (and
+                 per comma inside long sentences) and real
+                 silence is appended between the segments —
+                 PACK_SENTENCE_GAP_MS after a sentence-final
+                 mark, PACK_COMMA_GAP_MS after a comma split.
+                 A sentence only earns comma splits past
+                 PACK_COMMA_SPLIT_MIN_CHARS, so short
+                 sentences keep their natural shape. The
+                 values are the ones baked into the pace
+                 samples Justin approved. */
+              private static final long PACK_SENTENCE_GAP_MS = 350L;
+              private static final long PACK_COMMA_GAP_MS = 180L;
+              private static final int PACK_COMMA_SPLIT_MIN_CHARS = 120;
               private static final long PACK_PREMAKE_AUDIO_MS = 20000L;
               private static final long PACK_HEAD_START_MS = 12000L;
               private static final long PACK_PRESTART_FLOOR_MS = 45000L;
@@ -620,6 +648,20 @@ jobs:
                   long genMs = 0;
                   long idleMs = 0;
                   Throwable error = null;
+              }
+              /* v3.9.75 (pause audit, Issue 2): one generation
+                 segment of a piece, with the silence to append
+                 after it (packSegmentPiece does the splitting;
+                 the last segment of a piece always carries 0).
+                 The silence is part of the piece's audio for
+                 every downstream purpose — it is enqueued into
+                 the same block queue, counted in the same
+                 arrived/written totals, and held in the
+                 look-ahead cache like any other samples. */
+              private static class PackSeg {
+                  final String text;
+                  final long gapAfterMs;
+                  PackSeg(String text, long gapAfterMs) { this.text = text; this.gapAfterMs = gapAfterMs; }
               }
               /* v3.9.68: the v3.9.67 synthesize-ahead bank is GONE —
                  the pack streams each piece as it plays it (see
@@ -2047,9 +2089,14 @@ jobs:
                   // slower"). The generation speed argument at
                   // the call sites stays 1.0f: the length
                   // scale is the knob the samples varied.
+                  // v3.9.75 (pause audit, Issue 3): 1.15 now —
+                  // sample C of the pace samples, the slowest
+                  // of the three, with the inserted pauses of
+                  // the v3.9.75 pack segmentation riding in
+                  // the same samples he approved.
                   vits.setNoiseScale(ps.noiseScale);
                   vits.setNoiseScaleW(ps.noiseScaleW);
-                  vits.setLengthScale(1.05f);
+                  vits.setLengthScale(1.15f);
                   com.k2fsa.sherpa.onnx.OfflineTtsModelConfig model = new com.k2fsa.sherpa.onnx.OfflineTtsModelConfig();
                   model.setVits(vits);
                   model.setNumThreads(2);
@@ -2268,6 +2315,114 @@ jobs:
                       @Override public void run() { voiceAttemptSpeak(state.text, state.score, state.pid, false); }
                   });
               }
+              /* v3.9.75 (pause audit, Issue 2): is the mark at
+                 index i a sentence end? A decimal point
+                 (a digit on both sides) is not; the closing
+                 dot of a dotted abbreviation (U.S., e.g.) is
+                 not — the letter before it follows a dot of
+                 its own. Past the mark (and any closing
+                 quote or paren), a new sentence must begin:
+                 the end of the text, or whitespace and then
+                 a capital, a digit, or an opening quote.
+                 Anything else — a lowercase continuation, a
+                 mid-token mark — is not a boundary, so the
+                 splitter never cuts where the text does not
+                 actually stop. */
+              private static boolean packSentenceEndAt(final String s, final int i) {
+                  char c = s.charAt(i);
+                  if (c != '.' && c != '!' && c != '?') return false;
+                  if (c == '.') {
+                      if (i > 0 && i + 1 < s.length() && Character.isDigit(s.charAt(i - 1)) && Character.isDigit(s.charAt(i + 1))) return false;
+                      if (i >= 2 && s.charAt(i - 2) == '.' && Character.isLetter(s.charAt(i - 1))) return false;
+                  }
+                  int j = i + 1;
+                  while (j < s.length() && (s.charAt(j) == '"' || s.charAt(j) == '\'' || s.charAt(j) == ')' || s.charAt(j) == ']')) j++;
+                  if (j >= s.length()) return true;
+                  if (!Character.isWhitespace(s.charAt(j))) return false;
+                  while (j < s.length() && Character.isWhitespace(s.charAt(j))) j++;
+                  if (j >= s.length()) return true;
+                  char n = s.charAt(j);
+                  return Character.isUpperCase(n) || Character.isDigit(n) || n == '"' || n == '\'' || n == '(';
+              }
+              /* v3.9.75 (pause audit, Issue 2): split a piece
+                 into generation segments with the silence
+                 each one earns. Sentences split at the
+                 boundaries packSentenceEndAt proves, and a
+                 sentence longer than
+                 PACK_COMMA_SPLIT_MIN_CHARS splits again
+                 after each comma that a space follows (a
+                 comma inside a number is never followed by
+                 a space, so "1,000" cannot split). A
+                 sentence segment carries PACK_SENTENCE_GAP_MS
+                 after it, a comma segment PACK_COMMA_GAP_MS,
+                 and the piece's final segment carries 0 —
+                 the pauses live BETWEEN the parts of one
+                 report, never after its end. */
+              private static java.util.ArrayList<PackSeg> packSegmentPiece(final String text) {
+                  java.util.ArrayList<PackSeg> out = new java.util.ArrayList<PackSeg>();
+                  if (text == null) return out;
+                  final int n = text.length();
+                  java.util.ArrayList<int[]> spans = new java.util.ArrayList<int[]>();
+                  int start = 0;
+                  for (int i = 0; i < n; i++) {
+                      char c = text.charAt(i);
+                      if (c != '.' && c != '!' && c != '?') continue;
+                      if (!packSentenceEndAt(text, i)) continue;
+                      int end = i + 1;
+                      while (end < n && (text.charAt(end) == '"' || text.charAt(end) == '\'' || text.charAt(end) == ')' || text.charAt(end) == ']')) end++;
+                      spans.add(new int[]{start, end});
+                      start = end;
+                      i = end - 1;
+                  }
+                  if (start < n) spans.add(new int[]{start, n});
+                  if (spans.isEmpty()) spans.add(new int[]{0, n});
+                  for (int si = 0; si < spans.size(); si++) {
+                      String sentence = text.substring(spans.get(si)[0], spans.get(si)[1]).trim();
+                      if (sentence.length() == 0) continue;
+                      boolean lastSentence = si == spans.size() - 1;
+                      if (sentence.length() > PACK_COMMA_SPLIT_MIN_CHARS) {
+                          int cstart = 0;
+                          java.util.ArrayList<String> parts = new java.util.ArrayList<String>();
+                          for (int i = 0; i < sentence.length(); i++) {
+                              if (sentence.charAt(i) == ',' && i + 1 < sentence.length() && sentence.charAt(i + 1) == ' ') {
+                                  parts.add(sentence.substring(cstart, i + 1));
+                                  cstart = i + 1;
+                              }
+                          }
+                          parts.add(sentence.substring(cstart));
+                          for (int pi = 0; pi < parts.size(); pi++) {
+                              String part = parts.get(pi).trim();
+                              if (part.length() == 0) continue;
+                              boolean lastPart = pi == parts.size() - 1;
+                              long gap = !lastPart ? PACK_COMMA_GAP_MS : (lastSentence ? 0L : PACK_SENTENCE_GAP_MS);
+                              out.add(new PackSeg(part, gap));
+                          }
+                      } else {
+                          out.add(new PackSeg(sentence, lastSentence ? 0L : PACK_SENTENCE_GAP_MS));
+                      }
+                  }
+                  if (!out.isEmpty()) {
+                      PackSeg lastSeg = out.get(out.size() - 1);
+                      if (lastSeg.gapAfterMs != 0L) out.set(out.size() - 1, new PackSeg(lastSeg.text, 0L));
+                  }
+                  return out;
+              }
+              /* v3.9.75 (pause audit, Issues 2+3): a piece's
+                 predicted audio — its characters at
+                 PACK_MS_PER_CHAR plus the inserted pauses,
+                 counted on the piece text at price time
+                 (both counts are knowable before generation:
+                 the segmentation is a pure function of the
+                 text). Every consumer of the old chars-only
+                 prediction — the routing, the bank, the
+                 deadlines — prices through here now. */
+              private static long packPredictedAudioMs(final String text) {
+                  if (text == null) return 0L;
+                  long ms = (long) text.length() * PACK_MS_PER_CHAR;
+                  java.util.ArrayList<PackSeg> segs = packSegmentPiece(text);
+                  for (int i = 0; i < segs.size(); i++) ms += segs.get(i).gapAfterMs;
+                  return ms;
+              }
               /* v3.9.73 (smoothness audit, Problems 1+2):
                  make a piece's speech ahead of its turn.
                  The generation runs on the synth executor
@@ -2308,15 +2463,31 @@ jobs:
                               final java.util.concurrent.atomic.AtomicLong total = new java.util.concurrent.atomic.AtomicLong(0);
                               final long startedAt = System.currentTimeMillis();
                               try {
-                                  engine.generateWithCallback(text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
-                                      @Override public Integer invoke(float[] samples) {
-                                          if (packPrepareSeq != mySeq) return Integer.valueOf(0);
-                                          if (samples == null || samples.length == 0) return Integer.valueOf(1);
-                                          blocks.add(java.util.Arrays.copyOf(samples, samples.length));
-                                          total.addAndGet(samples.length);
-                                          return Integer.valueOf(1);
+                                  // v3.9.75: the held audio is made
+                                  // segment by segment, with the
+                                  // segments' silence appended
+                                  // between them — a cache hit
+                                  // plays the pauses exactly as a
+                                  // live generation does.
+                                  final java.util.ArrayList<PackSeg> segs = packSegmentPiece(text);
+                                  for (int si = 0; si < segs.size(); si++) {
+                                      if (packPrepareSeq != mySeq) break;
+                                      final PackSeg seg = segs.get(si);
+                                      engine.generateWithCallback(seg.text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
+                                          @Override public Integer invoke(float[] samples) {
+                                              if (packPrepareSeq != mySeq) return Integer.valueOf(0);
+                                              if (samples == null || samples.length == 0) return Integer.valueOf(1);
+                                              blocks.add(java.util.Arrays.copyOf(samples, samples.length));
+                                              total.addAndGet(samples.length);
+                                              return Integer.valueOf(1);
+                                          }
+                                      });
+                                      if (packPrepareSeq != mySeq) break;
+                                      if (seg.gapAfterMs > 0L) {
+                                          int nSil = (int) ((engine.sampleRate() * seg.gapAfterMs) / 1000L);
+                                          if (nSil > 0) { blocks.add(new float[nSil]); total.addAndGet(nSil); }
                                       }
-                                  });
+                                  }
                               } catch (Throwable th) {
                                   synchronized (packLock) { if (wantKey.equals(packPrepareWanted)) packPrepareWanted = null; }
                                   return;
@@ -2434,7 +2605,14 @@ jobs:
                       // prices as 1.0, as the deadlines always
                       // have: cautious until she has been
                       // measured.
-                      final long predictedAudioMs = (long) state.text.length() * PACK_MS_PER_CHAR;
+                      // v3.9.75: the prediction now comes from
+                      // packPredictedAudioMs — the chars at the
+                      // repriced rate PLUS the inserted pauses
+                      // this piece's segmentation will append,
+                      // so the routing, the bank, and the
+                      // deadlines all price the audio she will
+                      // actually play, pauses included.
+                      final long predictedAudioMs = packPredictedAudioMs(state.text);
                       final double ratio = state.pack.synthRatio > 0 ? state.pack.synthRatio : 1.0;
                       final boolean premake = predictedAudioMs > PACK_PREMAKE_AUDIO_MS && ratio >= PACK_STREAM_RATIO_MAX;
                       final long headStartMs = state.score >= 900 ? 0L : Math.min(PACK_HEAD_START_CAP_MS, Math.max(PACK_HEAD_START_MS, predictedAudioMs * 35L / 100L));
@@ -2614,26 +2792,54 @@ jobs:
                       packSynthExecutor.submit(new Runnable() {
                           @Override public void run() {
                               try {
-                                  engine.generateWithCallback(state.text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
-                                      @Override public Integer invoke(float[] samples) {
-                                          if (abort.get() || state.abandoned || state.stopRequested) return Integer.valueOf(0);
-                                          if (samples == null || samples.length == 0) return Integer.valueOf(1);
-                                          long blockAt = System.currentTimeMillis();
-                                          long prevBlockAt = lastArriveAt.getAndSet(blockAt);
-                                          if (prevBlockAt > 0) {
-                                              long gapMs = blockAt - prevBlockAt;
-                                              if (gapMs > 0) {
-                                                  synchronized (state.pack) {
-                                                      long curGap = state.pack.blockGapMs;
-                                                      state.pack.blockGapMs = curGap > 0 ? (curGap + gapMs) / 2 : gapMs;
+                                  // v3.9.75 (pause audit, Issue 2):
+                                  // generation runs segment by
+                                  // segment over packSegmentPiece's
+                                  // split of the piece, and each
+                                  // segment's silence is enqueued
+                                  // behind its speech as one more
+                                  // block — stamped as an arrival
+                                  // and counted in the same totals,
+                                  // so the bank, the wedge clock,
+                                  // and the drain all see ONE
+                                  // continuous item in her voice,
+                                  // pauses included. The callback
+                                  // itself is unchanged: it only
+                                  // enqueues and stamps arrivals.
+                                  final java.util.ArrayList<PackSeg> segs = packSegmentPiece(state.text);
+                                  for (int si = 0; si < segs.size(); si++) {
+                                      if (abort.get() || state.abandoned || state.stopRequested) break;
+                                      final PackSeg seg = segs.get(si);
+                                      engine.generateWithCallback(seg.text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
+                                          @Override public Integer invoke(float[] samples) {
+                                              if (abort.get() || state.abandoned || state.stopRequested) return Integer.valueOf(0);
+                                              if (samples == null || samples.length == 0) return Integer.valueOf(1);
+                                              long blockAt = System.currentTimeMillis();
+                                              long prevBlockAt = lastArriveAt.getAndSet(blockAt);
+                                              if (prevBlockAt > 0) {
+                                                  long gapMs = blockAt - prevBlockAt;
+                                                  if (gapMs > 0) {
+                                                      synchronized (state.pack) {
+                                                          long curGap = state.pack.blockGapMs;
+                                                          state.pack.blockGapMs = curGap > 0 ? (curGap + gapMs) / 2 : gapMs;
+                                                      }
                                                   }
                                               }
+                                              arrivedSamples.addAndGet(samples.length);
+                                              blockQueue.offer(java.util.Arrays.copyOf(samples, samples.length));
+                                              return Integer.valueOf(1);
                                           }
-                                          arrivedSamples.addAndGet(samples.length);
-                                          blockQueue.offer(java.util.Arrays.copyOf(samples, samples.length));
-                                          return Integer.valueOf(1);
+                                      });
+                                      if (abort.get() || state.abandoned || state.stopRequested) break;
+                                      if (seg.gapAfterMs > 0L) {
+                                          int nSil = (int) ((rate * seg.gapAfterMs) / 1000L);
+                                          if (nSil > 0) {
+                                              lastArriveAt.set(System.currentTimeMillis());
+                                              arrivedSamples.addAndGet(nSil);
+                                              blockQueue.offer(new float[nSil]);
+                                          }
                                       }
-                                  });
+                                  }
                               } catch (Throwable th) {
                                   genError.compareAndSet(null, th);
                               } finally {
