@@ -960,8 +960,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
 <script>
 "use strict";
 /* ============ Version ============ */
-const WRT_VERSION = "3.9.72";
-const WRT_VERSION_CODE = 130;
+const WRT_VERSION = "3.9.73";
+const WRT_VERSION_CODE = 131;
 
 /* ============ Store (LynxosStore bridge, localStorage fallback) ============ */
 const store = {
@@ -1544,6 +1544,55 @@ function normalizeSpokenUnits(text) {
   return t;
 }
 
+/* v3.9.73 (smoothness audit, Problem 3): the dash pass.
+   Her pack VOICES the word "dash" for most hyphen forms
+   (measured on the real pack, two transcription passes):
+   spaced hyphens (485 in one evening's feed, including
+   in area names), bare ranges the unit rules do not
+   cover (degrees, spelled-out feet and inches, percent,
+   time), phone numbers, "I-84", line-break hyphenation,
+   and — unstably — negative numbers. It never voices it
+   for em dashes (she pauses and drops them) or for
+   intra-word hyphens ("low-lying" reads cleanly), so
+   those two forms are NOT touched here. The rules run
+   in this order, after normalizeSpokenUnits, so every
+   unit-carrying range is already "to" and cannot be
+   double-hit:
+     1. -- and --- (section breaks) become a pause.
+     2. Em/en dash: between digits a range ("to"), else
+        a pause (the form she already read as a pause).
+     3. Phone numbers: the digit groups ride spaced.
+     4. Meridiem time ranges (6 PM-11 PM), then every
+        remaining bare digit range, become "to".
+     5. A dash before a digit at a word edge is "minus".
+     6. Interstate-style forms (I-84, US-395) lose the
+        hyphen — she reads "I 84" / "US 395" cleanly.
+     7. Line-break hyphenation re-glues ("low- lying"
+        back to "low-lying", "North -Carolina" back to
+        "North-Carolina") — the glued forms are proven
+        safe, which is why the repair restores them.
+     8. A spaced hyphen becomes a pause.
+     9. Any standalone dash token left over is dropped.
+   Intra-word hyphens match none of the rules (they are
+   neither spaced nor digit-flanked), so hyphenated
+   words and place names pass through byte-identical. */
+function normalizeDashes(text) {
+  let t = String(text);
+  t = t.replace(/\s*-{2,}\s*/g, ", ");
+  t = t.replace(/(\d)\s*[—–]\s*(\d)/g, "$1 to $2");
+  t = t.replace(/\s*[—–]\s*/g, ", ");
+  t = t.replace(/(\d{3})-(\d{3})-(\d{4})/g, "$1 $2 $3");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*(AM|PM)-(\d+(?:\.\d+)?)/gi, "$1 $2 to $3");
+  t = t.replace(/(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)/g, "$1 to $2");
+  t = t.replace(/(^|[\s(])-(\d)/g, "$1minus $2");
+  t = t.replace(/\b(I|US|SR|CR|FM|RM|ST|HWY)-(\d)/g, "$1 $2");
+  t = t.replace(/([A-Za-z])- ([A-Za-z])/g, "$1-$2");
+  t = t.replace(/([A-Za-z]) -([A-Za-z])/g, "$1-$2");
+  t = t.replace(/\s+-\s+/g, ", ");
+  t = t.replace(/(^|\s)-(\s|$)/g, "$1");
+  return t;
+}
+
 /* The voice: the phone's own text-to-speech voice, served through the
    native LynxosTts bridge. Returns our speaker id; the native side reports
    its own utterance id back via window.__onTtsDone and we map it.
@@ -1589,6 +1638,16 @@ function ttsSpeak(text, score) {
   // before lastSpoken is captured, so a repeat re-speaks this
   // exact normalized string (the normalizer is idempotent).
   text = normalizeSpokenUnits(text);
+  // v3.9.73 (smoothness audit, Problem 3): the dash
+  // pass — the last normalization at the boundary,
+  // after every unit range has already become "to"
+  // (see normalizeDashes). It runs before lastSpoken
+  // is captured, so a repeat re-speaks this exact
+  // string, and because it sits at the ONE boundary,
+  // every producer — alerts, discussions, storm
+  // reports, traffic, check-ins — is fixed at once:
+  // her voice never says the word "dash".
+  text = normalizeDashes(text);
   voice.lastSpoken = text;
   const id = "s" + (++utteranceSeq);
   // v3.9.55 (item 11c): the first utterance's id is remembered
@@ -1658,6 +1717,10 @@ function ttsSpeakNative(text, score, id) {
   if (pid) {
     pvIdMap[pid] = id;
     pvItemText[id] = { text: text, score: score, itemKey: pvItemKey, wedgeRestarts: 0 };
+    // v3.9.73: a single-piece item has no next piece of
+    // its own — the look-ahead aims at the next item
+    // (see pvPrepareAfter).
+    pvPrepareAfter(id);
     return id;
   }
   return null;
@@ -1742,6 +1805,54 @@ function pvBridgeSpeak(text, score, itemKey) {
   } catch (e) { return null; }
 }
 
+/* v3.9.73 (smoothness audit, Problem 1): the
+   look-ahead hand. While a piece plays, the native
+   side can be making the NEXT piece's speech into a
+   held buffer, so the piece boundary costs no silent
+   synthesis wait. The bridge method is optional in
+   exactly the pvBridgeSpeak way: an older native side
+   simply never prepares, and every speak generates
+   live, exactly as before. Preparation is a CACHE,
+   keyed by item key + text: it is consumed only by
+   the speak it was made for, and the speaking order
+   is still decided at speak time — a prepared buffer
+   never locks anything in. */
+function pvBridgePrepare(text, itemKey) {
+  try {
+    if (typeof LynxosTts === "undefined" || !LynxosTts.preparePiece) return;
+    if (!text || !itemKey) return;
+    LynxosTts.preparePiece(text, itemKey);
+  } catch (e) {}
+}
+
+/* Aim the look-ahead after a piece of this page id was
+   handed over: the session's next piece first; when
+   the live piece is the item's last (or only) piece,
+   the FIRST piece of the item the rotation will speak
+   next (presenter.peekNext — the post-rotation pick,
+   so preparation follows the same order the pump
+   will). Called from pvSpeakChunk and the single-speak
+   path, and re-aimed from presenter.add whenever the
+   queue changes under a speaking item. A stale aim is
+   harmless: the native side supersedes it, and a
+   buffer whose turn never comes is simply never
+   consumed. */
+function pvPrepareAfter(id) {
+  try {
+    if (!packStreamingNow()) return;
+    const sess = pvChunks[id];
+    if (sess && sess.idx < sess.chunks.length - 1) {
+      pvBridgePrepare(sess.chunks[sess.idx + 1], sess.itemKey);
+      return;
+    }
+    const nxt = (typeof presenter !== "undefined" && presenter.peekNext) ? presenter.peekNext() : null;
+    if (!nxt || !nxt.text) return;
+    if (!nxt.__pvItemKey) nxt.__pvItemKey = "item" + (++pvItemKeySeq);
+    const first = pvStreamChunks(nxt.text)[0];
+    if (first) pvBridgePrepare(first, nxt.__pvItemKey);
+  } catch (e) {}
+}
+
 function pvSplitChunks(text, maxOverride) {
   const max = maxOverride || PV_CHUNK_MAX;
   const str = String(text);
@@ -1816,9 +1927,15 @@ function pvSpeakChunk(id) {
   if (pid) {
     pvIdMap[pid] = id;
     pvLiveSeg[id] = { len: chunk.length, at: Date.now(), idx: sess.idx, count: sess.chunks.length, pack: packStreamingNow() };
-    // v3.9.68: the v3.9.67 synthesize-ahead prepare is
-    // GONE — the pack streams each piece as it plays it,
-    // so there is no next-chunk synthesis left to bank.
+    // v3.9.73 (smoothness audit, Problem 1): the
+    // look-ahead is BACK, in its streaming-era shape —
+    // while this piece plays, the native side makes
+    // the next piece's speech (see pvPrepareAfter).
+    // (The v3.9.67 bank the v3.9.68 note here described
+    // was a different mechanism: it pre-made chunks of
+    // the SAME utterance against whole-chunk synthesis
+    // deadlines that streaming retired.)
+    pvPrepareAfter(id);
   }
   return pid;
 }
@@ -1968,6 +2085,46 @@ function reportFirstWords(text) {
   return String(text).trim().split(/\s+/).slice(0, 5).join(" ");
 }
 
+/* v3.9.73 (smoothness audit, Problem 4): the region an
+   alert belongs to, for the narration rotation. The
+   primary state comes from the office/state machinery
+   (formatAreaStateCode: the headline's office state,
+   then the first UGC state prefix — marine zones
+   resolve to their issuing office's state through the
+   headline); when that yields nothing, the first UGC
+   prefix itself is the region (a marine prefix groups
+   its own waters). null when nothing resolves — a
+   region-less item never blocks and is never blocked
+   by the rotation. */
+function alertRegionKey(f) {
+  const p = (f && f.properties) || f || {};
+  let st = null;
+  try { st = formatAreaStateCode(p); } catch (e) {}
+  if (st) return st;
+  try {
+    const ugc = (p.geocode && p.geocode.UGC) || [];
+    for (const z of ugc) {
+      const px = String(z).slice(0, 2).toUpperCase();
+      if (px) return px;
+    }
+  } catch (e) {}
+  return null;
+}
+
+/* The region of a PRESENTER ITEM: the region of the
+   alert it belongs to, resolved live from the feed (a
+   group item carries its first member's alert id, so
+   it counts once, under its first member's region —
+   the audit's rule). Items with no alert, or whose
+   alert has left the feed, are region-less. */
+function presenterItemRegion(item) {
+  try {
+    if (!item || !item.alertId) return null;
+    const f = currentFeatures.find(x => x.id === item.alertId);
+    return f ? alertRegionKey(f) : null;
+  } catch (e) { return null; }
+}
+
 /* ============ Presenter: the ONE pipeline (remodeled in v3.9.38).
    Every spoken item in the app is a single object — text, an optional
    map move, an optional banner payload, a score, an optional alert id
@@ -2014,6 +2171,8 @@ const presenter = {
   idleRecheckMs: 30 * 1000, // v3.9.38: how often an idle presenter re-runs the pull cascade
   lastContentAt: Date.now(), // v3.9.42: when the last item finished speaking — the check-in clock
   lastBeatAt: 0, // v3.9.42: when the last status check-in fired
+  lastSpokenRegion: null, // v3.9.73: the region of the item most recently spoken — the rotation's memory (Problem 4)
+  lastSpokenGroupKey: null, // v3.9.73: the group of the item most recently spoken — its continuations stay adjacent
   heartbeatTimer: null, // v3.9.42: the pending check-in timer (armed in enterIdle)
   heartbeatMs: 15 * 60 * 1000, // v3.9.42: the check-in interval — Justin's pick, 15 minutes
   /* v3.9.33: the narration loop as an explicit state machine. phase is
@@ -2088,6 +2247,7 @@ const presenter = {
         this.queue.push({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null, dedupeKey: dedupeKey, groupKey: groupKey });
         this.queue.sort((a, b) => b.score - a.score);
         this.pump();
+        pvPrepareAfter(this.currentId); // v3.9.73: the queue changed — re-aim the look-ahead at the post-rotation pick
         return;
       }
       // Park whatever was playing and let it finish right after the urgent
@@ -2111,6 +2271,7 @@ const presenter = {
       if (resume) { resume.parked = true; this.queue.push(resume); }
       for (const g of resumeGroup) { g.parked = true; this.queue.push(g); }
       this.pump();
+      pvPrepareAfter(this.currentId); // v3.9.73: re-aim after the urgent reshuffle (the parked item is the pick now)
       return;
     }
     this.queue.push({ text, move: move || null, score, alertId: alertId || null, bannerProps: bannerProps || null, dedupeKey: dedupeKey, groupKey: groupKey || null });
@@ -2147,6 +2308,7 @@ const presenter = {
       }
     }
     this.pump();
+    pvPrepareAfter(this.currentId); // v3.9.73: the queue changed — re-aim the look-ahead at the post-rotation pick
   },
 
   urgent(text, move, alertId, bannerProps) {
@@ -2187,6 +2349,72 @@ const presenter = {
     try { ttsStop(); } catch (e) {}
   },
 
+  /* v3.9.73 (smoothness audit, Problem 4): WHICH queued
+     item speaks next, as an index — the region
+     rotation. Justin's rule: a report comes back only
+     when it has been updated or changed (the read-state
+     seal already guarantees that; rotation never
+     re-airs anything), and otherwise the voice jumps
+     around instead of running one region's alerts back
+     to back while other regions wait. The exemptions,
+     in order: an urgent head (score >= 900) and a
+     parked head keep the head — the urgent path is
+     untouched; a continuation of the group that just
+     spoke goes next wherever it sits (a discussion's
+     pieces stay adjacent); otherwise the first queued
+     item whose region differs from the last-spoken
+     region wins — score order is preserved among the
+     differing items — and when every queued item is
+     that same region, the head goes, exactly as
+     before. Region-less items count as differing (they
+     never block and are never blocked). */
+  _rotationPickIndex() {
+    // v3.9.73 (smoothness audit, Problem 4): the
+    // rotation governs ALERT items only — a non-alert
+    // head (traffic, a discussion, a storm report, a
+    // boot line) keeps its place exactly, and no alert
+    // ever jumps over one. Among alerts: the urgent
+    // head and parked items keep the head (the urgent
+    // exemption); a continuation of the group just
+    // spoken jumps the alert queue (a grouped report
+    // reads together); otherwise the first alert whose
+    // region differs from the region just spoken wins,
+    // so a burst interleaves regions instead of
+    // draining one state's backlog in score order;
+    // region-less alerts count as differing. When
+    // nothing qualifies, the head speaks — order
+    // within a region is untouched, and the seal still
+    // guarantees nothing unchanged is ever picked
+    // twice.
+    if (!this.queue.length) return -1;
+    const head = this.queue[0];
+    if (head.score >= 900 || head.parked) return 0;
+    if (!head.alertId) return 0;
+    if (this.lastSpokenGroupKey && head.groupKey && head.groupKey === this.lastSpokenGroupKey) return 0;
+    if (this.lastSpokenGroupKey) {
+      for (let i = 1; i < this.queue.length; i++) {
+        if (this.queue[i].alertId && this.queue[i].groupKey && this.queue[i].groupKey === this.lastSpokenGroupKey) return i;
+      }
+    }
+    const last = this.lastSpokenRegion;
+    if (!last) return 0;
+    for (let i = 0; i < this.queue.length; i++) {
+      if (!this.queue[i].alertId) continue;
+      if (presenterItemRegion(this.queue[i]) !== last) return i;
+    }
+    return 0;
+  },
+
+  /* The item the rotation will speak next, WITHOUT
+     taking it — the look-ahead's target (v3.9.73,
+     Problem 1): preparation follows the post-rotation
+     pick and is only ever a cache; the order itself is
+     still decided at speak time, in _pump. */
+  peekNext() {
+    const i = this._rotationPickIndex();
+    return i >= 0 ? this.queue[i] : null;
+  },
+
   pump() { this._pump(false); },
 
   /* The drain engine. With an empty queue the presenter first PULLS
@@ -2219,7 +2447,16 @@ const presenter = {
       }
     } catch (e) {}
     this.busy = true;
-    let item = this.queue.shift();
+    // v3.9.73: the take is the rotation's (see
+    // _rotationPickIndex) — every take below, including
+    // the stale-drop retries, goes through it, so a
+    // dropped head never silently promotes a same-region
+    // successor over a waiting different region.
+    const takeNext = () => {
+      const i = this._rotationPickIndex();
+      return i >= 0 ? this.queue.splice(i, 1)[0] : null;
+    };
+    let item = takeNext();
     // Live edge (v3.9.28): a queued report whose alert has already left
     // the active feed — expired, cancelled, or superseded by an update
     // issued under a new id — is dropped instead of being
@@ -2231,7 +2468,7 @@ const presenter = {
            !currentFeatures.some(f => f.id === item.alertId)) {
       const bp = item.bannerProps || {};
       try { addReport("App: a queued report was skipped — the " + (bp.event ? bp.event.toLowerCase() : "weather alert") + (bp.areaDesc ? " for " + bp.areaDesc : "") + " is no longer in effect, so it was not read."); } catch (e) {}
-      item = this.queue.shift();
+      item = takeNext();
     }
     // v3.9.36: the same live-edge rule for tornado signatures. A
     // queued TVS whose signature has since cleared — a later poll
@@ -2240,7 +2477,7 @@ const presenter = {
     // to: there is nothing left to announce when its turn comes.
     while (item && item.dedupeKey && item.dedupeKey.indexOf("tvs|") === 0 &&
            tvsEpisodeCleared(item.dedupeKey.slice(4))) {
-      item = this.queue.shift();
+      item = takeNext();
     }
     // v3.9.46 (Fix 8): the same live-edge rule for EXPIRY itself.
     // The first loop only catches an alert that has left the feed;
@@ -2266,7 +2503,7 @@ const presenter = {
       const ep = feat.properties || {};
       try { addReport("App: a queued report was skipped — the " + (ep.event ? ep.event.toLowerCase() : "weather alert") + (ep.areaDesc ? " for " + ep.areaDesc : "") + " expired before its turn came, so it was not read."); } catch (e) {}
       try { noteNarrated(feat); } catch (e) {}
-      item = this.queue.shift();
+      item = takeNext();
     }
     if (!item) {
       // Every queued item was stale-dropped: try one pull for fresh
@@ -2346,6 +2583,17 @@ const presenter = {
       // Set here, beside lastSpoken (set inside ttsSpeak), so the
       // two always describe the same utterance.
       voice.lastMove = item.move || null;
+      // v3.9.73: the rotation's memory and the settle
+      // floor's voice stamp, recorded as the item
+      // actually starts speaking: which region just
+      // spoke (the next pick rotates away from it),
+      // which group (its continuations stay adjacent),
+      // and whether HER voice took this item (its
+      // settle floor is priced in her units — see
+      // settleThenNext).
+      this.lastSpokenRegion = presenterItemRegion(item);
+      this.lastSpokenGroupKey = item.groupKey || null;
+      try { item.__pvPackSpoken = packStreamingNow(); } catch (e) { item.__pvPackSpoken = false; }
       // v3.9.50: the idle notice is status speech, not a report —
       // it must not claim the Repeat slot (lastSpoken was captured
       // inside ttsSpeak above; lastMove just now). Undo its
@@ -2370,7 +2618,10 @@ const presenter = {
       this.lastActivityAt = Date.now();
       // Warm the next queued stop's tiles while this report is read,
       // so its flight lands on loaded imagery (v3.9.28, item 2c).
-      const nxtStop = this.queue[0];
+      // v3.9.73: the stop is the rotation's pick, not
+      // blindly the queue's head — the warming follows
+      // the same order the pump will take.
+      const nxtStop = this.peekNext();
       if (nxtStop && nxtStop.move) prefetchTilesFor(nxtStop.move.lat, nxtStop.move.lon, nxtStop.move.zoom || 7);
       // Head-start tile warming (v3.9.32, camera removed v3.9.34):
       // while this report is read, warm the next stop's tiles so
@@ -2697,6 +2948,17 @@ const presenter = {
     const textLen = this.currentItem ? this.currentItem.text.length : 0;
     const maxWait = Math.min(600000, Math.max(45000, textLen * 800));
     let floorMs = Math.max(3000, textLen * 80);
+    // v3.9.73 (smoothness audit, Problem 1): a pack
+    // item's floor is priced in HER units — 54 ms/char
+    // (PACK_MS_PER_CHAR), the rate her audio actually
+    // runs at. The 80 ms/char floor is the device
+    // voice's (its engines can signal early, and the
+    // floor is the too-early line); priced against her
+    // delivery it charged silence the report never
+    // used. The stamp is doSpeak's (__pvPackSpoken);
+    // device-voice items keep the 80 ms/char floor
+    // exactly as they are.
+    if (this.currentItem && this.currentItem.__pvPackSpoken) floorMs = Math.max(3000, textLen * 54);
     const spokeAt = this.currentSpokeAt || 0;
     const started = Date.now();
     let quietPolls = 0;
@@ -2720,7 +2982,10 @@ const presenter = {
     const groupKey = this.currentItem ? (this.currentItem.groupKey || null) : null;
     const isContinuation = () => {
       if (!groupKey) return false;
-      const nxt = this.queue[0];
+      // v3.9.73: the next item is the rotation's pick,
+      // not necessarily the queue's head — the fast
+      // settle follows the same pick _pump will take.
+      const nxt = this.queue[this._rotationPickIndex()];
       return !!nxt && (nxt.groupKey || null) === groupKey;
     };
     const check = () => {
@@ -3014,7 +3279,7 @@ const presenter = {
     this.headStartTimer = setInterval(() => {
       try {
         if (!this.busy || this.currentItem !== item) { this.disarmHeadStart(); return; }
-        const nxt = this.queue[0];
+        const nxt = this.queue[this._rotationPickIndex()];
         if (!nxt || !nxt.move || !map) return; // nothing to warm yet — keep watching
         const remainingMs = estMs - (Date.now() - startedAt);
         if (remainingMs <= presenterMoveMs(nxt.move.lat, nxt.move.lon, nxt.move.zoom || 7) + 4000) {
@@ -3112,13 +3377,21 @@ window.__onTtsDone = function (pid) {
   const sess = pvChunks[id];
   if (sess && sess.idx < sess.chunks.length - 1) {
     const seg = pvLiveSeg[id];
-    // A callback at or past the chunk's 80 ms/char floor (the
-    // presenter's own too-early line) is a true end: hand the
-    // next chunk over at once, no gap. An EARLY callback
-    // means the audio may still be playing — wait for its
-    // true end first (pvAwaitChunkEnd), or the next chunk's
-    // QUEUE_FLUSH would cut this one mid-sentence.
-    if (!seg || Date.now() - seg.at >= seg.len * 80) {
+    // v3.9.73 (smoothness audit, Problem 1): a PACK
+    // segment's finish callback is authoritative — the
+    // native side fires it only after the track has
+    // drained (its playback head reached the last
+    // written sample) — so a pack chunk advances on its
+    // callback, with none of the device-voice floors
+    // below. Those floors (80 ms/char here, 100 ms/char
+    // in pvAwaitChunkEnd) exist for engines that signal
+    // early; priced against her 54 ms/char delivery they
+    // were pure dead air between pieces — the faster she
+    // generated, the longer the chain waited.
+    if (seg && seg.pack) {
+      if (pvAdvanceChunk(id)) return;
+      pvForget(id);
+    } else if (!seg || Date.now() - seg.at >= seg.len * 80) {
       if (pvAdvanceChunk(id)) return;
       // The engine refused the next chunk: the chain cannot
       // continue — fall through and resolve the report with
@@ -3389,9 +3662,19 @@ async function fetchFeedPage(url, ms) {
   });
   const work = (async () => {
     const r = await fetch(url, { signal: ctl.signal });
-    if (!r.ok) return { ok: false, status: r.status, data: null };
+    if (!r.ok) return { ok: false, status: r.status, data: null, etag: null };
     const data = await r.json();
-    return { ok: true, status: r.status, data };
+    // v3.9.73 (smoothness audit, Problem 2): the
+    // response's ETag rides along — the poll walk keys
+    // itself on its pages' ETags, and a walk whose
+    // every ETag matches the previous walk's is
+    // byte-identical by the server's own say-so, so
+    // the render layer can skip its full-feed hash
+    // (see pollAlerts / processAlerts). Absent an
+    // ETag, nothing changes.
+    let etag = null;
+    try { etag = (r.headers && r.headers.get) ? r.headers.get("etag") : null; } catch (e) {}
+    return { ok: true, status: r.status, data, etag };
   })();
   try {
     return await Promise.race([work, ceiling]);
@@ -5546,6 +5829,26 @@ let tourIndex = 0, nearTourIndex = 0;
    since it was read. Expired alerts are forgotten so a re-issued
    alert reads again. */
 const tourSpokenIds = new Set();
+/* v3.9.73 (smoothness audit, Problem 4): the rotated
+   pick shared by the tour and the chatter — from a
+   score-sorted DUE list, the first alert whose region
+   differs from the last-spoken region; when none
+   differs (or nothing has spoken yet), the head, as
+   before. Rotation only chooses AMONG due items: a
+   changed alert is due exactly as it always was and
+   still comes back exactly once — it just may not land
+   immediately behind its same-region sibling while
+   another region is also due. */
+function rotatedDuePick(feats) {
+  if (!feats || !feats.length) return null;
+  const last = presenter.lastSpokenRegion;
+  if (!last) return feats[0];
+  for (const f of feats) {
+    if (alertRegionKey(f) !== last) return f;
+  }
+  return feats[0];
+}
+
 function scheduleTourNext() {
   if (presenter.busy || presenter.queue.length) return;
   if (!map || !currentFeatures.length) return;
@@ -5564,7 +5867,12 @@ function scheduleTourNext() {
     if (!feats.length) return; // every active alert has been read — rest until new ones arrive
     // A storm within 25 miles of the listener owns the tour: stay on it
     // instead of wandering the country.
-    let f = feats[tourIndex % feats.length];
+    // v3.9.73: the walk rotates by region
+    // (rotatedDuePick); tourIndex still advances as
+    // the walk's bookkeeping, and the near-storm
+    // override below is unchanged — a storm within
+    // 25 miles still owns the tour.
+    let f = rotatedDuePick(feats) || feats[tourIndex % feats.length];
     let zoom = 7, intro = "";
     if (userLoc) {
       const near = feats
@@ -8551,12 +8859,26 @@ function chatterUpdate(dueOnly) {
     // the full announcement. Goes through the presenter so the
     // radar flies there first.
     const pool = feats.slice(0, 24);
-    let pick = null, pickChanged = false;
+    // v3.9.73: the tour's rotation, through the shared
+    // helper — the pool's DUE alerts are collected
+    // first (due-ness unchanged: never read, or
+    // changed since its read), then rotatedDuePick
+    // chooses among them: the first whose region
+    // differs from the last-spoken region, else the
+    // first due. A changed report still comes back
+    // exactly once — it just may not land immediately
+    // behind a same-region sibling while another
+    // region is also due.
+    const duePool = [];
     for (const f of pool) {
       const st = alertReadStatus(f);
-      if (st !== "read") { pick = f; pickChanged = st === "changed"; break; }
+      if (st === "read") continue;
+      duePool.push({ f, changed: st === "changed" });
     }
-    if (!pick) return; // nothing new or changed — silence is correct now
+    if (!duePool.length) return; // nothing new or changed — silence is correct now
+    const pickedFeature = rotatedDuePick(duePool.map(d => d.f));
+    const pickEntry = duePool.find(d => d.f === pickedFeature) || duePool[0];
+    const pick = pickEntry.f, pickChanged = pickEntry.changed;
     chatterIndex++;
     const p = pick.properties || {};
     // v3.9.50: capture the previous snapshot BEFORE noteNarrated
@@ -8621,6 +8943,10 @@ let tourStartLogged = false;
    own evidence instead of a blank. */
 const BOOT_WALK_SLOW_MS = 30000;
 let bootWalkPage = 0;
+/* v3.9.73: the previous poll walk's ETag key, and the
+   one-call hint it earns (see pollAlerts). */
+let lastFeedWalkKey = "";
+let feedBytesUnchangedHint = false;
 let bootWalkSlowLogged = false;
 /* v3.9.53 (audit item 2): retire the boot loading line. Called
    when page 1 of the first walk has been processed (the app is
@@ -8693,6 +9019,11 @@ async function pollAlerts() {
     let nextUrl = "https://api.weather.gov/alerts/active?status=actual";
     let page = 0;
     let streamed = false;
+    // v3.9.73: this walk's ETag key (see
+    // fetchFeedPage) — every page must carry an ETag
+    // for the key to count.
+    let walkKey = "";
+    let walkEtagsOk = true;
     while (nextUrl && page < ALERT_FEED_MAX_PAGES) {
       if (bootPoll) bootWalkPage = page + 1;
       // v3.9.53 (item 7): one 15 s deadline covers the headers
@@ -8706,6 +9037,8 @@ async function pollAlerts() {
         break;
       }
       const data = res.data;
+      if (res.etag) walkKey += res.etag + ";";
+      else walkEtagsOk = false;
       for (const f of (data.features || [])) {
         // The feed can shift mid-walk; an alert straddling a
         // page boundary is kept once.
@@ -8749,10 +9082,19 @@ async function pollAlerts() {
     // whole feed — the length check below skips it).
     if (page > 1 || features.length !== currentFeatures.length) {
       currentFeatures = features;
+      // v3.9.73: a walk whose every page ETag matches
+      // the previous walk's proved the feed byte-
+      // identical — processAlerts may skip its
+      // full-feed render hash for this call. The hint
+      // is cleared the moment the call returns, so it
+      // can never leak into a later, different call.
+      feedBytesUnchangedHint = walkEtagsOk && walkKey !== "" && walkKey === lastFeedWalkKey;
       processAlerts(features);
+      feedBytesUnchangedHint = false;
       scheduleTourNext();
       if (pollRenderChanged && !bootRendersDeferred) drawAlertPolygons(features);
     }
+    if (walkKey) lastFeedWalkKey = walkKey;
     if (bootPoll && !bootFeedReadyAt) bootFeedReadyAt = Date.now();
     document.getElementById("alert-count").textContent = features.length + (features.length === 1 ? " alert" : " alerts");
   } catch (e) {
@@ -10594,8 +10936,15 @@ function processAlerts(features) {
   // still computed (pollRenderChanged stays truthful for the
   // polygon gate), but lastAlertRenderSig is NOT advanced, so
   // flushDeferredBootRenders renders exactly once, after.
-  const sig = featuresSignature(features);
-  pollRenderChanged = sig === null || sig !== lastAlertRenderSig;
+  // v3.9.73: on the poll's byte-identity hint (every
+  // page's ETag matched the previous walk — the feed
+  // is the same bytes as the last render), the
+  // signature is not recomputed and nothing re-renders.
+  // The hint is set only around the walk's final
+  // processAlerts call, so every other caller hashes
+  // exactly as always.
+  const sig = feedBytesUnchangedHint ? lastAlertRenderSig : featuresSignature(features);
+  pollRenderChanged = feedBytesUnchangedHint ? false : (sig === null || sig !== lastAlertRenderSig);
   if (pollRenderChanged && !bootRendersDeferred) {
     lastAlertRenderSig = sig;
     renderAlertsList();
