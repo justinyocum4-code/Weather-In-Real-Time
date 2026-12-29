@@ -70,7 +70,7 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
-      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.72)
+      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.73)
         run: |
           set -euo pipefail
           mkdir -p voice-assets app-libs music-assets
@@ -407,6 +407,23 @@ jobs:
               private static final long PACK_PRESTART_FLOOR_MS = 45000L;
               private static final long PACK_PREMAKE_FLOOR_MS = 90000L;
               private static final long PACK_WEDGE_MS = 120000L;
+              /* v3.9.73 (smoothness audit, Problems 1+2):
+                 the routing is adaptive now. A long piece
+                 is pre-made ONLY when the pack's folded
+                 ratio says streaming would starve
+                 (PACK_STREAM_RATIO_MAX); below it, pieces
+                 stream behind a head-start bank that
+                 scales with the piece (35 percent of its
+                 predicted audio, floored at
+                 PACK_HEAD_START_MS, capped at
+                 PACK_HEAD_START_CAP_MS). And while a piece
+                 plays, the NEXT piece can be made ahead
+                 into a one-slot cache (packPreparePiece)
+                 — the same total work, spread under speech
+                 instead of stacked into silent bursts at
+                 every boundary. */
+              private static final double PACK_STREAM_RATIO_MAX = 0.85;
+              private static final long PACK_HEAD_START_CAP_MS = 25000L;
               /* v3.9.65: the pack machinery is per-pack now. A PackState
                  carries one pack's identity — asset paths, model size,
                  persisted-key prefix, its own Piper inference values,
@@ -505,6 +522,40 @@ jobs:
               // entry can never name a future report.
               private final java.util.HashSet<String> packSpokeItemKeys = new java.util.HashSet<String>();
               private final java.util.ArrayDeque<String> packSpokeItemOrder = new java.util.ArrayDeque<String>();
+              /* v3.9.73 (smoothness audit, Problems 1+2):
+                 the look-ahead cache. ONE prepared piece is
+                 held at a time: the audio of the piece the
+                 page expects to speak next, made while the
+                 current piece plays. It is a cache, never
+                 an order: packGenerateAndPlay consumes it
+                 only when the live speak is for exactly
+                 that item key and text; anything else
+                 generates live, exactly as before.
+                 packPrepareSeq is the yield: bumped by
+                 every new prepare request and by every live
+                 generation submit, and a running prepare
+                 whose seq has gone stale aborts at its
+                 next callback — a live speak never waits
+                 behind a look-ahead. packPrepareWanted
+                 dedupes requests (the page re-aims on
+                 every queue change). */
+              private static class PackPrepared {
+                  final PackState pack;
+                  final String itemKey;
+                  final String text;
+                  final float[] samples;
+                  PackPrepared(PackState pack, String itemKey, String text, float[] samples) {
+                      this.pack = pack; this.itemKey = itemKey; this.text = text; this.samples = samples;
+                  }
+              }
+              private volatile PackPrepared packPrepared = null;
+              private volatile String packPrepareWanted = null;
+              private volatile int packPrepareSeq = 0;
+              // The last routing announced in Reports
+              // ("stream" / "premake" / "" yet) — the route
+              // entry is written on a CHANGE of route, not
+              // per report.
+              private volatile String packLastRoute = "";
               private static class PackLive {
                   final String pid;
                   final String text;
@@ -552,6 +603,7 @@ jobs:
               private static final int PACK_OUT_NOSOUND = 7;
               private static class PackAttempt {
                   int outcome = PACK_OUT_DONE;
+                  boolean cached = false;
                   long totalSamples = 0;
                   long starveMs = 0;
                   long genMs = 0;
@@ -942,6 +994,16 @@ jobs:
                          (single-engine residency). */
                       @JavascriptInterface
                       public void packChoicePersisted(String choice) { packOnChoicePersisted(choice); }
+                      /* v3.9.73: the page's look-ahead ask —
+                         while a piece plays, make the named
+                         piece's speech into the held cache
+                         (see packPreparePiece). Fire and
+                         forget: a buffer that is not ready,
+                         or never wanted, costs nothing. */
+                      @JavascriptInterface
+                      public void preparePiece(String text, String itemKey) {
+                          try { packPreparePiece(text, itemKey); } catch (Exception ignored) {}
+                      }
                       /* v3.9.62: which engine most recently started
                          real audio. The page's boot stamp reads this
                          so its first-report sentence names the actual
@@ -2188,6 +2250,87 @@ jobs:
                       @Override public void run() { voiceAttemptSpeak(state.text, state.score, state.pid, false); }
                   });
               }
+              /* v3.9.73 (smoothness audit, Problems 1+2):
+                 make a piece's speech ahead of its turn.
+                 The generation runs on the synth executor
+                 — the same single thread live generation
+                 uses — so a prepare can only ever occupy
+                 the executor while NO live generation is
+                 using it: it queues behind a live
+                 generation, and a live generation submitted
+                 while a prepare runs aborts the prepare at
+                 its next callback (the seq bump in
+                 packGenerateAndPlay). The held audio is one
+                 piece (about 5 MB at the piece cap); a
+                 request for a different piece supersedes
+                 the held one and any in flight. The
+                 generation time is real, so its measurement
+                 folds into the pack's ratio exactly as a
+                 live piece's does (a later cache hit folds
+                 nothing — its making was counted here). */
+              private void packPreparePiece(final String text, final String itemKey) {
+                  if (text == null || text.length() == 0 || itemKey == null || itemKey.length() == 0) return;
+                  final PackState ps = packChosenState();
+                  if (ps == null || !ps.active || ps.sessionOff) return;
+                  final com.k2fsa.sherpa.onnx.OfflineTts engine = ps.tts;
+                  if (engine == null) return;
+                  final String wantKey = itemKey + "\n" + text;
+                  final int mySeq;
+                  synchronized (packLock) {
+                      PackPrepared held = packPrepared;
+                      if (held != null && held.pack == ps && wantKey.equals(held.itemKey + "\n" + held.text)) return;
+                      if (wantKey.equals(packPrepareWanted)) return;
+                      packPrepareWanted = wantKey;
+                      mySeq = ++packPrepareSeq;
+                  }
+                  try {
+                      packSynthExecutor.submit(new Runnable() {
+                          @Override public void run() {
+                              final java.util.ArrayList<float[]> blocks = new java.util.ArrayList<float[]>();
+                              final java.util.concurrent.atomic.AtomicLong total = new java.util.concurrent.atomic.AtomicLong(0);
+                              final long startedAt = System.currentTimeMillis();
+                              try {
+                                  engine.generateWithCallback(text, 0, 1.0f, new kotlin.jvm.functions.Function1<float[], Integer>() {
+                                      @Override public Integer invoke(float[] samples) {
+                                          if (packPrepareSeq != mySeq) return Integer.valueOf(0);
+                                          if (samples == null || samples.length == 0) return Integer.valueOf(1);
+                                          blocks.add(java.util.Arrays.copyOf(samples, samples.length));
+                                          total.addAndGet(samples.length);
+                                          return Integer.valueOf(1);
+                                      }
+                                  });
+                              } catch (Throwable th) {
+                                  synchronized (packLock) { if (wantKey.equals(packPrepareWanted)) packPrepareWanted = null; }
+                                  return;
+                              }
+                              if (packPrepareSeq != mySeq || total.get() == 0) {
+                                  synchronized (packLock) { if (wantKey.equals(packPrepareWanted)) packPrepareWanted = null; }
+                                  return;
+                              }
+                              float[] all = new float[(int) total.get()];
+                              int off = 0;
+                              for (float[] b : blocks) { System.arraycopy(b, 0, all, off, b.length); off += b.length; }
+                              try {
+                                  long genMs = System.currentTimeMillis() - startedAt;
+                                  double audioMs = (total.get() * 1000.0) / engine.sampleRate();
+                                  if (audioMs > 0 && genMs > 0) {
+                                      double measured = genMs / audioMs;
+                                      if (measured < 0.05) measured = 0.05;
+                                      if (measured > 20.0) measured = 20.0;
+                                      double prev = ps.synthRatio;
+                                      ps.synthRatio = prev > 0 ? (prev * 0.5 + measured * 0.5) : measured;
+                                  }
+                              } catch (Exception ignored) {}
+                              synchronized (packLock) {
+                                  if (packPrepareSeq == mySeq) packPrepared = new PackPrepared(ps, itemKey, text, all);
+                                  if (wantKey.equals(packPrepareWanted)) packPrepareWanted = null;
+                              }
+                          }
+                      });
+                  } catch (Exception e) {
+                      synchronized (packLock) { if (wantKey.equals(packPrepareWanted)) packPrepareWanted = null; }
+                  }
+              }
               private void packAttemptSpeak(final PackState ps, final String text, final int score, final String pid, final String itemKey) {
                   // v3.9.69: the item's commitment is read from the
                   // record speakInternal just noted — true when she
@@ -2247,22 +2390,54 @@ jobs:
                       // measured PURE generation ratio (with the
                       // callback decoupled from the track, generation
                       // time is generation time again — see
-                      // packGenerateAndPlay). A piece whose predicted
-                      // audio runs past PACK_PREMAKE_AUDIO_MS is
-                      // PRE-MADE in full before a word of it plays:
-                      // inside it, an underrun is impossible, so a
-                      // long report can neither pause nor be cut.
-                      // Shorter pieces stream behind the head-start
-                      // bank. The pre-start deadline prices how long
-                      // the first speech may legitimately take; the
-                      // pre-make bound does the same for a whole
-                      // pre-made piece.
+                      // packGenerateAndPlay). The pre-start deadline
+                      // prices how long the first speech may
+                      // legitimately take; the pre-make bound does
+                      // the same for a whole pre-made piece.
+                      // v3.9.73 (smoothness audit, Problem 1):
+                      // WHICH route is now the pack's own
+                      // measurement's call. A piece predicting
+                      // past PACK_PREMAKE_AUDIO_MS is pre-made in
+                      // full ONLY when the folded ratio says
+                      // streaming would starve (ratio >=
+                      // PACK_STREAM_RATIO_MAX); below it the piece
+                      // STREAMS behind a head-start bank scaled to
+                      // the piece (35 percent of its predicted
+                      // audio, floored at PACK_HEAD_START_MS,
+                      // capped at PACK_HEAD_START_CAP_MS). The
+                      // v3.9.69 commitment is untouched, and it is
+                      // what makes this safe: a starved stream can
+                      // only pause in her voice — the device voice
+                      // can never take a started piece — so
+                      // pre-make buys only pause-free playback,
+                      // and at a good ratio it buys it at the
+                      // price of the long silences Justin
+                      // reported. An unmeasured pack (ratio 0)
+                      // prices as 1.0, as the deadlines always
+                      // have: cautious until she has been
+                      // measured.
                       final long predictedAudioMs = (long) state.text.length() * PACK_MS_PER_CHAR;
-                      final boolean premake = predictedAudioMs > PACK_PREMAKE_AUDIO_MS;
-                      final long headStartMs = state.score >= 900 ? 0L : PACK_HEAD_START_MS;
                       final double ratio = state.pack.synthRatio > 0 ? state.pack.synthRatio : 1.0;
+                      final boolean premake = predictedAudioMs > PACK_PREMAKE_AUDIO_MS && ratio >= PACK_STREAM_RATIO_MAX;
+                      final long headStartMs = state.score >= 900 ? 0L : Math.min(PACK_HEAD_START_CAP_MS, Math.max(PACK_HEAD_START_MS, predictedAudioMs * 35L / 100L));
                       final long preStartDeadlineMs = Math.max(PACK_PRESTART_FLOOR_MS, (long) (1.5 * ratio * (double) predictedAudioMs));
                       final long premakeBoundMs = Math.max(PACK_PREMAKE_FLOOR_MS, preStartDeadlineMs);
+                      speakInfo = state.pack.infoName + (premake ? ": pre-making " : ": streaming ") + state.text.length() + " chars";
+                      // The route is announced in Reports when
+                      // it CHANGES (at an item's first piece) —
+                      // a tour that settles into one route
+                      // writes one line, not one per report.
+                      if (!state.committed) {
+                          final String route = premake ? "premake" : "stream";
+                          if (!route.equals(packLastRoute)) {
+                              packLastRoute = route;
+                              try {
+                                  reportProblem(premake
+                                      ? "Voice: " + state.pack.name + " is making each report in full before it starts for now — her recent pace takes about " + Math.round(ratio * 100) + " percent as long to make the speech as to play it, so streaming a long report would leave gaps."
+                                      : "Voice: " + state.pack.name + " is streaming each report as it plays — her recent pace takes about " + Math.round(ratio * 100) + " percent as long to make the speech as to play it, so the next report starts without a long wait.");
+                              } catch (Exception ignored) {}
+                          }
+                      }
                       boolean retried = false;
                       while (true) {
                           PackAttempt att = packGenerateAndPlay(state, engine, rate, premake, headStartMs, preStartDeadlineMs, premakeBoundMs);
@@ -2288,7 +2463,7 @@ jobs:
                                       state.pack.synthRatio = prevRatio > 0 ? (prevRatio * 0.5 + measured * 0.5) : measured;
                                   }
                               } catch (Exception ignored) {}
-                              if (!state.pack.firstSynthLogged) {
+                              if (!state.pack.firstSynthLogged && att.genMs > 0) {
                                   state.pack.firstSynthLogged = true;
                                   double synthSecs = att.genMs / 1000.0;
                                   double audioSecs = att.totalSamples / (double) rate;
@@ -2376,7 +2551,48 @@ jobs:
                   final java.util.concurrent.atomic.AtomicLong lastArriveAt = new java.util.concurrent.atomic.AtomicLong(0);
                   final java.util.concurrent.atomic.AtomicReference<Throwable> genError = new java.util.concurrent.atomic.AtomicReference<Throwable>(null);
                   final long startedAt = System.currentTimeMillis();
-                  try {
+                  // v3.9.73: the look-ahead cache gets first
+                  // claim on this piece — an exact item-key +
+                  // text match means this piece's speech was
+                  // already made, under the previous piece's
+                  // playback. The held audio is fed in as the
+                  // generation's output (arrived in full,
+                  // done now), so every phase below runs
+                  // exactly as it does for a just-finished
+                  // generation: playback starts at once and
+                  // drains. The making was already folded
+                  // into the ratio when it happened
+                  // (packPreparePiece), so this attempt's
+                  // genMs stays 0 and folds nothing.
+                  PackPrepared prepHit = null;
+                  synchronized (packLock) {
+                      PackPrepared pp = packPrepared;
+                      if (pp != null && pp.pack == state.pack && state.itemKey != null &&
+                          pp.itemKey.equals(state.itemKey) && pp.text.equals(state.text)) {
+                          prepHit = pp;
+                          packPrepared = null;
+                      }
+                  }
+                  if (prepHit != null) {
+                      att.cached = true;
+                      final float[] held = prepHit.samples;
+                      arrivedSamples.set(held.length);
+                      lastArriveAt.set(startedAt);
+                      int hoff = 0;
+                      while (hoff < held.length) {
+                          int hn = Math.min(16384, held.length - hoff);
+                          float[] hblk = new float[hn];
+                          System.arraycopy(held, hoff, hblk, 0, hn);
+                          blockQueue.offer(hblk);
+                          hoff += hn;
+                      }
+                      genDoneAt.set(startedAt);
+                      genDone.set(true);
+                  } else try {
+                      // A live generation outranks any
+                      // look-ahead still running: bumping the
+                      // seq aborts it at its next callback.
+                      synchronized (packLock) { packPrepareSeq++; }
                       packSynthExecutor.submit(new Runnable() {
                           @Override public void run() {
                               try {
