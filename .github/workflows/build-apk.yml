@@ -70,7 +70,7 @@ jobs:
             echo "No DEEPGRAM_KEY secret set; the Deepgram voice stays silent and the device voice is used."
           fi
 
-      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.77)
+      - name: Fetch the voice packs, sherpa-onnx engine, and music bed (v3.9.78)
         run: |
           set -euo pipefail
           mkdir -p voice-assets app-libs music-assets
@@ -434,6 +434,42 @@ jobs:
               private static final long PACK_RETRY_STALE_MS = 3600000L;
               private static final int PACK_RETRY_CLEAN_BOOTS = 2;
               private static final long PACK_CLEAN_BOOT_SPACING_MS = 600000L;
+              /* v3.9.78: the FIRST failure of a version earns
+                 kinder retry terms than the ones after it. It
+                 is the failure most likely to be a transient
+                 first-run condition (cold caches, first-paint
+                 load, a service still warming up), and the flat
+                 hour / two-boots terms stranded Justin's phone
+                 on the device voice until he fixed it by hand
+                 in Settings. Ten minutes stale or ONE clean
+                 boot re-proves a first failure; a failure that
+                 survives that retry has shown it is not
+                 transient, so later attempts pay the full
+                 PACK_RETRY_STALE_MS / PACK_RETRY_CLEAN_BOOTS
+                 above, under the same cap of 3. */
+              private static final long PACK_RETRY_STALE_FIRST_MS = 600000L;
+              private static final int PACK_RETRY_CLEAN_BOOTS_FIRST = 1;
+              /* v3.9.78: the connection wait and the proof's
+                 own deferral / retry numbers. VOICE_CONNECT_WAIT_MS
+                 bounds how long a synchronous voice request
+                 waits for the service binding to land before
+                 it may call itself not connected — binding a
+                 same-APK service is seconds of work even on
+                 the TV, and 30 s leaves the caller's own stage
+                 budget (60 s and up) most of itself for the
+                 work itself. A not-connected proof defers on
+                 the PACK_PROOF_DEFER_MS backoff (5/15/30/60/60 s —
+                 the first try plus PACK_MAX_PROOF_DEFERS
+                 retries is about three minutes of trying inside
+                 one startup) instead of spending a bounded-retry
+                 attempt and sitting out the stale window. The
+                 in-proof retry pause gives a restarted or
+                 rebound voice process time to exist again
+                 before the proof's second pass. */
+              private static final long VOICE_CONNECT_WAIT_MS = 30000L;
+              private static final int PACK_MAX_PROOF_DEFERS = 5;
+              private static final long[] PACK_PROOF_DEFER_MS = new long[] { 5000L, 15000L, 30000L, 60000L, 60000L };
+              private static final long PACK_PROOF_RETRY_PAUSE_MS = 4000L;
               /* v3.9.69 (mid-report audit): the never-switch numbers.
                  PACK_MS_PER_CHAR is her pack's measured audio rate
                  (the longform proof: 4,448 chars made 237.4 s of
@@ -556,6 +592,14 @@ jobs:
                   volatile boolean sessionOff = false;
                   volatile boolean proveRunning = false;
                   volatile boolean toggleAwaiting = false;
+                  // v3.9.78: how many times the current proof
+                  // chain has deferred because the voice service
+                  // was not connected (see packProveDefer).
+                  // In-memory only: a process restart resets it,
+                  // and the next boot's proof starts a fresh
+                  // chain — the deferral is a within-startup
+                  // mechanism by design.
+                  volatile int proveDeferrals = 0;
                   volatile boolean firstSynthLogged = false;
                   // v3.9.66: this pack's measured synthesis cost —
                   // milliseconds of synthesis per millisecond of
@@ -2043,6 +2087,26 @@ jobs:
                           .commit();
                   } catch (Exception ignored) {}
               }
+              /* v3.9.78: the deferral's refund. A proof that
+                 ends because the voice service was not
+                 connected never tested the pack at all, so the
+                 attempt it counted at its start (counted there
+                 for the mid-proof-death heal's sake) is handed
+                 back — a not-connected outcome must not spend
+                 the bounded retry's budget. The count never
+                 drops below zero, and the version gate is
+                 rewritten with it, exactly as the bump writes
+                 it. Only a non-toggle proof is refunded: a
+                 Settings test never counted an attempt in the
+                 first place. */
+              private void packAttemptCountUnbump(PackState ps) {
+                  try {
+                      packPrefs().edit()
+                          .putInt(ps.keyPrefix + "pack_attempts", Math.max(0, packAttempts(ps) - 1))
+                          .putInt(ps.keyPrefix + "pack_attempts_version", packAppVersionCode())
+                          .commit();
+                  } catch (Exception ignored) {}
+              }
               private void packFailureStamp(PackState ps) {
                   try {
                       packPrefs().edit()
@@ -2065,8 +2129,16 @@ jobs:
                   try {
                       android.content.SharedPreferences p = packPrefs();
                       long lastFail = p.getLong(ps.keyPrefix + "pack_last_fail_ms", 0);
-                      if (lastFail > 0 && System.currentTimeMillis() - lastFail >= PACK_RETRY_STALE_MS) return true;
-                      return p.getInt(ps.keyPrefix + "pack_clean_boots", 0) >= PACK_RETRY_CLEAN_BOOTS;
+                      // v3.9.78: the first failure of a version
+                      // is priced as the transient it usually is
+                      // (ten minutes stale, or one clean boot);
+                      // only the failures after it pay the full
+                      // hour / two boots. See the constants.
+                      boolean first = packAttempts(ps) <= 1;
+                      long staleMs = first ? PACK_RETRY_STALE_FIRST_MS : PACK_RETRY_STALE_MS;
+                      int bootsNeeded = first ? PACK_RETRY_CLEAN_BOOTS_FIRST : PACK_RETRY_CLEAN_BOOTS;
+                      if (lastFail > 0 && System.currentTimeMillis() - lastFail >= staleMs) return true;
+                      return p.getInt(ps.keyPrefix + "pack_clean_boots", 0) >= bootsNeeded;
                   } catch (Exception e) { return false; }
               }
               private void packNoteCleanBoot(PackState ps) {
@@ -2105,9 +2177,15 @@ jobs:
                           packHealthSet(ps, "failed", "the app stopped while " + ps.name + " was starting");
                           packFailureStamp(ps);
                           packProofStageClear(ps);
-                          String stageWords = "generate".equals(stage) ? "the test speech"
+                          // v3.9.78: these are the SAME three
+                          // stage phrases the proof's own failure
+                          // entry uses (see packProveRun's stage
+                          // reasons) — one event, one set of
+                          // words, whichever process lived to
+                          // write the entry.
+                          String stageWords = "generate".equals(stage) ? "speaking the test line"
                               : "construct".equals(stage) ? "building the voice engine"
-                              : "extract".equals(stage) ? "copying the voice files"
+                              : "extract".equals(stage) ? "unpacking the voice files"
                               : "its start test";
                           String line = "Voice: " + ps.nameCap + " caused trouble last time the app started \u2014 it stopped while " + stageWords + " was running";
                           if (abi != null && abi.length() > 0) line += " (device build: " + abi + ")";
@@ -2254,6 +2332,13 @@ jobs:
                       ps.proveRunning = false;
                       notifyToggle = ps.toggleAwaiting;
                       ps.toggleAwaiting = false;
+                      // v3.9.78: a proof chain that reaches a
+                      // real finish — pass or genuine failure —
+                      // starts its deferral count fresh next
+                      // time. (The deferral ending itself lives
+                      // in packProveDefer and does not come
+                      // through here.)
+                      ps.proveDeferrals = 0;
                   }
                   if (ok) {
                       ps.active = true;
@@ -2273,6 +2358,80 @@ jobs:
                       packReleaseEngine(ps);
                   }
                   if (notifyToggle) packTestResult(ps, ok, ok ? "" : reason);
+              }
+              /* v3.9.78: a proof that ended because the voice
+                 service was not connected. That outcome is not
+                 a failure and must not look like one anywhere:
+                 the pack's health is untouched, no failure is
+                 stamped, the session latch stays open, and the
+                 attempt the proof counted at its start is
+                 handed back (the proof never tested anything).
+                 What happens instead is a prompt retry inside
+                 the same startup, on the PACK_PROOF_DEFER_MS
+                 backoff. A chain that spends all its deferrals
+                 parks the pack for the session only (sessionOff —
+                 the next boot's page-ready ignores it, and the
+                 health was never failed, so the next startup
+                 tests the pack fresh) and says so once in
+                 Reports. A deliberate Settings test rides the
+                 same chain: its awaiting flag is left standing
+                 across the retries, so whichever finish ends
+                 the chain — this one at exhaustion, or
+                 packProveFinish — delivers its result. */
+              private void packProveDefer(final PackState ps, final boolean forToggle) {
+                  ps.proveDeferrals++;
+                  boolean exhausted = ps.proveDeferrals > PACK_MAX_PROOF_DEFERS;
+                  boolean notifyToggle = false;
+                  synchronized (packLock) {
+                      ps.proveRunning = false;
+                      if (exhausted) {
+                          notifyToggle = ps.toggleAwaiting;
+                          ps.toggleAwaiting = false;
+                          ps.proveDeferrals = 0;
+                      }
+                  }
+                  if (!forToggle) packAttemptCountUnbump(ps);
+                  if (exhausted) {
+                      ps.sessionOff = true;
+                      reportProblem("Voice: the separate voice service could not be reached, so " + ps.name + " has not been tested yet \u2014 the device voice is reading. It will be tested again on the next start, and you can try it in Settings.");
+                      if (notifyToggle) packTestResult(ps, false, "the voice service could not be reached");
+                      return;
+                  }
+                  long delay = PACK_PROOF_DEFER_MS[Math.min(ps.proveDeferrals - 1, PACK_PROOF_DEFER_MS.length - 1)];
+                  try {
+                      voiceHandler.postDelayed(new Runnable() {
+                          @Override public void run() { packProveAsync(ps, forToggle); }
+                      }, delay);
+                  } catch (Exception ignored) {}
+              }
+              /* v3.9.78 (TV hardening): before the proof's
+                 native work begins, the main process sheds the
+                 weight it can. The renderer is the heavyweight
+                 at this moment — the proof is paint-gated, but
+                 the radar keeps animating and preloading
+                 through it — so the radar is parked through the
+                 page's own memory-pressure hook: the exact
+                 response onTrimMemory makes at RUNNING_LOW. The
+                 radar holds its newest picture, preload
+                 suspends, and the animation drops to its base
+                 frame set. The picture cache is deliberately
+                 NOT cleared — that is the urgent-pressure
+                 response, and the Dec 16 lesson (kept in the
+                 page's own comment on the hook) is that a cold
+                 map behind the next report costs more than the
+                 cache weighs. The park is time-boxed by the
+                 page itself: its pressure window lapses on its
+                 own and the normal release path restarts the
+                 loop, which is the restore — nothing here needs
+                 switching back. The one held look-ahead piece
+                 is dropped too: it is a disposable cache by
+                 design (a re-ask rebuilds it), and its samples
+                 are main-process weight the proof does not
+                 need. Runs on the pack executor, never the
+                 bridge thread; every step is best-effort. */
+              private void packShedForProof() {
+                  try { jsCall("window.__onMemoryPressure && window.__onMemoryPressure(" + TRIM_MEMORY_RUNNING_LOW + ")"); } catch (Exception ignored) {}
+                  packPrepared = null;
               }
               private void packProveRun(final PackState ps, final boolean forToggle) {
                   // Runs on packExecutor (orchestration only). The
@@ -2298,11 +2457,37 @@ jobs:
                   // is to restart that process
                   // (voiceRestartProcess) — never to abandon a
                   // thread inside this one.
-                  reportProblem("Voice: " + ps.nameCap + " is starting its first test \u2014 the device voice keeps reading while it runs.");
+                  // v3.9.78: three additions. A not-connected
+                  // outcome is no longer a failure at all — it
+                  // leaves through packProveDefer (the deferral
+                  // chain), because the synchronous request now
+                  // waits for the binding and only a spent wait
+                  // earns that answer. Construction and the test
+                  // speech run under a one-retry loop, so a
+                  // transient error, timeout, or process stop
+                  // earns a second pass inside the same proof.
+                  // And every failure reason names its stage in
+                  // plain words — unpacking the voice files,
+                  // building the voice engine, speaking the test
+                  // line — the same words the boot-marker heal
+                  // uses; the reason is persisted with the
+                  // health, so the stage survives in Settings as
+                  // well as in the Reports entry itself.
+                  if (ps.proveDeferrals == 0) {
+                      reportProblem("Voice: " + ps.nameCap + " is starting its first test \u2014 the device voice keeps reading while it runs.");
+                  }
                   packBootMarkerWrite(ps);
                   packProofStageSet(ps, "extract", forToggle);
                   if (!forToggle) packAttemptCountBump(ps);
+                  // v3.9.78 (TV hardening): shed main-process
+                  // weight before the native work begins (see
+                  // packShedForProof). First run of a chain
+                  // only — a deferred retry minutes later is
+                  // still inside the park the first run opened.
+                  if (ps.proveDeferrals == 0) packShedForProof();
                   String failReason = null;
+                  boolean notConnected = false;
+                  java.io.File dir = null;
                   if (!ps.engineUp) {
                       // Extraction runs on a throwaway thread
                       // (audit B4): if the copy ever hangs, that
@@ -2313,8 +2498,10 @@ jobs:
                       // directory the next proof's fast path can
                       // use, and packExtractIfNeeded's own checks
                       // keep a truncated file from ever reaching
-                      // an engine.)
-                      java.io.File dir = null;
+                      // an engine.) It runs ONCE, before the
+                      // retry loop below: both passes construct
+                      // against the same extracted directory,
+                      // which is what makes a retry cheap.
                       java.util.concurrent.ExecutorService extractExec = java.util.concurrent.Executors.newSingleThreadExecutor();
                       java.util.concurrent.Future<java.io.File> fut = null;
                       try {
@@ -2323,70 +2510,120 @@ jobs:
                                   return packExtractIfNeeded(ps);
                               }
                           });
-                      } catch (Exception e) { failReason = "the voice pack could not start"; }
+                      } catch (Exception e) { failReason = "the voice files could not be unpacked"; }
                       if (fut != null) {
                           try {
                               dir = fut.get(packExtractBudgetMs(), java.util.concurrent.TimeUnit.MILLISECONDS);
                           } catch (java.util.concurrent.TimeoutException te) {
-                              failReason = "copying the voice pack files took too long";
+                              failReason = "unpacking the voice files took too long";
                           } catch (java.util.concurrent.ExecutionException ee) {
-                              failReason = "the voice pack files could not be copied (" + packReason(ee.getCause()) + ")";
+                              failReason = "the voice files could not be unpacked (" + packReason(ee.getCause()) + ")";
                           } catch (InterruptedException ie) {
                               Thread.currentThread().interrupt();
-                              failReason = "the voice pack could not start";
+                              failReason = "the voice files could not be unpacked";
                           }
                       }
                       try { extractExec.shutdownNow(); } catch (Exception ignored) {}
-                      if (failReason == null) {
-                          if (dir == null) {
-                              failReason = "the voice pack could not be loaded";
-                          } else {
+                      if (failReason == null && dir == null) failReason = "the voice files could not be unpacked";
+                  }
+                  if (failReason == null) {
+                      // Construction and the test speech, under
+                      // a ONE-RETRY loop (v3.9.78 hardening). A
+                      // first-pass failure at either stage — an
+                      // error, a timeout, the voice process
+                      // stopping — earns a short pause and one
+                      // more pass before the proof calls itself
+                      // failed: the transient causes (a process
+                      // the system killed once, a memory spike
+                      // during first paint) get their second
+                      // chance inside the proof, where no attempt
+                      // bookkeeping can strand them, and a
+                      // deterministic failure simply fails twice
+                      // and is reported with the stage its last
+                      // pass reached. A not-connected outcome
+                      // never takes the retry — the deferral
+                      // chain owns it (packProveDefer).
+                      int pass = 0;
+                      while (true) {
+                          pass++;
+                          failReason = null;
+                          if (!ps.engineUp) {
                               // Construction: over the binding, in
                               // the :voice process, under the
                               // construction budget for this ABI.
                               packProofStageSet(ps, "construct", forToggle);
                               android.os.Bundle res = voiceConstruct(ps, dir);
-                              if (res.getBoolean("ok", false) && res.getInt("rate", 0) > 0) {
+                              if (res.getBoolean("notConnected", false)) {
+                                  notConnected = true;
+                                  break;
+                              } else if (res.getBoolean("ok", false) && res.getInt("rate", 0) > 0) {
                                   ps.engineRate = res.getInt("rate", 0);
                                   ps.engineUp = true;
                               } else if (res.getBoolean("timeout", false)) {
-                                  failReason = "starting " + ps.name + " took too long";
+                                  failReason = "building the voice engine took too long";
                                   voiceRestartProcess();
                               } else if (res.getBoolean("died", false)) {
-                                  failReason = "the voice pack could not be loaded (the voice process stopped)";
+                                  failReason = "the voice process stopped while building the voice engine";
                               } else {
-                                  failReason = "the voice pack could not be loaded (" + res.getString("error", "unknown error") + ")";
+                                  failReason = "the voice engine could not be built (" + res.getString("error", "unknown error") + ")";
                               }
+                          }
+                          if (failReason == null && !ps.engineUp) failReason = "the voice engine could not be built (unknown error)";
+                          if (failReason == null) {
+                              // The proof itself: one representative line,
+                              // synthesized silently by the voice process
+                              // into a file, and bounded by the test
+                              // budget. A pack is not proven by
+                              // constructing — only by speaking.
+                              packProofStageSet(ps, "generate", forToggle);
+                              android.os.Bundle data = new android.os.Bundle();
+                              data.putString("packId", ps.id);
+                              data.putString("text", PACK_TEST_TEXT);
+                              data.putString("path", voiceAudioPath("proof-" + ps.id + ".pcm"));
+                              android.os.Bundle res = voiceRequestSync(VOICE_MSG_GENERATE_WHOLE, data, packTestBudgetMs());
+                              if (res.getBoolean("notConnected", false)) {
+                                  notConnected = true;
+                              } else if (res.getBoolean("ok", false)) {
+                                  if (res.getLong("samples", 0) <= 0) failReason = "speaking the test line produced no sound";
+                              } else if (res.getBoolean("timeout", false)) {
+                                  failReason = "speaking the test line took too long";
+                                  voiceRestartProcess();
+                              } else if (res.getBoolean("died", false)) {
+                                  failReason = "the voice process stopped while speaking the test line";
+                              } else {
+                                  failReason = "the test line could not be spoken (" + res.getString("error", "unknown error") + ")";
+                              }
+                              voiceDeleteAudio("proof-" + ps.id + ".pcm");
+                          }
+                          if (notConnected || failReason == null) break;
+                          if (pass >= 2) break;
+                          // The one retry: pause, then loop. The
+                          // handle this pass left standing is
+                          // dropped here, so the second pass
+                          // builds a fresh engine; the service's
+                          // own construction detaches and
+                          // releases whatever it still holds
+                          // before it builds again, so the second
+                          // pass never carries two engines at
+                          // once. The drop happens only when this
+                          // proof owns an extraction to build
+                          // against — an engine that was already
+                          // up when the proof arrived (dir null)
+                          // is simply spoken through again.
+                          try { Thread.sleep(PACK_PROOF_RETRY_PAUSE_MS); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                          if (dir != null) {
+                              ps.engineUp = false;
+                              ps.engineRate = 0;
                           }
                       }
                   }
-                  if (failReason == null && !ps.engineUp) failReason = "the voice pack could not be loaded";
-                  if (failReason == null) {
-                      // The proof itself: one representative line,
-                      // synthesized silently by the voice process
-                      // into a file, and bounded by the test
-                      // budget. A pack is not proven by
-                      // constructing — only by speaking.
-                      packProofStageSet(ps, "generate", forToggle);
-                      android.os.Bundle data = new android.os.Bundle();
-                      data.putString("packId", ps.id);
-                      data.putString("text", PACK_TEST_TEXT);
-                      data.putString("path", voiceAudioPath("proof-" + ps.id + ".pcm"));
-                      android.os.Bundle res = voiceRequestSync(VOICE_MSG_GENERATE_WHOLE, data, packTestBudgetMs());
-                      if (res.getBoolean("ok", false)) {
-                          if (res.getLong("samples", 0) <= 0) failReason = "the voice pack produced no sound";
-                      } else if (res.getBoolean("timeout", false)) {
-                          failReason = "making the test speech took too long";
-                          voiceRestartProcess();
-                      } else if (res.getBoolean("died", false)) {
-                          failReason = "the voice pack errored (the voice process stopped)";
-                      } else {
-                          failReason = "the voice pack errored (" + res.getString("error", "unknown error") + ")";
-                      }
-                      voiceDeleteAudio("proof-" + ps.id + ".pcm");
-                  }
                   packBootMarkerClear(ps);
                   packProofStageClear(ps);
+                  // v3.9.78: a not-connected ending is a
+                  // deferral, not a failure (see packProveDefer) —
+                  // the one outcome that leaves here without
+                  // packProveFinish.
+                  if (notConnected) { packProveDefer(ps, forToggle); return; }
                   packProveFinish(ps, failReason == null, failReason == null ? "" : failReason);
               }
               private java.io.File packDir(PackState ps) {
@@ -2528,6 +2765,10 @@ jobs:
                       voiceRebindStep = 0;
                       restoreId = voiceRestorePackId;
                       voiceRestorePackId = null;
+                      // v3.9.78: wake any voiceAwaitConnected
+                      // waiter — the binding it was waiting for
+                      // has landed.
+                      voiceLock.notifyAll();
                   }
                   try { voiceHandler.removeCallbacks(voiceRebindRunnable); } catch (Exception ignored) {}
                   // Leftover audio files belong to generations
@@ -2568,6 +2809,11 @@ jobs:
                       if (voiceSvc == null && voiceDied) return; // the duplicate notice (death recipient + disconnect)
                       voiceSvc = null;
                       voiceDied = true;
+                      // v3.9.78: wake any voiceAwaitConnected
+                      // waiter, so it can price the death (its
+                      // wait runs to its bound or the rebind)
+                      // instead of sleeping through it.
+                      voiceLock.notifyAll();
                   }
                   for (PackState ps : packAll) {
                       boolean hadEngine = ps.engineUp;
@@ -2637,6 +2883,31 @@ jobs:
                   }
                   return pend;
               }
+              /* v3.9.78: wait — up to budgetMs — for the voice
+                 service binding to land. The binding's arrival
+                 and the process's death both notify voiceLock
+                 (voiceOnConnected / voiceOnProcessDied), so a
+                 waiter wakes for either; a death leaves the
+                 service reference null, and the wait then runs
+                 to its bound or the rebind rather than
+                 mistaking the death for an arrival. Never
+                 called from the bridge or UI thread: the sync
+                 request's callers are the pack executor and
+                 the restore, both of which already wait with
+                 budgets of their own. */
+              private boolean voiceAwaitConnected(long budgetMs) {
+                  if (voiceSvc != null) return true;
+                  voiceBind();
+                  long deadline = System.currentTimeMillis() + Math.max(0L, budgetMs);
+                  synchronized (voiceLock) {
+                      while (voiceSvc == null) {
+                          long left = deadline - System.currentTimeMillis();
+                          if (left <= 0) break;
+                          try { voiceLock.wait(left); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                      }
+                  }
+                  return voiceSvc != null;
+              }
               /* The synchronous form, for the proof's staged
                  waits: the answer bundle, or a synthesized
                  failure naming what actually happened (no
@@ -2647,7 +2918,33 @@ jobs:
                   VoicePending pend = voiceRequestAsync(what, data);
                   android.os.Bundle out = new android.os.Bundle();
                   if (pend == null) {
+                      // v3.9.78: a null here usually means the
+                      // binding is still in flight — and the
+                      // first ask in a process ALWAYS finds it
+                      // so, because nothing binds the service
+                      // before the first request. v3.9.77 took
+                      // that as an instant terminal failure,
+                      // which is why the startup proof could
+                      // never pass on a fresh boot: its
+                      // construction request was the first ask,
+                      // it failed "not connected" on the spot,
+                      // the attempt was spent, the health was
+                      // latched failed, and the bounded retry
+                      // then sat the failure out for an hour or
+                      // two clean boots. Now the request WAITS
+                      // for the connection inside a bounded
+                      // window of its own, and only a wait that
+                      // expires earns the not-connected answer —
+                      // flagged as such, because the proof
+                      // treats it as a deferral, not a failure
+                      // (see packProveDefer).
+                      if (voiceAwaitConnected(Math.min(VOICE_CONNECT_WAIT_MS, Math.max(1000L, timeoutMs)))) {
+                          pend = voiceRequestAsync(what, data);
+                      }
+                  }
+                  if (pend == null) {
                       out.putBoolean("ok", false);
+                      out.putBoolean("notConnected", true);
                       out.putString("error", "the voice service is not connected");
                       return out;
                   }
@@ -4214,16 +4511,38 @@ jobs:
                       com.k2fsa.sherpa.onnx.OfflineTtsConfig config = new com.k2fsa.sherpa.onnx.OfflineTtsConfig();
                       config.setModel(model);
                       config.setSilenceScale(0.5f);
+                      /* v3.9.78 (TV hardening): a re-construction
+                         — the proof's second pass, above all —
+                         must not hold two engines at once. Any
+                         engine this pack already has is detached
+                         and released BEFORE the new one is built,
+                         so the construction peak is one engine,
+                         not two; on the 32-bit TV, whose memory
+                         envelope is the whole problem, that is
+                         the largest single lever on this side of
+                         the process line. The detach takes the
+                         generation lock, so an in-flight
+                         generation finishes first; the release
+                         itself runs outside the lock. The
+                         configuration being built is otherwise
+                         the most conservative the pinned sherpa
+                         surface offers: the cpu provider, the
+                         thread count the main process priced for
+                         its ABI (1 on 32-bit), no debug. */
+                      EngineHolder holder = holderFor(packId);
+                      com.k2fsa.sherpa.onnx.OfflineTts previous;
+                      synchronized (holder.genLock) {
+                          previous = holder.engine;
+                          holder.engine = null;
+                          holder.rate = 0;
+                      }
+                      if (previous != null) { try { previous.release(); } catch (Exception ignored) {} }
                       com.k2fsa.sherpa.onnx.OfflineTts created = new com.k2fsa.sherpa.onnx.OfflineTts(null, config);
                       if (created.sampleRate() <= 0) throw new IllegalStateException("the voice pack reported no sample rate");
-                      EngineHolder holder = holderFor(packId);
-                      com.k2fsa.sherpa.onnx.OfflineTts old;
                       synchronized (holder.genLock) {
-                          old = holder.engine;
                           holder.engine = created;
                           holder.rate = created.sampleRate();
                       }
-                      if (old != null && old != created) { try { old.release(); } catch (Exception ignored) {} }
                       out.putBoolean("ok", true);
                       out.putInt("rate", holder.rate);
                   } catch (Throwable th) {
